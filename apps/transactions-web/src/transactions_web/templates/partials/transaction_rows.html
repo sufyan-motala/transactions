@@ -1,15 +1,7 @@
 {% import "partials/components.html" as icon %}
 
 <div class="pb-20">
-  {% if errors %}
-  <div class="bg-red-500/10 border-b border-red-500/20 p-4 mb-4">
-    <ul class="text-xs text-red-300 list-disc list-inside">
-      {% for err in errors %}
-      <li>{{ err }}</li>
-      {% endfor %}
-    </ul>
-  </div>
-  {% endif %} {% for month, txns in grouped_transactions %}
+  {% for month, txns in grouped_transactions %}
   <div
     class="sticky top-[73px] z-10 bg-black/95 border-b border-white/5 px-1 py-3 mb-2 mt-6 backdrop-blur"
   >
@@ -83,3 +75,6 @@
   >
   {% endif %}
 </div>
+
+{# --- OOB Updates --- #} {% if errors %} {{ icon.toast(errors, oob=True) }} {%
+endif %}

@@ -180,4 +180,8 @@ async def sync_data(session: Session, user_id: int):
                     session.rollback()
                     all_errors.append(f"DB Error Conn {conn.id}: {str(e)}")
 
-    return await get_dashboard_data(session, user_id)
+    txns, error = await get_dashboard_data(session, user_id)
+    if error:
+        all_errors.append(error)
+
+    return txns, list(set(all_errors))

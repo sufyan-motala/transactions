@@ -10,8 +10,7 @@ content %}
 </header>
 
 <div class="p-6 max-w-3xl mx-auto w-full space-y-10">
-  {# Flash Error Display #} {% if flash_error %} {{ ui.error_badge(flash_error)
-  }} {% endif %}
+  {# Flash Error Display handled globally in base.html #}
 
   <div
     class="bg-gray-900/50 rounded-2xl p-6 border border-white/5 flex justify-between items-center"

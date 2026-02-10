@@ -132,4 +132,51 @@
 >
   {{ alert() }} {{ text }}
 </div>
+{% endmacro %} {% macro toast(messages, type="error", oob=False) %}
+<div
+  id="toast-container"
+  {%
+  if
+  oob
+  %}hx-swap-oob="true"
+  {%
+  endif
+  %}
+  class="fixed top-6 right-6 z-[100] flex flex-col gap-2 w-full max-w-sm pointer-events-none"
+  dir="ltr"
+>
+  {% if messages %} {% for msg in messages %}
+  <div
+    class="pointer-events-auto bg-gray-900/95 backdrop-blur border border-red-500/20 text-red-200 p-4 rounded-xl shadow-2xl flex items-start gap-3 animate-in fade-in slide-in-from-top-5 duration-300"
+    role="alert"
+  >
+    <div class="shrink-0 mt-0.5 text-red-500">{{ alert("w-5 h-5") }}</div>
+    <div class="flex-1 text-sm font-medium leading-relaxed">{{ msg }}</div>
+    <button
+      onclick="this.parentElement.remove()"
+      class="shrink-0 text-gray-500 hover:text-white transition-colors"
+    >
+      <svg
+        class="w-4 h-4"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+      >
+        <path d="M18 6L6 18M6 6l12 12" />
+      </svg>
+    </button>
+  </div>
+  {% endfor %}
+  <script>
+    // Auto-dismiss after 5 seconds
+    setTimeout(() => {
+      document.querySelectorAll("#toast-container > div").forEach((el) => {
+        el.classList.add("opacity-0", "translate-x-full");
+        setTimeout(() => el.remove(), 300);
+      });
+    }, 5000);
+  </script>
+  {% endif %}
+</div>
 {% endmacro %}
