@@ -80,6 +80,20 @@ provider stops returning are removed.
 If a sync fails, the previous data stays visible and the problem is shown on the
 **Settings** page.
 
+### Spending totals and preferences
+
+The dashboard shows how much was spent so far this month, and each month in the
+list shows that month's total. Spending is money out of the accounts shown on the
+dashboard, counting posted transactions only, in your `TZ`. Each currency is
+totalled separately.
+
+Under **Settings → Preferences** you can hide money in (deposits, refunds and
+payments received) for a spending-only view, and hide pending transactions.
+Preferences change the list, not the totals.
+
+Payments between your own accounts, such as paying a credit card from chequing,
+can't be told apart from other spending, so they count as money out.
+
 ### Hiding connections and accounts
 
 In **Settings**, each connection, each bank within it, and each account has a

@@ -1,0 +1,8 @@
+{# Spending so far this month. Expects `current_month` and `current_month_spent`; set `oob` to replace it from an HTMX response. #}
+<section id="month-summary" class="pt-8 pb-2 px-1" {% if oob %}hx-swap-oob="true"{% endif %}>
+  <div class="text-xs font-bold text-gray-500 uppercase tracking-widest">{{ current_month }}</div>
+  <div class="mt-2 flex items-baseline gap-2 flex-wrap">
+    <span class="text-4xl font-bold tracking-tight text-white">{{ current_month_spent | money_totals }}</span>
+    <span class="text-sm text-gray-500">spent</span>
+  </div>
+</section>

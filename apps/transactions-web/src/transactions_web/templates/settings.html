@@ -21,6 +21,11 @@
   </div>
 
   <div>
+    {{ ui.section_heading("Preferences") }}
+    {% include "partials/preferences_card.html" %}
+  </div>
+
+  <div>
     {{ ui.section_heading("Add Connection") }}
     <div id="connect-panel">
       {% include "partials/provider_picker.html" %}

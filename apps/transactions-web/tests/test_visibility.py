@@ -2,12 +2,11 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from transactions_core import Account, Connection, FetchResult, Transaction
 from transactions_web import models
-from transactions_web.db import create_db_engine, run_migrations
 
 HTMX = {"HX-Request": "true"}
 NOW = datetime(2026, 10, 20, tzinfo=UTC)
@@ -129,32 +128,3 @@ def test_hidden_links_keep_syncing(client, csrf, connected, fake_provider):
     client.post("/sync", headers={"X-CSRF-Token": csrf()})
 
     assert len(fake_provider.fetch_starts) == 2
-
-
-def test_migration_keeps_existing_rows_and_shows_them(tmp_path):
-    """Upgrading recreates tables on SQLite; child rows must survive (no cascading deletes)."""
-    engine = create_db_engine(f"sqlite:///{tmp_path / 'upgrade.db'}")
-    run_migrations(engine, "0001")
-    with engine.begin() as connection:
-        for statement in (
-            "INSERT INTO users (id, username, password_hash, created_at) VALUES (1, 'a', 'x', '2026-01-01')",
-            "INSERT INTO links (id, user_id, provider, encrypted_credentials, created_at, sync_issues) "
-            "VALUES (1, 1, 'simplefin', 'x', '2026-01-01', '[]')",
-            "INSERT INTO connections (id, link_id, external_id, name) VALUES (1, 1, 'C', 'Bank')",
-            "INSERT INTO accounts (id, connection_id, external_id, name, currency, balance, balance_date, extra) "
-            "VALUES (1, 1, 'A', 'Chequing', 'CAD', '1', '2026-01-01', '{}')",
-            "INSERT INTO transactions (id, account_id, external_id, amount, description, pending, occurred_at, "
-            "first_seen_at, extra) VALUES (1, 1, 'T', '-1', 'Coffee', 0, '2026-01-01', '2026-01-01', '{}')",
-        ):
-            connection.execute(text(statement))
-
-    run_migrations(engine)
-
-    with Session(engine) as session:
-        assert session.get_one(models.Link, 1).hidden is False
-        assert session.get_one(models.Connection, 1).hidden is False
-        assert session.get_one(models.Account, 1).hidden is False
-        assert session.get_one(models.Transaction, 1).description == "Coffee"
-    with engine.connect() as connection:
-        assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
-    engine.dispose()

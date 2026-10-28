@@ -1,0 +1,17 @@
+{# The user's dashboard preferences, each with a switch. Expects `user` and `preferences`. #}
+{% import "partials/components.html" as ui %}
+<div id="preferences" class="bg-gray-900/50 rounded-2xl p-6 border border-white/5 divide-y divide-white/5">
+  {% for preference in preferences %}
+  {% set enabled = user[preference.field] %}
+  <div class="flex items-center justify-between gap-4 py-4 first:pt-0 last:pb-0">
+    <div class="min-w-0">
+      <div class="text-white font-medium">{{ preference.label }}</div>
+      <div class="text-xs text-gray-500 mt-1">{{ preference.description }}</div>
+    </div>
+    {{ ui.switch(
+      "/preferences/" ~ preference.field, "enabled", "false" if enabled else "true", enabled,
+      preference.label, csrf_token, "#preferences",
+    ) }}
+  </div>
+  {% endfor %}
+</div>

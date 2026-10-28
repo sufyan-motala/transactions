@@ -10,6 +10,7 @@ from .. import queries
 from ..auth import CsrfProtected, CurrentUser
 from ..dependencies import DbSession
 from ..models import Connection
+from ..preferences import PREFERENCES
 from ..templating import is_htmx, render
 
 router = APIRouter()
@@ -22,6 +23,7 @@ def settings_page(request: Request, user: CurrentUser, session: DbSession):
         "settings.html",
         {
             "user": user,
+            "preferences": list(PREFERENCES.values()),
             "links": queries.link_summaries(session, user.id),
             "providers": list(PROVIDERS.values()),
         },
@@ -35,6 +37,18 @@ def disconnect(link_id: int, user: CurrentUser, session: DbSession):
     session.delete(link)
     session.commit()
     return RedirectResponse("/settings", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/preferences/{field}", dependencies=[CsrfProtected])
+def set_preference(
+    request: Request, field: str, enabled: Annotated[bool, Form()], user: CurrentUser, session: DbSession
+):
+    preference = _owned(PREFERENCES.get(field))
+    setattr(user, preference.field, enabled)
+    session.commit()
+    if not is_htmx(request):
+        return RedirectResponse("/settings", status_code=status.HTTP_303_SEE_OTHER)
+    return render(request, "partials/preferences_card.html", {"user": user, "preferences": list(PREFERENCES.values())})
 
 
 @router.post("/links/{link_id}/visibility", dependencies=[CsrfProtected])
@@ -66,7 +80,7 @@ def set_account_visibility(
 
 
 def _owned[T](item: T | None) -> T:
-    """The item, or a 404 if it does not exist or belongs to another user."""
+    """The item, or a 404 if it does not exist (or belongs to another user)."""
     if item is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND)
     return item

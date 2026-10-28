@@ -42,6 +42,9 @@
 </header>
 
 <main class="flex-1 w-full px-4 sm:px-6 lg:px-8 mx-auto max-w-7xl pb-20">
+  {% if sync_status.has_links %}
+  {% include "partials/month_summary.html" %}
+  {% endif %}
   <div id="transaction-list">
     {% include "partials/transaction_list.html" %}
   </div>

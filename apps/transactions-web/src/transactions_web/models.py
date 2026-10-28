@@ -16,7 +16,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import ForeignKey, Index, UniqueConstraint, false
+from sqlalchemy import ForeignKey, Index, UniqueConstraint, false, true
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base, utcnow
@@ -29,6 +29,10 @@ class User(Base):
     username: Mapped[str] = mapped_column(unique=True)
     password_hash: Mapped[str]
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+    # Dashboard preferences; see transactions_web.preferences.
+    show_money_in: Mapped[bool] = mapped_column(default=True, server_default=true())
+    show_pending: Mapped[bool] = mapped_column(default=True, server_default=true())
 
 
 class Link(Base):

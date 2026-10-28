@@ -12,7 +12,8 @@ from fastapi.templating import Jinja2Templates
 from starlette.responses import Response
 
 from .auth import csrf_token
-from .queries import TransactionRow
+from .months import month_label
+from .queries import Totals, TransactionRow
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 
@@ -24,6 +25,7 @@ def create_templates(timezone: ZoneInfo) -> Jinja2Templates:
     templates = Jinja2Templates(directory=TEMPLATES_DIR)
     templates.env.filters.update(
         money=format_money,
+        money_totals=format_totals,
         day=partial(_format_local, timezone=timezone, pattern="%a, %b %d"),
         timestamp=partial(_format_local, timezone=timezone, pattern="%b %d, %I:%M %p"),
     )
@@ -61,8 +63,20 @@ def format_money(amount: Decimal, currency: str) -> str:
     return f"{sign}{abs(amount):,.2f} {currency}"
 
 
-def month_label(moment: datetime, timezone: ZoneInfo) -> str:
-    return moment.astimezone(timezone).strftime("%B %Y")
+def format_totals(totals: Totals) -> str:
+    """Totals in one currency as plain money; several are each labelled, since symbols like $ are shared."""
+    if not totals:
+        return "0.00"
+    if len(totals) == 1:
+        [(currency, amount)] = totals.items()
+        return format_money(amount, currency)
+    return " · ".join(_labelled_money(amount, currency) for currency, amount in sorted(totals.items()))
+
+
+def _labelled_money(amount: Decimal, currency: str) -> str:
+    """Money that names its currency even when shown with a shared symbol like $."""
+    money = format_money(amount, currency)
+    return f"{money} {currency}" if currency in CURRENCY_SYMBOLS else money
 
 
 def group_by_month(rows: Iterable[TransactionRow], timezone: ZoneInfo) -> list[tuple[str, list[TransactionRow]]]:

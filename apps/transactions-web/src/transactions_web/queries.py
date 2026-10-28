@@ -3,18 +3,29 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import Float, Select, and_, cast, or_, select
 from sqlalchemy.orm import Session
 
 from transactions_core import PROVIDERS
 
-from .models import Account, Connection, Link, Transaction
+from .models import Account, Connection, Link, Transaction, User
+from .months import month_label
 
 PAGE_SIZE = 50
 
 _visible = (Link.hidden.is_(False), Connection.hidden.is_(False), Account.hidden.is_(False))
 """Shown on the dashboard: hiding a link or connection hides everything below it."""
+
+# Amounts are stored as exact decimal text, which SQL cannot sum reliably. SQL only
+# tests the sign (exact even through a float cast); sums are done in Python.
+_money_out = cast(Transaction.amount, Float) < 0
+_not_money_in = cast(Transaction.amount, Float) <= 0
+
+type Totals = dict[str, Decimal]
+"""Amounts by currency. Kept apart because different currencies cannot be added."""
 
 
 @dataclass(frozen=True)
@@ -55,17 +66,17 @@ class SyncStatus:
     problems: list[str]
 
 
-def transaction_page(session: Session, user_id: int, before: int | None = None) -> TransactionPage:
-    """Newest first, starting after the transaction with id ``before``."""
+def transaction_page(session: Session, user: User, before: int | None = None) -> TransactionPage:
+    """The user's visible transactions, filtered by their preferences, newest first after ``before``."""
     statement = (
-        select(Transaction, Account, Connection)
-        .join(Account, Transaction.account_id == Account.id)
-        .join(Connection, Account.connection_id == Connection.id)
-        .join(Link, Connection.link_id == Link.id)
-        .where(Link.user_id == user_id, *_visible)
+        _visible_transactions(select(Transaction, Account, Connection), user.id)
         .order_by(Transaction.occurred_at.desc(), Transaction.id.desc())
         .limit(PAGE_SIZE + 1)
     )
+    if not user.show_pending:
+        statement = statement.where(Transaction.pending.is_(False))
+    if not user.show_money_in:
+        statement = statement.where(_not_money_in)
     if before is not None:
         cursor = session.get(Transaction, before)
         if cursor is None:
@@ -81,6 +92,39 @@ def transaction_page(session: Session, user_id: int, before: int | None = None) 
     has_more = len(rows) > PAGE_SIZE
     rows = rows[:PAGE_SIZE]
     return TransactionPage(rows=rows, next_cursor=rows[-1].transaction.id if has_more else None)
+
+
+def spent_by_month(
+    session: Session, user_id: int, start: datetime, end: datetime, timezone: ZoneInfo
+) -> dict[str, Totals]:
+    """Money out of visible accounts in ``[start, end)``, by month label then currency.
+
+    Only posted transactions count. Spending is shown as a positive amount.
+    """
+    statement = _visible_transactions(select(Transaction.occurred_at, Transaction.amount, Account.currency), user_id)
+    rows = session.execute(
+        statement.where(
+            Transaction.pending.is_(False),
+            _money_out,
+            Transaction.occurred_at >= start,
+            Transaction.occurred_at < end,
+        )
+    )
+
+    totals: defaultdict[str, defaultdict[str, Decimal]] = defaultdict(lambda: defaultdict(Decimal))
+    for occurred_at, amount, currency in rows:
+        totals[month_label(occurred_at, timezone)][currency] -= amount
+    return {month: dict(by_currency) for month, by_currency in totals.items()}
+
+
+def _visible_transactions[*Ts](statement: Select[*Ts], user_id: int) -> Select[*Ts]:
+    """Restrict a select over transactions to the user's visible accounts."""
+    return (
+        statement.join(Account, Transaction.account_id == Account.id)
+        .join(Connection, Account.connection_id == Connection.id)
+        .join(Link, Connection.link_id == Link.id)
+        .where(Link.user_id == user_id, *_visible)
+    )
 
 
 def links(session: Session, user_id: int) -> list[Link]:

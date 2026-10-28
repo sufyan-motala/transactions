@@ -3,5 +3,6 @@
 {% include "partials/transaction_list.html" %}
 {% with oob = true %}
 {% include "partials/sync_status.html" %}
+{% include "partials/month_summary.html" %}
 {% endwith %}
 {{ ui.toast(notices, oob=true, tone=notice_tone) }}

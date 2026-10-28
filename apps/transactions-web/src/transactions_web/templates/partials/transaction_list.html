@@ -3,8 +3,9 @@
 
 {% for month, rows in months %}
   {% if not (loop.first and month == previous_month) %}
-  <div class="sticky top-[73px] z-10 bg-black/95 border-b border-white/5 px-1 py-3 mb-2 mt-6 backdrop-blur">
+  <div class="sticky top-[73px] z-10 bg-black/95 border-b border-white/5 px-1 py-3 mb-2 mt-6 backdrop-blur flex items-baseline justify-between gap-4">
     <h3 class="text-xs font-bold text-gray-500 uppercase tracking-widest pl-4">{{ month }}</h3>
+    <span class="text-xs font-medium text-gray-400 pr-4 text-right">{{ month_totals.get(month, {}) | money_totals }} spent</span>
   </div>
   {% endif %}
 

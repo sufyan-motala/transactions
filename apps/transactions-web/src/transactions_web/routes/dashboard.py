@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -8,8 +9,9 @@ from sqlalchemy.orm import Session
 from .. import queries
 from ..auth import CsrfProtected, CurrentUser
 from ..dependencies import AppSettings, DbSession, Sync
-from ..models import Transaction
-from ..templating import group_by_month, month_label, render
+from ..models import Transaction, User
+from ..months import month_bounds, month_label
+from ..templating import group_by_month, render
 
 router = APIRouter()
 
@@ -21,7 +23,8 @@ def dashboard(request: Request, user: CurrentUser, session: DbSession, settings:
         "dashboard.html",
         {
             "sync_status": queries.sync_status(session, user.id),
-            **_transaction_list(session, user.id, settings.timezone),
+            **_month_summary(session, user.id, settings.timezone),
+            **_transaction_list(session, user, settings.timezone),
         },
     )
 
@@ -32,7 +35,7 @@ def more_transactions(request: Request, before: int, user: CurrentUser, session:
     return render(
         request,
         "partials/transaction_list.html",
-        _transaction_list(session, user.id, settings.timezone, before),
+        _transaction_list(session, user, settings.timezone, before),
     )
 
 
@@ -55,20 +58,36 @@ async def sync(request: Request, user: CurrentUser, session: DbSession, settings
             "sync_status": sync_status,
             "notices": notices,
             "notice_tone": notice_tone,
-            **_transaction_list(session, user.id, settings.timezone),
+            **_month_summary(session, user.id, settings.timezone),
+            **_transaction_list(session, user, settings.timezone),
         },
     )
 
 
-def _transaction_list(session: Session, user_id: int, timezone: ZoneInfo, before: int | None = None) -> dict[str, Any]:
+def _month_summary(session: Session, user_id: int, timezone: ZoneInfo) -> dict[str, Any]:
+    """Context for ``partials/month_summary.html``: spending so far this month."""
+    now = datetime.now(UTC)
+    current_month = month_label(now, timezone)
+    spent = queries.spent_by_month(session, user_id, *month_bounds(now, timezone), timezone)
+    return {"current_month": current_month, "current_month_spent": spent.get(current_month, {})}
+
+
+def _transaction_list(session: Session, user: User, timezone: ZoneInfo, before: int | None = None) -> dict[str, Any]:
     """Context for ``partials/transaction_list.html``."""
-    page = queries.transaction_page(session, user_id, before)
+    page = queries.transaction_page(session, user, before)
     cursor = session.get(Transaction, before) if before is not None else None
+    month_totals = {}
+    if page.rows:
+        # Totals cover each whole month on the page, not just the rows loaded so far.
+        start, _ = month_bounds(page.rows[-1].transaction.occurred_at, timezone)
+        _, end = month_bounds(page.rows[0].transaction.occurred_at, timezone)
+        month_totals = queries.spent_by_month(session, user.id, start, end, timezone)
     return {
         "months": group_by_month(page.rows, timezone),
+        "month_totals": month_totals,
         "next_cursor": page.next_cursor,
         "is_first_page": before is None,
-        "has_links": bool(queries.links(session, user_id)),
+        "has_links": bool(queries.links(session, user.id)),
         # Lets a continued page skip repeating the month header it starts in.
         "previous_month": month_label(cursor.occurred_at, timezone) if cursor else None,
     }
