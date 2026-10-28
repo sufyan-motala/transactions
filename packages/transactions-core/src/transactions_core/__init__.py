@@ -1,5 +1,27 @@
-from .models import Transaction, Account
-from .interfaces import FinancialProvider
-from .providers.simplefin import SimpleFinProvider
+from .errors import (
+    AuthenticationError,
+    InvalidSetupTokenError,
+    ProviderError,
+    ProviderUnavailableError,
+    UnknownProviderError,
+)
+from .models import Account, Connection, FetchIssue, FetchResult, Transaction
+from .providers import PROVIDERS, Credentials, Provider, SimpleFinProvider, get_provider_class
 
-__all__ = ["Transaction", "Account", "FinancialProvider", "SimpleFinProvider"]
+__all__ = [
+    "PROVIDERS",
+    "Account",
+    "AuthenticationError",
+    "Connection",
+    "Credentials",
+    "FetchIssue",
+    "FetchResult",
+    "InvalidSetupTokenError",
+    "Provider",
+    "ProviderError",
+    "ProviderUnavailableError",
+    "SimpleFinProvider",
+    "Transaction",
+    "UnknownProviderError",
+    "get_provider_class",
+]

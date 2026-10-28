@@ -1,0 +1,163 @@
+"""Translate a SimpleFIN Account Set into core models.
+
+Handles protocol v2 (``connections`` / ``conn_id`` / ``errlist``) and falls back
+to v1 (per-account ``org`` / string ``errors``) for servers that predate it.
+"""
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from ...errors import ProviderUnavailableError
+from ...models import Account, Connection, FetchIssue, FetchResult, Transaction
+
+INVALID_DATA_CODE = "client.invalid_data"
+"""Issue code for records skipped because they did not match the protocol."""
+
+_MALFORMED = (KeyError, TypeError, ValueError, ArithmeticError, OSError)
+"""What parsing a record that violates the protocol can raise."""
+
+
+def parse_account_set(payload: Any) -> FetchResult:
+    if not isinstance(payload, dict):
+        raise ProviderUnavailableError("SimpleFIN returned a response in an unexpected format.")
+
+    issues = _parse_issues(payload)
+    connections: dict[str, Connection] = {}
+    accounts: list[Account] = []
+    transactions: list[Transaction] = []
+
+    for raw_connection in payload.get("connections", []):
+        try:
+            connection = _parse_connection(raw_connection)
+        except _MALFORMED:
+            issues.append(_invalid_data_issue("a connection"))
+            continue
+        connections[connection.id] = connection
+
+    for raw_account in payload.get("accounts", []):
+        try:
+            if "conn_id" in raw_account:
+                connection_id = str(raw_account["conn_id"])
+            else:
+                connection = _parse_v1_organization(raw_account["org"])
+                connections.setdefault(connection.id, connection)
+                connection_id = connection.id
+            account = _parse_account(raw_account, connection_id)
+        except _MALFORMED:
+            issues.append(_invalid_data_issue("an account"))
+            continue
+        accounts.append(account)
+
+        for raw_transaction in raw_account.get("transactions", []):
+            try:
+                transactions.append(_parse_transaction(raw_transaction, account))
+            except _MALFORMED:
+                issues.append(_invalid_data_issue(f"a transaction in {account.name}"))
+
+    return FetchResult(
+        connections=list(connections.values()),
+        accounts=accounts,
+        transactions=transactions,
+        issues=issues,
+    )
+
+
+def _parse_issues(payload: dict[str, Any]) -> list[FetchIssue]:
+    if "errlist" in payload:
+        return [
+            FetchIssue(
+                code=str(error.get("code") or "gen."),
+                message=str(error.get("msg") or "Unknown error"),
+                connection_id=_optional_str(error.get("conn_id")),
+                account_id=_optional_str(error.get("account_id")),
+            )
+            for error in payload["errlist"]
+            if isinstance(error, dict)
+        ]
+    # v1 only had display-ready strings.
+    return [FetchIssue(code="gen.", message=str(message)) for message in payload.get("errors", [])]
+
+
+def _parse_connection(raw: dict[str, Any]) -> Connection:
+    return Connection(
+        id=str(raw["conn_id"]),
+        name=str(raw["name"]),
+        institution_id=str(raw["org_id"]),
+        institution_url=_optional_str(raw.get("org_url")),
+    )
+
+
+def _parse_v1_organization(raw: dict[str, Any]) -> Connection:
+    """Build a connection from a v1 Organization, where only ``sfin-url`` is required."""
+    org_id = _optional_str(raw.get("id")) or _optional_str(raw.get("domain")) or str(raw["sfin-url"])
+    return Connection(
+        id=org_id,
+        name=_optional_str(raw.get("name")) or _optional_str(raw.get("domain")) or org_id,
+        institution_id=org_id,
+        institution_url=_optional_str(raw.get("url")) or _optional_str(raw.get("domain")),
+    )
+
+
+def _parse_account(raw: dict[str, Any], connection_id: str) -> Account:
+    return Account(
+        id=str(raw["id"]),
+        connection_id=connection_id,
+        name=str(raw["name"]),
+        currency=str(raw["currency"]),
+        balance=_decimal(raw["balance"]),
+        balance_date=_timestamp(raw["balance-date"]),
+        available_balance=_optional(raw.get("available-balance"), _decimal),
+        extra=_extra(raw),
+    )
+
+
+def _parse_transaction(raw: dict[str, Any], account: Account) -> Transaction:
+    # The protocol allows `posted` to be 0 for transactions that have not posted yet.
+    posted_at = _optional(raw["posted"] or None, _timestamp)
+    return Transaction(
+        id=str(raw["id"]),
+        connection_id=account.connection_id,
+        account_id=account.id,
+        amount=_decimal(raw["amount"]),
+        description=str(raw["description"]),
+        posted_at=posted_at,
+        transacted_at=_optional(raw.get("transacted_at") or None, _timestamp),
+        pending=raw.get("pending") is True or posted_at is None,
+        # Not in the protocol, but sent by SimpleFIN Bridge.
+        payee=_optional_str(raw.get("payee")),
+        memo=_optional_str(raw.get("memo")),
+        extra=_extra(raw),
+    )
+
+
+def _decimal(value: Any) -> Decimal:
+    amount = Decimal(str(value))
+    if not amount.is_finite():
+        raise ValueError(f"Non-finite amount: {value!r}")
+    return amount
+
+
+def _timestamp(value: Any) -> datetime:
+    return datetime.fromtimestamp(int(value), UTC)
+
+
+def _optional[T](value: Any, parse: Callable[[Any], T]) -> T | None:
+    return None if value is None else parse(value)
+
+
+def _optional_str(value: Any) -> str | None:
+    return str(value) if value else None
+
+
+def _extra(raw: dict[str, Any]) -> dict[str, Any]:
+    extra = raw.get("extra")
+    return extra if isinstance(extra, dict) else {}
+
+
+def _invalid_data_issue(record: str) -> FetchIssue:
+    return FetchIssue(
+        code=INVALID_DATA_CODE,
+        message=f"Skipped {record} that SimpleFIN returned in an unexpected format.",
+    )

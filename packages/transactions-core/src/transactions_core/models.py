@@ -1,73 +1,89 @@
-from dataclasses import dataclass
+"""Provider-neutral financial data models.
+
+Every provider translates its own wire format into these types, so apps never
+depend on a specific aggregator. Datetimes are always timezone-aware (UTC) and
+monetary values are always ``Decimal``.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Optional
+from typing import Any
 
 
-@dataclass
+@dataclass(frozen=True)
+class Connection:
+    """A single login at a financial institution, through which accounts are reached.
+
+    One set of provider credentials may expose several connections, e.g. a
+    SimpleFIN access URL linked to two banks.
+    """
+
+    id: str
+    name: str
+    institution_id: str | None = None
+    institution_url: str | None = None
+
+
+@dataclass(frozen=True)
 class Account:
     id: str
-    org_name: str
+    """Unique within its connection, not globally."""
+    connection_id: str
     name: str
     currency: str
+    """An ISO 4217 code, or a provider-specific identifier for custom currencies."""
     balance: Decimal
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "Account":
-        """Factory to safely parse API data into an Account."""
-        balance_raw = data.get("balance", "0")
-        # Handle string "1,200.50" -> Decimal("1200.50")
-        if isinstance(balance_raw, str):
-            balance_raw = balance_raw.replace(",", "")
-
-        return cls(
-            id=str(data.get("id")),
-            org_name=data.get("org", {}).get("name", "Unknown Bank"),
-            name=str(data.get("name", "Unknown Account")),
-            currency=str(data.get("currency", "USD")),
-            balance=Decimal(balance_raw),
-        )
+    balance_date: datetime
+    """When ``balance`` and ``available_balance`` took effect."""
+    available_balance: Decimal | None = None
+    extra: Mapping[str, Any] = field(default_factory=dict)
+    """Provider-specific data with no neutral equivalent."""
 
 
-@dataclass
+@dataclass(frozen=True)
 class Transaction:
     id: str
-    date: datetime
-    amount: Decimal
-    payee: str
+    """Unique within its account, not globally."""
+    connection_id: str
     account_id: str
-    account_name: str
-    org_name: str
-    description: Optional[str] = None
+    amount: Decimal
+    """Positive for money into the account, negative for money out."""
+    description: str
+    posted_at: datetime | None
+    """``None`` while the transaction is pending and has not posted."""
+    transacted_at: datetime | None = None
+    pending: bool = False
+    payee: str | None = None
+    memo: str | None = None
+    extra: Mapping[str, Any] = field(default_factory=dict)
+    """Provider-specific data with no neutral equivalent."""
 
-    @classmethod
-    def from_dict(cls, data: dict, account: dict) -> "Transaction":
-        """
-        Factory to safely parse API data into a Transaction.
-        Requires the parent account dict to fill in context.
-        """
-        # Parse Timestamp
-        posted = data.get("posted")
-        if isinstance(posted, (int, float, str)):
-            date_obj = datetime.fromtimestamp(int(posted))
-        else:
-            date_obj = datetime.now()  # Fallback
+    @property
+    def occurred_at(self) -> datetime | None:
+        """Best known time of the transaction, preferring when it happened over when it posted."""
+        return self.transacted_at or self.posted_at
 
-        # Parse Amount
-        amount_raw = data.get("amount", "0")
-        if isinstance(amount_raw, str):
-            amount_raw = amount_raw.replace(",", "")
 
-        org_name = account.get("org", {}).get("name", "Unknown Bank")
-        acc_name = account.get("name", "Unknown Account")
+@dataclass(frozen=True)
+class FetchIssue:
+    """A problem the provider reported alongside otherwise usable data.
 
-        return cls(
-            id=str(data.get("id")),
-            date=date_obj,
-            amount=Decimal(amount_raw),
-            payee=str(data.get("payee") or data.get("description") or "Unknown"),
-            description=data.get("description"),
-            account_id=str(account.get("id")),
-            account_name=acc_name,
-            org_name=org_name,
-        )
+    For example, one bank in a multi-bank connection failing to refresh.
+    """
+
+    code: str
+    """Provider-defined machine-readable code."""
+    message: str
+    """Human-readable description. Untrusted: escape before displaying."""
+    connection_id: str | None = None
+    account_id: str | None = None
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    connections: list[Connection]
+    accounts: list[Account]
+    transactions: list[Transaction]
+    issues: list[FetchIssue]

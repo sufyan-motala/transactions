@@ -1,0 +1,124 @@
+"""SimpleFIN client, implementing https://www.simplefin.org/protocol.html."""
+
+import base64
+import binascii
+from datetime import datetime
+
+import httpx
+
+from ...errors import (
+    AuthenticationError,
+    InvalidSetupTokenError,
+    ProviderError,
+    ProviderUnavailableError,
+)
+from ...models import FetchResult
+from ..base import Credentials, Provider
+from .parsing import parse_account_set
+
+PROTOCOL_VERSION = "2"
+
+
+class SimpleFinProvider(Provider):
+    """Credentials hold a single ``access_url`` with HTTP Basic Auth embedded in it.
+
+    The credentials are split out of the URL before every request so they never
+    appear in URLs that end up in exceptions or logs.
+    """
+
+    name = "simplefin"
+    display_name = "SimpleFIN"
+
+    @classmethod
+    async def connect(cls, setup_token: str, client: httpx.AsyncClient) -> Credentials:
+        claim_url = _decode_setup_token(setup_token)
+        try:
+            response = await client.post(claim_url)
+        except httpx.HTTPError as e:
+            raise ProviderUnavailableError("Could not reach the SimpleFIN server to claim the token.") from e
+
+        if response.status_code == 403:
+            raise InvalidSetupTokenError(
+                "This setup token was already claimed or does not exist. If you did not "
+                "claim it yourself, disable it with your SimpleFIN provider immediately."
+            )
+        if response.is_error:
+            raise ProviderUnavailableError(f"SimpleFIN returned HTTP {response.status_code} while claiming the token.")
+
+        access_url = response.text.strip()
+        try:
+            _split_access_url(access_url)
+        except ValueError as e:
+            raise ProviderUnavailableError("SimpleFIN returned an invalid access URL.") from e
+        return {"access_url": access_url}
+
+    async def fetch(self, start: datetime, end: datetime | None = None) -> FetchResult:
+        try:
+            base_url, auth = _split_access_url(self.credentials["access_url"])
+        except (KeyError, ValueError) as e:
+            raise AuthenticationError(
+                "Stored SimpleFIN credentials are invalid. Reconnect with a new setup token."
+            ) from e
+
+        params = {"start-date": _epoch(start), "pending": "1", "version": PROTOCOL_VERSION}
+        if end is not None:
+            params["end-date"] = _epoch(end)
+
+        try:
+            response = await self.client.get(f"{base_url}/accounts", params=params, auth=auth)
+        except httpx.HTTPError as e:
+            raise ProviderUnavailableError("Could not reach the SimpleFIN server.") from e
+
+        if response.status_code == 403:
+            raise AuthenticationError(
+                "SimpleFIN rejected the stored credentials; access may have been revoked. "
+                "Reconnect with a new setup token."
+            )
+        if response.status_code == 402:
+            raise ProviderError("SimpleFIN requires payment. Check your subscription with your SimpleFIN provider.")
+        if response.is_error:
+            raise ProviderUnavailableError(f"SimpleFIN returned HTTP {response.status_code}.")
+
+        try:
+            payload = response.json()
+        except ValueError as e:
+            raise ProviderUnavailableError("SimpleFIN returned a response that is not valid JSON.") from e
+        return parse_account_set(payload)
+
+
+def _decode_setup_token(setup_token: str) -> str:
+    """A setup token is a Base64-encoded claim URL."""
+    try:
+        claim_url = base64.b64decode(setup_token.strip(), validate=True).decode()
+        is_https = httpx.URL(claim_url).scheme == "https"
+    except (binascii.Error, UnicodeDecodeError, httpx.InvalidURL) as e:
+        raise InvalidSetupTokenError(
+            "The setup token is not valid. Copy the full token from your SimpleFIN provider."
+        ) from e
+    if not is_https:
+        raise InvalidSetupTokenError("The setup token does not point to a secure (HTTPS) server.")
+    return claim_url
+
+
+def _split_access_url(access_url: str) -> tuple[str, httpx.BasicAuth]:
+    """Separate an access URL into its base URL and Basic Auth credentials.
+
+    Error messages deliberately omit the URL, since it contains the credentials.
+    """
+    try:
+        url = httpx.URL(access_url)
+    except httpx.InvalidURL as e:
+        raise ValueError("Access URL is not a valid URL") from e
+    if url.scheme != "https":
+        raise ValueError("Access URL must use HTTPS")
+    if not url.username or not url.password:
+        raise ValueError("Access URL must contain credentials")
+
+    base_url = str(url.copy_with(username=None, password=None)).rstrip("/")
+    return base_url, httpx.BasicAuth(url.username, url.password)
+
+
+def _epoch(moment: datetime) -> str:
+    if moment.tzinfo is None:
+        raise ValueError("Datetimes passed to providers must be timezone-aware")
+    return str(int(moment.timestamp()))
