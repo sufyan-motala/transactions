@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
 
+from transactions_core import FetchIssue
 from transactions_web.app import create_app
 from transactions_web.queries import PAGE_SIZE
 from transactions_web.sync import SyncService
@@ -172,3 +173,20 @@ def test_app_runs_background_sync_on_startup(settings, fake_provider, monkeypatc
         assert client.get("/login").status_code == 200
 
     assert calls == [timedelta(hours=6)]
+
+
+def test_manual_sync_during_cooldown_says_so_instead_of_repeating_problems(settings, fake_provider, make_result):
+    fake_provider.result = make_result([], issues=[FetchIssue(code="gen.", message="Old warning")])
+    with TestClient(create_app(replace(settings, sync_cooldown=timedelta(minutes=15)))) as client:
+        csrf_pattern = r'name="csrf_token" value="([^"]+)"'
+        csrf = _find(csrf_pattern, client.get("/register").text)
+        client.post("/register", data={"username": "alice", "password": "password", "csrf_token": csrf})
+        # Logging in issues a new token.
+        csrf = _find(csrf_pattern, client.get("/settings").text)
+        client.post("/links", data={"provider": "fake", "token": "token", "csrf_token": csrf})
+
+        response = client.post("/sync", headers={"X-CSRF-Token": csrf, "HX-Request": "true"})
+
+    assert "Already synced in the last 15 minutes." in response.text
+    assert "Old warning" not in response.text
+    assert len(fake_provider.fetch_starts) == 1

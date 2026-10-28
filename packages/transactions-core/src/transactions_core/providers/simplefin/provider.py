@@ -2,7 +2,7 @@
 
 import base64
 import binascii
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
@@ -12,11 +12,13 @@ from ...errors import (
     ProviderError,
     ProviderUnavailableError,
 )
-from ...models import FetchResult
+from ...models import Account, Connection, FetchIssue, FetchResult, Transaction
 from ..base import Credentials, Provider
 from .parsing import parse_account_set
 
 PROTOCOL_VERSION = "2"
+MAX_REQUEST_RANGE = timedelta(days=90)
+"""Longest span SimpleFIN Bridge serves per request; it caps longer ones. Longer fetches are split."""
 
 
 class SimpleFinProvider(Provider):
@@ -53,6 +55,9 @@ class SimpleFinProvider(Provider):
         return {"access_url": access_url}
 
     async def fetch(self, start: datetime, end: datetime | None = None) -> FetchResult:
+        end = end or datetime.now(UTC)
+        if start.tzinfo is None or end.tzinfo is None:
+            raise ValueError("Datetimes passed to providers must be timezone-aware")
         try:
             base_url, auth = _split_access_url(self.credentials["access_url"])
         except (KeyError, ValueError) as e:
@@ -60,10 +65,19 @@ class SimpleFinProvider(Provider):
                 "Stored SimpleFIN credentials are invalid. Reconnect with a new setup token."
             ) from e
 
-        params = {"start-date": _epoch(start), "pending": "1", "version": PROTOCOL_VERSION}
-        if end is not None:
-            params["end-date"] = _epoch(end)
+        results = [
+            await self._fetch_window(base_url, auth, window_start, window_end)
+            for window_start, window_end in _request_windows(start, end)
+        ]
+        return _merge(results)
 
+    async def _fetch_window(self, base_url: str, auth: httpx.BasicAuth, start: datetime, end: datetime) -> FetchResult:
+        params = {
+            "start-date": _epoch(start),
+            "end-date": _epoch(end),
+            "pending": "1",
+            "version": PROTOCOL_VERSION,
+        }
         try:
             response = await self.client.get(f"{base_url}/accounts", params=params, auth=auth)
         except httpx.HTTPError as e:
@@ -118,7 +132,41 @@ def _split_access_url(access_url: str) -> tuple[str, httpx.BasicAuth]:
     return base_url, httpx.BasicAuth(url.username, url.password)
 
 
+def _request_windows(start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+    """Split ``[start, end)`` into windows no longer than ``MAX_REQUEST_RANGE``, newest first.
+
+    Always returns at least one window, so an empty range still fetches balances.
+    """
+    windows = []
+    while True:
+        window_start = max(start, end - MAX_REQUEST_RANGE)
+        windows.append((window_start, end))
+        if window_start <= start:
+            return windows
+        end = window_start
+
+
+def _merge(results: list[FetchResult]) -> FetchResult:
+    """Combine results fetched newest window first; the newest copy of each record wins."""
+    connections: dict[str, Connection] = {}
+    accounts: dict[tuple[str, str], Account] = {}
+    transactions: dict[tuple[str, str, str], Transaction] = {}
+    issues: dict[FetchIssue, None] = {}
+    for result in results:
+        for connection in result.connections:
+            connections.setdefault(connection.id, connection)
+        for account in result.accounts:
+            accounts.setdefault((account.connection_id, account.id), account)
+        for transaction in result.transactions:
+            transactions.setdefault((transaction.connection_id, transaction.account_id, transaction.id), transaction)
+        issues.update(dict.fromkeys(result.issues))
+    return FetchResult(
+        connections=list(connections.values()),
+        accounts=list(accounts.values()),
+        transactions=list(transactions.values()),
+        issues=list(issues),
+    )
+
+
 def _epoch(moment: datetime) -> str:
-    if moment.tzinfo is None:
-        raise ValueError("Datetimes passed to providers must be timezone-aware")
     return str(int(moment.timestamp()))

@@ -1,5 +1,7 @@
 import base64
-from datetime import UTC, datetime
+import copy
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -131,3 +133,62 @@ async def test_fetch_rejects_invalid_stored_credentials(client, access_url):
 async def test_fetch_rejects_naive_datetimes(provider):
     with pytest.raises(ValueError, match="timezone-aware"):
         await provider.fetch(datetime(2026, 1, 1))
+
+
+@respx.mock
+async def test_fetch_requests_at_most_90_days_at_a_time(provider, v2_account_set):
+    """SimpleFIN Bridge caps longer requests, so long ranges are split into windows."""
+    route = respx.get(ACCOUNTS_URL).respond(json=v2_account_set)
+    end = START + timedelta(days=200)
+
+    result = await provider.fetch(START, end)
+
+    windows = [
+        (int(call.request.url.params["start-date"]), int(call.request.url.params["end-date"])) for call in route.calls
+    ]
+    assert windows == [
+        (_ts(end - timedelta(days=90)), _ts(end)),
+        (_ts(end - timedelta(days=180)), _ts(end - timedelta(days=90))),
+        (_ts(START), _ts(end - timedelta(days=180))),
+    ]
+    # Records repeated across windows are merged.
+    assert [t.id for t in result.transactions] == ["TXN-1", "TXN-2"]
+    assert len(result.accounts) == len(result.issues) == 1
+
+
+@respx.mock
+async def test_fetch_keeps_newest_window_when_merging(provider, v2_account_set):
+    newer = copy.deepcopy(v2_account_set)
+    newer["accounts"][0]["balance"] = "999.99"
+    respx.get(ACCOUNTS_URL).mock(
+        side_effect=[httpx.Response(200, json=newer), httpx.Response(200, json=v2_account_set)]
+    )
+
+    result = await provider.fetch(START, START + timedelta(days=120))
+
+    assert result.accounts[0].balance == Decimal("999.99")
+
+
+@pytest.mark.parametrize("days", [0, 90])
+@respx.mock
+async def test_fetch_makes_one_request_for_up_to_90_days(provider, v2_account_set, days):
+    route = respx.get(ACCOUNTS_URL).respond(json=v2_account_set)
+
+    await provider.fetch(START, START + timedelta(days=days))
+
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_fetch_defaults_end_to_now(provider, v2_account_set):
+    route = respx.get(ACCOUNTS_URL).respond(json=v2_account_set)
+    start = datetime.now(UTC) - timedelta(days=1)
+
+    await provider.fetch(start)
+
+    end_date = int(route.calls.last.request.url.params["end-date"])
+    assert abs(end_date - datetime.now(UTC).timestamp()) < 60
+
+
+def _ts(moment: datetime) -> int:
+    return int(moment.timestamp())

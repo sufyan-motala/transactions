@@ -60,11 +60,14 @@ class SyncService:
 
         await self.sync_link(link_id)
 
-    async def sync_user(self, user_id: int) -> None:
-        """Sync each of a user's links that was not synced within the cooldown."""
+    async def sync_user(self, user_id: int) -> bool:
+        """Sync each of a user's links that was not synced within the cooldown.
+
+        Returns whether any link was synced.
+        """
         with Session(self._engine) as session:
             link_ids = session.scalars(select(Link.id).where(Link.user_id == user_id)).all()
-        await self._sync_each(link_ids, min_age=self._cooldown)
+        return await self._sync_each(link_ids, min_age=self._cooldown)
 
     async def sync_due(self, interval: timedelta) -> None:
         """Sync every link not attempted within ``interval``."""
@@ -75,22 +78,22 @@ class SyncService:
             ).all()
         await self._sync_each(link_ids, min_age=interval)
 
-    async def sync_link(self, link_id: int, min_age: timedelta = timedelta(0)) -> None:
+    async def sync_link(self, link_id: int, min_age: timedelta = timedelta(0)) -> bool:
         """Fetch and store a link's data, unless it was attempted less than ``min_age`` ago.
 
-        Failures are recorded on the link rather than raised.
+        Returns whether a sync was attempted. Failures are recorded on the link rather than raised.
         """
         async with self._locks[link_id]:
             with Session(self._engine) as session:
                 link = session.get(Link, link_id)
                 now = utcnow()
                 if link is None or (link.last_sync_attempt_at and now - link.last_sync_attempt_at < min_age):
-                    return
+                    return False
 
                 link.last_sync_attempt_at = now
                 start = link.last_synced_at - OVERLAP if link.last_synced_at else now - INITIAL_HISTORY
                 try:
-                    result = await self._fetch(link, start)
+                    result = await self._fetch(link, start, now)
                 except ProviderError as e:
                     link.last_sync_error = str(e)
                 except DecryptionError:
@@ -106,20 +109,25 @@ class SyncService:
                     link.last_sync_error = None
                     link.sync_issues = [issue.message for issue in result.issues]
                 session.commit()
+                return True
 
-    async def _sync_each(self, link_ids: Sequence[int], min_age: timedelta) -> None:
-        """Sync links concurrently, so one failing (e.g. deleted mid-sync) does not stop the others."""
+    async def _sync_each(self, link_ids: Sequence[int], min_age: timedelta) -> bool:
+        """Sync links concurrently, so one failing (e.g. deleted mid-sync) does not stop the others.
+
+        Returns whether any link was synced.
+        """
         results = await asyncio.gather(
             *(self.sync_link(link_id, min_age=min_age) for link_id in link_ids), return_exceptions=True
         )
         for link_id, result in zip(link_ids, results, strict=True):
             if isinstance(result, BaseException):
                 logger.error("Could not save sync of link %s", link_id, exc_info=result)
+        return any(result is True for result in results)
 
-    async def _fetch(self, link: Link, start: datetime) -> FetchResult:
+    async def _fetch(self, link: Link, start: datetime, end: datetime) -> FetchResult:
         credentials = json.loads(self._encryptor.decrypt(link.encrypted_credentials))
         provider = get_provider_class(link.provider)(credentials, self._client)
-        return await provider.fetch(start)
+        return await provider.fetch(start, end)
 
 
 async def run_background_sync(service: SyncService, interval: timedelta) -> None:

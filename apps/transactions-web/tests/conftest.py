@@ -40,6 +40,7 @@ class FakeProvider(Provider):
     display_name = "Fake Bank"
     result: ClassVar[FetchResult | Exception]
     fetch_starts: ClassVar[list[datetime]]
+    fetch_ends: ClassVar[list[datetime | None]]
 
     @classmethod
     async def connect(cls, setup_token: str, client: httpx.AsyncClient) -> Credentials:
@@ -49,6 +50,7 @@ class FakeProvider(Provider):
 
     async def fetch(self, start: datetime, end: datetime | None = None) -> FetchResult:
         FakeProvider.fetch_starts.append(start)
+        FakeProvider.fetch_ends.append(end)
         if isinstance(FakeProvider.result, Exception):
             raise FakeProvider.result
         return FakeProvider.result
@@ -105,6 +107,7 @@ def fake_provider(monkeypatch) -> type[FakeProvider]:
     monkeypatch.setitem(PROVIDERS, FakeProvider.name, FakeProvider)
     FakeProvider.result = make_result([])
     FakeProvider.fetch_starts = []
+    FakeProvider.fetch_ends = []
     return FakeProvider
 
 

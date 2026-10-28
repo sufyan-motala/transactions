@@ -38,14 +38,23 @@ def more_transactions(request: Request, before: int, user: CurrentUser, session:
 
 @router.post("/sync", response_class=HTMLResponse, dependencies=[CsrfProtected])
 async def sync(request: Request, user: CurrentUser, session: DbSession, settings: AppSettings, sync: Sync):
-    await sync.sync_user(user.id)
+    synced = await sync.sync_user(user.id)
     # The sync committed in its own session; don't read stale state from this one.
     session.expire_all()
+    sync_status = queries.sync_status(session, user.id)
+
+    if synced:
+        notices, notice_tone = sync_status.problems, "error"
+    else:
+        cooldown_minutes = int(settings.sync_cooldown.total_seconds() // 60)
+        notices, notice_tone = [f"Already synced in the last {cooldown_minutes} minutes."], "info"
     return render(
         request,
         "partials/sync_result.html",
         {
-            "sync_status": queries.sync_status(session, user.id),
+            "sync_status": sync_status,
+            "notices": notices,
+            "notice_tone": notice_tone,
             **_transaction_list(session, user.id, settings.timezone),
         },
     )

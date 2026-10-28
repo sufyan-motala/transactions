@@ -51,6 +51,7 @@ async def test_connect_stores_encrypted_credentials_and_initial_history(
     assert link.last_synced_at == NOW
     assert link.last_sync_error is None
     assert fake_provider.fetch_starts == [NOW - INITIAL_HISTORY]
+    assert fake_provider.fetch_ends == [NOW]
 
     with Session(engine) as session:
         connection = session.scalars(select(Connection)).one()

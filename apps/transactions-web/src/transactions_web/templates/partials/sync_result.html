@@ -1,7 +1,7 @@
-{# Response to a manual sync: the refreshed list, plus out-of-band status and problems. #}
+{# Response to a manual sync: the refreshed list, plus out-of-band status and notices. #}
 {% import "partials/components.html" as ui %}
 {% include "partials/transaction_list.html" %}
 {% with oob = true %}
 {% include "partials/sync_status.html" %}
 {% endwith %}
-{{ ui.toast(sync_status.problems, oob=true) }}
+{{ ui.toast(notices, oob=true, tone=notice_tone) }}
