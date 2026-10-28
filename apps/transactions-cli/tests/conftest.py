@@ -9,6 +9,7 @@ from keyring.backend import KeyringBackend
 from keyring.errors import NoKeyringError
 from typer.testing import CliRunner
 
+from transactions_cli import config
 from transactions_core import (
     Account,
     Connection,
@@ -20,7 +21,6 @@ from transactions_core import (
     Transaction,
 )
 from transactions_core.providers.registry import PROVIDERS
-from transactions_cli import config
 
 
 class FakeProvider(Provider):

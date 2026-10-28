@@ -1,132 +1,170 @@
-# Transactions Monorepo
+# Transactions
 
-A self-hosted financial tracking suite built with **Python 3.12**, **FastAPI**, **HTMX**, and **SimpleFin**. This monorepo is managed by [`uv`](https://github.com/astral-sh/uv).
+A self-hosted viewer for your bank accounts and transactions, aggregated from
+financial data providers. Built with **Python**, **FastAPI**, **HTMX** and
+**SQLite**, and managed as a [`uv`](https://github.com/astral-sh/uv) workspace.
+
+Supported providers:
+
+- **[SimpleFIN](https://www.simplefin.org)**: available now
+- **Canada's Consumer-Driven Banking**: planned once its technical standard is published
 
 > [!IMPORTANT]
-> To use this application, you must first link your bank accounts on [SimpleFIN](https://beta-bridge.simplefin.org) to obtain a setup token.
+> To use SimpleFIN, first link your bank accounts through a SimpleFIN server such as
+> [SimpleFIN Bridge](https://bridge.simplefin.org) to get a **setup token**.
 
-## 🚀 Run with Docker Compose (Recommended)
+## Repository layout
 
-This is the standard way to run the **Web App** in production or on a home server.
+| Path | Purpose |
+| --- | --- |
+| `packages/transactions-core` | Provider-neutral models, the provider interface and registry, and provider implementations |
+| `apps/transactions-web` | The web app: accounts, background sync and the transaction feed |
+| `apps/transactions-cli` | A command-line client for quick checks and scripting |
+
+## 🚀 Run with Docker Compose
 
 ### 1. Create a `.env` file
 
-Create a file named `.env` in the root directory. This file will store your security keys so they aren't hardcoded in git.
-
 ```ini
-# .env
-# Security key for session signing and database encryption.
-# Generate a random string (e.g., `openssl rand -hex 32`)
-SECRET_KEY=replace_this_with_a_long_secure_random_string
+# Required. Signs sessions and encrypts stored bank credentials.
+# Generate with: openssl rand -hex 32
+SECRET_KEY=replace_with_at_least_32_random_characters
+
+# Optional; see Configuration below.
+TZ=America/Toronto
 ```
 
-### 2. Start the Service
+> [!WARNING]
+> Changing `SECRET_KEY` later signs everyone out and makes stored bank credentials
+> unreadable, so every connection has to be added again.
 
-Run the following command to start the web server in the background:
+### 2. Start the service
 
 ```bash
-docker-compose up -d
+docker compose up -d
 ```
 
-* **Web Interface**: [http://localhost:8000](https://www.google.com/search?q=http://localhost:8000)
-* **Data Storage**: Data is persisted in the `transaction_data` Docker volume.
+Then open [http://localhost:8000](http://localhost:8000), create an account, go to
+**Settings** and paste your setup token.
+
+Data is stored in the `transaction_data` volume. Database migrations run
+automatically when the container starts.
+
+### Configuration
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `SECRET_KEY` | *(required)* | At least 32 random characters. |
+| `TZ` | `UTC` | [Time zone](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) used to display dates and group transactions by month. |
+| `SYNC_INTERVAL_MINUTES` | `360` | How often connections are synced in the background. `0` disables background sync. |
+| `SYNC_COOLDOWN_MINUTES` | `15` | Minimum time between syncs of a connection, including manual syncs. Protects provider rate limits. |
+| `SECURE_COOKIES` | `false` | Set to `true` when serving over HTTPS (e.g. behind a reverse proxy) so the session cookie is never sent over plain HTTP. |
+| `PORT` | `8000` | Port the server listens on inside the container. |
+| `DATABASE_URL` | SQLite in `$XDG_DATA_HOME/transactions-web` | SQLAlchemy URL, to store data elsewhere. |
+
+Run a single instance (one container, one worker). The app runs its own
+background sync, which would be duplicated by additional workers.
+
+### How syncing works
+
+Pages always load from the local database. Each connection is synced in the
+background every `SYNC_INTERVAL_MINUTES`, or when you press the refresh button,
+at most once per `SYNC_COOLDOWN_MINUTES`.
+
+The first sync fetches 90 days of history. Later syncs re-fetch from two weeks
+before the last successful sync, so late-posting and amended transactions are
+picked up. History older than that is kept. Pending transactions that the
+provider stops returning are removed.
+
+If a sync fails, the previous data stays visible and the problem is shown on the
+**Settings** page.
+
+### Upgrading from an earlier version
+
+Earlier versions stored data in `app.db`. This version starts a new database
+(`transactions.db`), so create your account and add your connections again.
+The old file can be deleted.
 
 ---
 
-## 🖥️ CLI Tool Usage (`transactions-cli`)
+## 🖥️ CLI (`transactions-cli`)
 
-The CLI is perfect for quick checks or cron jobs. It runs locally and stores credentials in your system's secure keyring.
-
-### Running the CLI
-
-You can run the CLI using `uv` from the root of the repo:
+The CLI talks to the provider directly and keeps nothing but the credentials,
+which are encrypted with a key stored in your system keyring.
 
 ```bash
-uv run finance [COMMAND] [OPTIONS]
+uv run finance setup --token <SETUP_TOKEN>   # connect (replaces any existing connection)
+uv run finance accounts                      # balances
+uv run finance view --days 30                # recent transactions, newest first
 ```
 
-### Command Reference
+| Command | Options |
+| --- | --- |
+| `setup [PROVIDER]` | `--token`, `-t` *(required)*: one-time setup token. `PROVIDER` defaults to `simplefin`. |
+| `accounts` | `--json`: print JSON instead of a table. |
+| `view` | `--days`, `-d` (default `30`): days of history. `--json`: print JSON instead of a table. |
 
-#### 1. `setup`
+JSON output keeps amounts exact as strings and dates in ISO 8601. Warnings from
+the provider are printed to stderr, so JSON can be piped straight into `jq`.
 
-Initializes a connection to a financial provider.
+### Machines without a keyring
+
+On servers and in cron jobs, where there is no system keyring, provide the
+encryption key through an environment variable instead:
 
 ```bash
-uv run finance setup [PROVIDER] --token [TOKEN]
+export TRANSACTIONS_CLI_KEY=$(openssl rand -hex 32)   # store this securely; it must stay the same
+uv run finance setup --token <SETUP_TOKEN>
 ```
 
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `PROVIDER` | Argument | `simplefin` | The name of the provider to use. Currently only supports `simplefin`. |
-| `--token`, `-t` | **Required** | N/A | The Setup Token provided by SimpleFin. |
-
-#### 2. `accounts`
-
-Lists all connected bank accounts and their current balances.
-
-```bash
-uv run finance accounts [--json]
-```
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--json` | Option | `False` | If set, outputs the data as a raw JSON string instead of a formatted table. |
-
-#### 3. `view`
-
-Fetches and displays transactions for a specific time range.
-
-```bash
-uv run finance view [--days N] [--json]
-```
-
-| Argument | Type | Default | Description |
-| --- | --- | --- | --- |
-| `--days`, `-d` | Option | `30` | The number of days of history to fetch (counting back from today). |
-| `--json` | Option | `False` | If set, outputs JSON. Useful for piping data to other tools (e.g., `jq`). |
+The configuration is stored in `$XDG_CONFIG_HOME/transactions-cli/config.json`
+(default `~/.config/...`), readable only by you.
 
 ---
 
-## 🛠️ Development Setup (Local)
+## 🛠️ Development
 
-If you want to contribute code or run the web app outside of Docker.
-
-### Prerequisites
-
-1. **Install `uv**`:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then:
 
 ```bash
-curl -LsSf [https://astral.sh/uv/install.sh](https://astral.sh/uv/install.sh) | sh
+uv sync                                   # install all packages and dev tools
+SECRET_KEY=$(openssl rand -hex 32) uv run web   # http://127.0.0.1:8000, reloads on changes
 ```
 
-1. **Sync Dependencies**:
+Locally the database is stored in your user data directory
+(`~/.local/share/transactions-web` by default).
+
+### Checks
+
+These run in CI on every push and pull request:
 
 ```bash
-uv sync
+uv run ruff check .          # lint
+uv run ruff format .         # format
+uv run pyright               # type-check
+uv run pytest                # test
 ```
 
-### Running the Web App Locally
+### Changing the database schema
 
-1. Set the required environment variable (or let it default to development mode):
+Edit the models in `apps/transactions-web/src/transactions_web/models.py`, then
+generate a migration and review it before committing:
 
 ```bash
-export SECRET_KEY=dev-key
+uv run alembic -c apps/transactions-web/alembic.ini revision --autogenerate -m "Describe the change"
 ```
 
-1. Run the app:
+The app applies new migrations on startup.
 
-```bash
-uv run web
-```
+### Adding a provider
 
-1. The app will be available at `http://localhost:8000`. Database files will be stored in your OS's default data directory (e.g., `~/Library/Application Support/transactions-web` on macOS).
+1. Create a module under `packages/transactions-core/src/transactions_core/providers/`
+   with a subclass of `Provider` that implements:
+   - `connect(setup_token)`: exchange a setup token for credentials
+   - `fetch(start, end)`: return a `FetchResult`
+2. Follow the provider's specification fully. Map fields to the neutral models in
+   `transactions_core.models`, and keep anything without an equivalent in `extra`.
+3. Register the class in `providers/registry.py`.
+4. Add tests with recorded responses, as in `packages/transactions-core/tests`.
 
-### Running Tests (Manual)
-
-You can test the core logic by entering the virtual environment:
-
-```bash
-uv run python
->>> from transactions_core import SimpleFinProvider
->>> # Import and test classes interactively...
-```
+The web app and the CLI pick the new provider up from the registry.

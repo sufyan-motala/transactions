@@ -1,5 +1,5 @@
 import re
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import ClassVar
@@ -121,7 +121,7 @@ def settings(tmp_path) -> Settings:
 
 
 @pytest.fixture
-def engine(settings) -> Engine:
+def engine(settings) -> Iterator[Engine]:
     engine = create_db_engine(settings.database_url)
     run_migrations(engine)
     yield engine
@@ -138,13 +138,13 @@ def user_id(engine) -> int:
 
 
 @pytest.fixture
-async def sync_service(engine, fake_provider) -> SyncService:
+async def sync_service(engine, fake_provider) -> AsyncIterator[SyncService]:
     async with httpx.AsyncClient() as client:
         yield SyncService(engine, Encryptor.from_secret(SECRET_KEY), client, cooldown=timedelta(minutes=15))
 
 
 @pytest.fixture
-def client(settings, fake_provider) -> TestClient:
+def client(settings, fake_provider) -> Iterator[TestClient]:
     with TestClient(create_app(settings)) as client:
         yield client
 
@@ -154,8 +154,9 @@ def csrf(client) -> Callable[[], str]:
     """Returns the CSRF token of the client's current session."""
 
     def token() -> str:
-        page = client.get("/login").text
-        return re.search(r'name="csrf_token" value="([^"]+)"', page).group(1)
+        match = re.search(r'name="csrf_token" value="([^"]+)"', client.get("/login").text)
+        assert match, "page has no CSRF token"
+        return match.group(1)
 
     return token
 

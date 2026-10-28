@@ -27,3 +27,9 @@ config.json
 .vscode
 .idea
 *.swp
+
+# Not needed in the image
+.github
+**/tests
+.pytest_cache
+.ruff_cache

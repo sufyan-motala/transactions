@@ -11,6 +11,13 @@ from transactions_web.sync import SyncService
 NOW = datetime.now(UTC)
 
 
+def _find(pattern: str, text: str) -> str:
+    """The first group of ``pattern`` in ``text``, failing the test if absent."""
+    match = re.search(pattern, text)
+    assert match, f"{pattern!r} not found"
+    return match.group(1)
+
+
 def _connect(client, csrf, token="token"):
     return client.post("/links", data={"provider": "fake", "token": token, "csrf_token": csrf()})
 
@@ -117,7 +124,7 @@ def test_infinite_scroll_pages_through_transactions(
     _connect(client, csrf)
 
     first_page = client.get("/").text
-    cursor = re.search(r"/transactions\?before=(\d+)", first_page).group(1)
+    cursor = _find(r"/transactions\?before=(\d+)", first_page)
     second_page = client.get(f"/transactions?before={cursor}").text
 
     payees = re.findall(r"Payee \d{3}", first_page + second_page)
@@ -131,7 +138,7 @@ def test_users_only_see_their_own_data(client, csrf, register, fake_provider, ma
     register("alice")
     fake_provider.result = make_result([make_transaction("T1", NOW, payee="Alice Payee")])
     _connect(client, csrf)
-    alice_link_id = re.search(r"/links/(\d+)/delete", client.get("/settings").text).group(1)
+    alice_link_id = _find(r"/links/(\d+)/delete", client.get("/settings").text)
 
     register("bob")
     assert "Alice Payee" not in client.get("/").text
@@ -141,7 +148,7 @@ def test_users_only_see_their_own_data(client, csrf, register, fake_provider, ma
 
 def test_disconnect_removes_link(client, csrf, register):
     register()
-    link_id = re.search(r"/links/(\d+)/delete", _connect(client, csrf).text).group(1)
+    link_id = _find(r"/links/(\d+)/delete", _connect(client, csrf).text)
 
     response = client.post(f"/links/{link_id}/delete", data={"csrf_token": csrf()})
 

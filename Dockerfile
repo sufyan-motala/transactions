@@ -1,44 +1,36 @@
-# Use the official uv image with Python 3.12 (Bookworm Slim)
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
 
-# Configure uv: compile bytecode for faster startup, use copy mode for safety
-ENV UV_COMPILE_BYTECODE=1
-ENV UV_LINK_MODE=copy
-
-# Add the virtual environment to PATH so we can run `uvicorn` directly
-ENV PATH="/app/.venv/bin:$PATH"
-
-# Set data location for the app
-ENV XDG_DATA_HOME=/data
+# Compile bytecode for faster startup; copy (not link) packages into the venv.
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
 
 WORKDIR /app
 
-# --- LAYER 1: Dependency Installation (Cached) ---
-# Copy the root workspace definitions
+# --- Third-party dependencies (cached until uv.lock changes) ---
+# uv needs every workspace member's manifest to validate the lockfile, but only
+# the web app's dependencies are installed.
 COPY pyproject.toml uv.lock ./
+COPY packages/transactions-core/pyproject.toml packages/transactions-core/
+COPY apps/transactions-web/pyproject.toml apps/transactions-web/
+COPY apps/transactions-cli/pyproject.toml apps/transactions-cli/
+RUN uv sync --frozen --no-dev --package transactions-web --no-install-workspace
 
-# Copy member manifests (Maintain directory structure exactly as in repo)
-# We must copy ALL workspace members defined in uv.lock, otherwise sync will fail
-COPY packages/transactions-core/pyproject.toml ./packages/transactions-core/
-COPY apps/transactions-web/pyproject.toml ./apps/transactions-web/
-COPY apps/transactions-cli/pyproject.toml ./apps/transactions-cli/
+# --- Application code ---
+COPY packages/transactions-core packages/transactions-core
+COPY apps/transactions-web apps/transactions-web
+RUN uv sync --frozen --no-dev --package transactions-web --no-editable
 
-# Install dependencies only (no project code yet)
-RUN uv sync --frozen --no-install-project
+# --- Runtime ---
+RUN useradd --system --uid 1000 --no-create-home app \
+    && mkdir -p /data \
+    && chown app /data
+USER app
 
-# --- LAYER 2: Application Code ---
-# Copy the actual source code
-COPY packages ./packages
-COPY apps ./apps
-
-# Install the project itself
-RUN uv sync --frozen
-
-# --- LAYER 3: Runtime Setup ---
-# Create volume mount point for SQLite DB
-RUN mkdir -p /data/transactions-web && chmod 777 /data/transactions-web
-
+ENV PATH="/app/.venv/bin:$PATH" \
+    XDG_DATA_HOME=/data \
+    PORT=8000
+VOLUME /data
 EXPOSE 8000
 
-# Run the web application
-CMD ["uvicorn", "transactions_web.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# One worker: the app runs its own background sync, which must not be duplicated.
+CMD ["sh", "-c", "exec uvicorn transactions_web.main:app --host 0.0.0.0 --port \"$PORT\""]
