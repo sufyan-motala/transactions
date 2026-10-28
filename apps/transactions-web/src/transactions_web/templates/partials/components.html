@@ -88,6 +88,29 @@
 </button>
 {% endmacro %}
 
+{#
+  A switch for whether an item shows on the dashboard. It posts `hidden` to `url`
+  and replaces the enclosing link card with the response. While a parent is hidden
+  (`parent_hidden`), the item is hidden too, so its switch shows off and is locked;
+  its own setting is kept for when the parent is shown again.
+#}
+{% macro visibility_toggle(url, hidden, label, csrf_token, parent_hidden=false) %}
+{% set shown = not hidden and not parent_hidden %}
+<form action="{{ url }}" method="post" hx-post="{{ url }}" hx-target="closest .link-card" hx-swap="outerHTML" class="shrink-0 flex">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+  <input type="hidden" name="hidden" value="{{ 'false' if hidden else 'true' }}" />
+  <button
+    role="switch"
+    aria-checked="{{ 'true' if shown else 'false' }}"
+    aria-label="Show {{ label }} on the dashboard"
+    {% if parent_hidden %}disabled title="Hidden because a connection above it is hidden"{% endif %}
+    class="relative inline-flex h-6 w-11 items-center rounded-full transition-colors {{ 'bg-green-500' if shown else 'bg-gray-700' }} disabled:opacity-40 disabled:cursor-not-allowed"
+  >
+    <span class="inline-block h-5 w-5 rounded-full bg-white shadow transition-transform {{ 'translate-x-[22px]' if shown else 'translate-x-0.5' }}"></span>
+  </button>
+</form>
+{% endmacro %}
+
 {% macro error_badge(text) %}
 <div class="bg-red-500/10 border border-red-500/20 text-red-200 p-3 rounded-lg mb-6 text-sm flex items-center gap-2" role="alert">
   {{ alert() }} {{ text }}

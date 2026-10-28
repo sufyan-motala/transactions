@@ -40,8 +40,8 @@
       {{ ui.bank("text-gray-600 w-10 h-10") }}
     </div>
     {% if has_links %}
-    <h3 class="text-xl font-bold text-white mb-2">No transactions yet</h3>
-    <p class="text-sm text-gray-500">They will appear here after the next sync.</p>
+    <h3 class="text-xl font-bold text-white mb-2">No transactions to show</h3>
+    <p class="text-sm text-gray-500">New transactions appear after each sync. Connections and accounts hidden in <a href="/settings" class="underline hover:text-white">Settings</a> are not shown.</p>
     {% else %}
     <h3 class="text-xl font-bold text-white mb-6">No connections</h3>
     <a href="/settings" class="bg-white hover:bg-gray-200 text-black px-8 py-3 rounded-xl font-bold transition-colors">Add Connection</a>

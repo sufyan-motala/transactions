@@ -7,13 +7,16 @@ link it was fetched through::
 
 ``external_id`` columns hold the provider's identifier, which is only unique
 within the parent row.
+
+``hidden`` on a link, connection or account hides it and everything below it
+from the dashboard, without changing the children's own setting.
 """
 
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import ForeignKey, Index, UniqueConstraint
+from sqlalchemy import ForeignKey, Index, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base, utcnow
@@ -46,6 +49,8 @@ class Link(Base):
     """Why the last attempt fetched nothing; cleared on success."""
     sync_issues: Mapped[list[str]] = mapped_column(default=list)
     """Partial problems the provider reported on the last successful sync."""
+    hidden: Mapped[bool] = mapped_column(default=False, server_default=false())
+    """Hide everything from this link on the dashboard. It keeps syncing."""
 
 
 class Connection(Base):
@@ -60,6 +65,8 @@ class Connection(Base):
     name: Mapped[str]
     institution_id: Mapped[str | None]
     institution_url: Mapped[str | None]
+    hidden: Mapped[bool] = mapped_column(default=False, server_default=false())
+    """Hide this connection's accounts on the dashboard. It keeps syncing."""
 
 
 class Account(Base):
@@ -75,6 +82,8 @@ class Account(Base):
     available_balance: Mapped[Decimal | None]
     balance_date: Mapped[datetime]
     extra: Mapped[dict[str, Any]] = mapped_column(default=dict)
+    hidden: Mapped[bool] = mapped_column(default=False, server_default=false())
+    """Hide this account's transactions on the dashboard. It keeps syncing."""
 
 
 class Transaction(Base):

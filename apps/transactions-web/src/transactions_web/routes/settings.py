@@ -1,12 +1,16 @@
-from fastapi import APIRouter, HTTPException, Request, status
-from fastapi.responses import HTMLResponse, RedirectResponse
+from typing import Annotated
+
+from fastapi import APIRouter, Form, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from sqlalchemy.orm import Session
 
 from transactions_core import PROVIDERS
 
 from .. import queries
 from ..auth import CsrfProtected, CurrentUser
 from ..dependencies import DbSession
-from ..templating import render
+from ..models import Connection
+from ..templating import is_htmx, render
 
 router = APIRouter()
 
@@ -26,10 +30,52 @@ def settings_page(request: Request, user: CurrentUser, session: DbSession):
 
 @router.post("/links/{link_id}/delete", dependencies=[CsrfProtected])
 def disconnect(link_id: int, user: CurrentUser, session: DbSession):
-    link = queries.owned_link(session, user.id, link_id)
-    if link is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND)
+    link = _owned(queries.owned_link(session, user.id, link_id))
     # Connections, accounts and transactions are removed by ON DELETE CASCADE.
     session.delete(link)
     session.commit()
     return RedirectResponse("/settings", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/links/{link_id}/visibility", dependencies=[CsrfProtected])
+def set_link_visibility(
+    request: Request, link_id: int, hidden: Annotated[bool, Form()], user: CurrentUser, session: DbSession
+):
+    link = _owned(queries.owned_link(session, user.id, link_id))
+    link.hidden = hidden
+    return _visibility_saved(request, session, user.id, link.id)
+
+
+@router.post("/connections/{connection_id}/visibility", dependencies=[CsrfProtected])
+def set_connection_visibility(
+    request: Request, connection_id: int, hidden: Annotated[bool, Form()], user: CurrentUser, session: DbSession
+):
+    connection = _owned(queries.owned_connection(session, user.id, connection_id))
+    connection.hidden = hidden
+    return _visibility_saved(request, session, user.id, connection.link_id)
+
+
+@router.post("/accounts/{account_id}/visibility", dependencies=[CsrfProtected])
+def set_account_visibility(
+    request: Request, account_id: int, hidden: Annotated[bool, Form()], user: CurrentUser, session: DbSession
+):
+    account = _owned(queries.owned_account(session, user.id, account_id))
+    account.hidden = hidden
+    connection = session.get_one(Connection, account.connection_id)
+    return _visibility_saved(request, session, user.id, connection.link_id)
+
+
+def _owned[T](item: T | None) -> T:
+    """The item, or a 404 if it does not exist or belongs to another user."""
+    if item is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND)
+    return item
+
+
+def _visibility_saved(request: Request, session: Session, user_id: int, link_id: int) -> Response:
+    """Commit, then re-render the link's card, since its children's toggles may have changed too."""
+    session.commit()
+    if not is_htmx(request):
+        return RedirectResponse("/settings", status_code=status.HTTP_303_SEE_OTHER)
+    [summary] = queries.link_summaries(session, user_id, link_id)
+    return render(request, "partials/link_card.html", {"summary": summary})

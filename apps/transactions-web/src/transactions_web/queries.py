@@ -13,6 +13,9 @@ from .models import Account, Connection, Link, Transaction
 
 PAGE_SIZE = 50
 
+_visible = (Link.hidden.is_(False), Connection.hidden.is_(False), Account.hidden.is_(False))
+"""Shown on the dashboard: hiding a link or connection hides everything below it."""
+
 
 @dataclass(frozen=True)
 class TransactionRow:
@@ -29,9 +32,15 @@ class TransactionPage:
 
 
 @dataclass(frozen=True)
+class ConnectionSummary:
+    connection: Connection
+    accounts: list[Account]
+
+
+@dataclass(frozen=True)
 class LinkSummary:
     link: Link
-    accounts: list[tuple[Account, Connection]]
+    connections: list[ConnectionSummary]
 
     @property
     def provider_name(self) -> str:
@@ -53,7 +62,7 @@ def transaction_page(session: Session, user_id: int, before: int | None = None) 
         .join(Account, Transaction.account_id == Account.id)
         .join(Connection, Account.connection_id == Connection.id)
         .join(Link, Connection.link_id == Link.id)
-        .where(Link.user_id == user_id)
+        .where(Link.user_id == user_id, *_visible)
         .order_by(Transaction.occurred_at.desc(), Transaction.id.desc())
         .limit(PAGE_SIZE + 1)
     )
@@ -78,19 +87,28 @@ def links(session: Session, user_id: int) -> list[Link]:
     return list(session.scalars(select(Link).where(Link.user_id == user_id).order_by(Link.created_at)))
 
 
-def link_summaries(session: Session, user_id: int) -> list[LinkSummary]:
-    user_links = links(session, user_id)
-    accounts = session.execute(
-        select(Account, Connection)
-        .join(Connection, Account.connection_id == Connection.id)
-        .where(Connection.link_id.in_([link.id for link in user_links]))
-        .order_by(Connection.name, Account.name)
-    )
+def link_summaries(session: Session, user_id: int, link_id: int | None = None) -> list[LinkSummary]:
+    """Each of the user's links with its connections and accounts; only ``link_id`` if given."""
+    user_links = [link for link in links(session, user_id) if link_id is None or link.id == link_id]
+    link_ids = [link.id for link in user_links]
+    connections = session.scalars(
+        select(Connection).where(Connection.link_id.in_(link_ids)).order_by(Connection.name, Connection.id)
+    ).all()
+    accounts = session.scalars(
+        select(Account)
+        .where(Account.connection_id.in_([connection.id for connection in connections]))
+        .order_by(Account.name, Account.id)
+    ).all()
 
-    accounts_by_link: defaultdict[int, list[tuple[Account, Connection]]] = defaultdict(list)
-    for account, connection in accounts:
-        accounts_by_link[connection.link_id].append((account, connection))
-    return [LinkSummary(link=link, accounts=accounts_by_link[link.id]) for link in user_links]
+    accounts_by_connection: defaultdict[int, list[Account]] = defaultdict(list)
+    for account in accounts:
+        accounts_by_connection[account.connection_id].append(account)
+    connections_by_link: defaultdict[int, list[ConnectionSummary]] = defaultdict(list)
+    for connection in connections:
+        connections_by_link[connection.link_id].append(
+            ConnectionSummary(connection=connection, accounts=accounts_by_connection[connection.id])
+        )
+    return [LinkSummary(link=link, connections=connections_by_link[link.id]) for link in user_links]
 
 
 def sync_status(session: Session, user_id: int) -> SyncStatus:
@@ -106,3 +124,13 @@ def sync_status(session: Session, user_id: int) -> SyncStatus:
 
 def owned_link(session: Session, user_id: int, link_id: int) -> Link | None:
     return session.scalar(select(Link).where(Link.id == link_id, Link.user_id == user_id))
+
+
+def owned_connection(session: Session, user_id: int, connection_id: int) -> Connection | None:
+    return session.scalar(select(Connection).join(Link).where(Connection.id == connection_id, Link.user_id == user_id))
+
+
+def owned_account(session: Session, user_id: int, account_id: int) -> Account | None:
+    return session.scalar(
+        select(Account).join(Connection).join(Link).where(Account.id == account_id, Link.user_id == user_id)
+    )

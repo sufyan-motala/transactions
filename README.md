@@ -80,6 +80,13 @@ provider stops returning are removed.
 If a sync fails, the previous data stays visible and the problem is shown on the
 **Settings** page.
 
+### Hiding connections and accounts
+
+In **Settings**, each connection, each bank within it, and each account has a
+switch for whether it shows on the dashboard. Hiding a connection or bank hides
+everything under it; showing it again restores each account's own setting.
+Hidden items keep syncing, so their history is complete if you show them again.
+
 ### Upgrading from an earlier version
 
 Earlier versions stored data in `app.db`. This version starts a new database

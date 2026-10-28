@@ -85,10 +85,11 @@ def _configure_sqlite(dbapi_connection: Any, connection_record: Any) -> None:
     cursor.close()
 
 
-def run_migrations(engine: Engine) -> None:
-    """Upgrade the database schema to the latest migration."""
+def run_migrations(engine: Engine, revision: str = "head") -> None:
+    """Upgrade the database schema to ``revision``, by default the latest migration."""
     config = AlembicConfig()
     config.set_main_option("script_location", MIGRATIONS_LOCATION)
-    with engine.begin() as connection:
+    # Not in a transaction: the migration environment manages its own (see migrations/env.py).
+    with engine.connect() as connection:
         config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+        command.upgrade(config, revision)
