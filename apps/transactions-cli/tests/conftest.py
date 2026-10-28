@@ -26,6 +26,7 @@ from transactions_core.providers.registry import PROVIDERS
 class FakeProvider(Provider):
     name = "fake"
     display_name = "Fake Bank"
+    description = "A provider for tests."
     received_credentials: ClassVar[list[Credentials]] = []
 
     @classmethod

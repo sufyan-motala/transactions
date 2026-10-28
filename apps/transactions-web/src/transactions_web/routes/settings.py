@@ -1,14 +1,12 @@
-from typing import Annotated
-
-from fastapi import APIRouter, Form, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from transactions_core import PROVIDERS, ProviderError
+from transactions_core import PROVIDERS
 
 from .. import queries
 from ..auth import CsrfProtected, CurrentUser
-from ..dependencies import DbSession, Sync
-from ..templating import flash_error, render
+from ..dependencies import DbSession
+from ..templating import render
 
 router = APIRouter()
 
@@ -24,21 +22,6 @@ def settings_page(request: Request, user: CurrentUser, session: DbSession):
             "providers": list(PROVIDERS.values()),
         },
     )
-
-
-@router.post("/links", dependencies=[CsrfProtected])
-async def connect(
-    request: Request,
-    user: CurrentUser,
-    sync: Sync,
-    provider: Annotated[str, Form()],
-    token: Annotated[str, Form()],
-):
-    try:
-        await sync.connect(user.id, provider, token)
-    except ProviderError as e:
-        flash_error(request, f"Could not connect: {e}")
-    return RedirectResponse("/settings", status_code=status.HTTP_303_SEE_OTHER)
 
 
 @router.post("/links/{link_id}/delete", dependencies=[CsrfProtected])

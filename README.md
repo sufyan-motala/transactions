@@ -44,8 +44,9 @@ TZ=America/Toronto
 docker compose up -d
 ```
 
-Then open [http://localhost:8000](http://localhost:8000), create an account, go to
-**Settings** and paste your setup token.
+Then open [http://localhost:8000](http://localhost:8000), create an account, and
+go to **Settings → Add Connection**. Choose your provider and follow its steps;
+for SimpleFIN, that means pasting a setup token.
 
 Data is stored in the `transaction_data` volume. Database migrations run
 automatically when the container starts.
@@ -159,12 +160,18 @@ The app applies new migrations on startup.
 ### Adding a provider
 
 1. Create a module under `packages/transactions-core/src/transactions_core/providers/`
-   with a subclass of `Provider` that implements:
+   with a subclass of `Provider` that sets `name`, `display_name` and `description`,
+   and implements:
    - `connect(setup_token)`: exchange a setup token for credentials
    - `fetch(start, end)`: return a `FetchResult`
 2. Follow the provider's specification fully. Map fields to the neutral models in
    `transactions_core.models`, and keep anything without an equivalent in `extra`.
 3. Register the class in `providers/registry.py`.
-4. Add tests with recorded responses, as in `packages/transactions-core/tests`.
+4. Add the web app's connect form at
+   `apps/transactions-web/src/transactions_web/templates/connect/<name>.html`.
+   It walks the user through the provider's setup and ends by posting the setup
+   token to `/connect/<name>`. For a widget-based provider such as Plaid, the
+   form runs the widget and posts the token it returns.
+5. Add tests with recorded responses, as in `packages/transactions-core/tests`.
 
-The web app and the CLI pick the new provider up from the registry.
+The provider then appears in the web app's **Add Connection** list and in the CLI.

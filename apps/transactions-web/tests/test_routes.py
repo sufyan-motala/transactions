@@ -20,7 +20,7 @@ def _find(pattern: str, text: str) -> str:
 
 
 def _connect(client, csrf, token="token"):
-    return client.post("/links", data={"provider": "fake", "token": token, "csrf_token": csrf()})
+    return client.post("/connect/fake", data={"token": token, "csrf_token": csrf()})
 
 
 def test_pages_require_login(client):
@@ -65,7 +65,7 @@ def test_register_rejects_taken_username(client, csrf, register):
 
 def test_rejects_posts_without_csrf_token(client, register):
     register()
-    assert client.post("/links", data={"provider": "fake", "token": "t"}).status_code == 403
+    assert client.post("/connect/fake", data={"token": "t"}).status_code == 403
     assert client.post("/sync", headers={"X-CSRF-Token": "wrong"}).status_code == 403
 
 
@@ -94,12 +94,13 @@ def test_connect_shows_accounts_and_transactions(client, csrf, register, fake_pr
     assert "Thu, Oct 15" in dashboard
 
 
-def test_connect_with_invalid_token_shows_error(client, csrf, register):
+def test_connect_with_invalid_token_returns_to_the_form_with_an_error(client, csrf, register):
     register()
 
-    response = _connect(client, csrf, token="bad")
+    response = client.post("/connect/fake", data={"token": "bad", "csrf_token": csrf()}, follow_redirects=False)
 
-    assert "Could not connect: That setup token is not valid." in response.text
+    assert response.headers["location"] == "/connect/fake"
+    assert "Could not connect: That setup token is not valid." in client.get("/settings").text
 
 
 def test_manual_sync_returns_fresh_transactions(client, csrf, register, fake_provider, make_result, make_transaction):
@@ -183,7 +184,7 @@ def test_manual_sync_during_cooldown_says_so_instead_of_repeating_problems(setti
         client.post("/register", data={"username": "alice", "password": "password", "csrf_token": csrf})
         # Logging in issues a new token.
         csrf = _find(csrf_pattern, client.get("/settings").text)
-        client.post("/links", data={"provider": "fake", "token": "token", "csrf_token": csrf})
+        client.post("/connect/fake", data={"token": "token", "csrf_token": csrf})
 
         response = client.post("/sync", headers={"X-CSRF-Token": csrf, "HX-Request": "true"})
 

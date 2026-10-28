@@ -44,6 +44,11 @@ def render(request: Request, name: str, context: dict[str, Any] | None = None, s
     )
 
 
+def is_htmx(request: Request) -> bool:
+    """Whether the request came from HTMX, which expects a fragment rather than a full page."""
+    return request.headers.get("HX-Request") == "true"
+
+
 def flash_error(request: Request, message: str) -> None:
     """Show ``message`` on the next rendered page."""
     request.session["flash_error"] = message

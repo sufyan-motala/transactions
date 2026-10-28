@@ -38,6 +38,7 @@ class FakeProvider(Provider):
 
     name = "fake"
     display_name = "Fake Bank"
+    description = "A provider for tests."
     result: ClassVar[FetchResult | Exception]
     fetch_starts: ClassVar[list[datetime]]
     fetch_ends: ClassVar[list[datetime | None]]

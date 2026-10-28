@@ -1,0 +1,29 @@
+{# SimpleFIN's setup flow: create a setup token on a SimpleFIN server, then paste it here. #}
+{% import "partials/components.html" as ui %}
+{% call ui.card("space-y-6") %}
+<div class="flex items-center justify-between gap-4">
+  <div class="text-white font-bold text-lg">Connect with {{ provider.display_name }}</div>
+  <a href="/settings" hx-get="/connect" hx-target="#connect-panel" class="text-xs text-gray-500 hover:text-white transition-colors">
+    Choose another provider
+  </a>
+</div>
+
+<ol class="space-y-3 text-sm text-gray-300 list-decimal list-inside">
+  <li>
+    Link your banks and create a setup token on
+    <a href="https://bridge.simplefin.org/simplefin/create" target="_blank" rel="noopener noreferrer" class="text-white underline hover:text-gray-300">SimpleFIN Bridge</a>
+    or another SimpleFIN server.
+  </li>
+  <li>Paste the setup token below. It can be used only once.</li>
+</ol>
+
+<form action="/connect/{{ provider.name }}" method="post" class="space-y-5">
+  {% include "partials/csrf.html" %}
+  {{ ui.input("token", "Setup Token", placeholder="Paste your SimpleFIN setup token") }}
+  {{ ui.button("Connect") }}
+</form>
+
+<p class="text-xs text-gray-600">
+  The token is exchanged for access credentials, which are stored encrypted. You can revoke access at any time from your SimpleFIN server.
+</p>
+{% endcall %}

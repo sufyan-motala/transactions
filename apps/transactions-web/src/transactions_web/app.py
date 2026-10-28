@@ -15,9 +15,9 @@ from transactions_core.security import Encryptor
 from .auth import LoginRequired
 from .config import Settings
 from .db import create_db_engine, run_migrations
-from .routes import auth, dashboard, settings
+from .routes import auth, connect, dashboard, settings
 from .sync import SyncService, run_background_sync
-from .templating import create_templates
+from .templating import create_templates, is_htmx
 
 STATIC_DIR = Path(__file__).parent / "static"
 SESSION_MAX_AGE = timedelta(days=30)
@@ -67,13 +67,13 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     _add_root_files(app)
-    for module in (auth, dashboard, settings):
+    for module in (auth, connect, dashboard, settings):
         app.include_router(module.router)
     return app
 
 
 def _redirect_to_login(request: Request, exc: Exception) -> Response:
-    if request.headers.get("HX-Request"):
+    if is_htmx(request):
         # HTMX swaps redirected responses into the page; ask it to navigate instead.
         return Response(headers={"HX-Redirect": "/login"})
     return RedirectResponse("/login", status_code=303)

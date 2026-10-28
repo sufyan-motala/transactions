@@ -21,6 +21,8 @@ class Provider(ABC):
     name: ClassVar[str]
     """Stable identifier, persisted alongside credentials. Never change it."""
     display_name: ClassVar[str]
+    description: ClassVar[str]
+    """One sentence telling users what connecting through this provider involves."""
 
     def __init__(self, credentials: Credentials, client: httpx.AsyncClient):
         self.credentials = credentials

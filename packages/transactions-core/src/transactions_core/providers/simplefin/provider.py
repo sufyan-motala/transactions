@@ -30,6 +30,7 @@ class SimpleFinProvider(Provider):
 
     name = "simplefin"
     display_name = "SimpleFIN"
+    description = "Connect banks through a SimpleFIN server, such as SimpleFIN Bridge, using a setup token."
 
     @classmethod
     async def connect(cls, setup_token: str, client: httpx.AsyncClient) -> Credentials:
