@@ -1,17 +1,31 @@
-{# One page of transactions grouped by month, followed by a loader for the next page. #}
+{#
+  One page of transactions grouped by month, followed by a loader for the next page.
+  A month's rows can span pages, so rows are tied to their month by `data-month-row`
+  and hidden by static/months.js rather than nested under the heading.
+#}
 {% import "partials/components.html" as ui %}
 
 {% for month, rows in months %}
   {% if not (loop.first and month == previous_month) %}
-  <div class="sticky top-[73px] z-10 bg-black/95 border-b border-white/5 px-1 py-3 mb-2 mt-6 backdrop-blur flex items-baseline justify-between gap-4">
-    <h3 class="text-xs font-bold text-gray-500 uppercase tracking-widest pl-4">{{ month }}</h3>
-    <span class="text-xs font-medium text-gray-400 pr-4 text-right">{{ month_totals.get(month, {}) | money_totals }} spent</span>
-  </div>
+  <h3 class="sticky top-[73px] z-10 bg-black/95 border-b border-white/5 mb-2 mt-6 backdrop-blur">
+    <button
+      type="button"
+      data-month-toggle="{{ month }}"
+      aria-expanded="true"
+      class="w-full flex items-baseline justify-between gap-4 px-1 py-3 text-left hover:bg-white/[0.02] transition-colors"
+    >
+      <span class="flex items-center gap-2 pl-4 text-xs font-bold text-gray-500 uppercase tracking-widest">
+        {{ ui.chevron_down("month-chevron w-3.5 h-3.5 self-center transition-transform") }}
+        <span data-month-name>{{ month }}</span>
+      </span>
+      <span class="text-xs font-medium text-gray-400 pr-4 text-right">{{ month_totals.get(month, {}) | money_totals }} spent</span>
+    </button>
+  </h3>
   {% endif %}
 
   {% for row in rows %}
   {% set txn = row.transaction %}
-  <div class="flex items-center justify-between p-5 border-b border-white/5 hover:bg-white/[0.02] transition-colors">
+  <div data-month-row="{{ month }}" class="flex items-center justify-between p-5 border-b border-white/5 hover:bg-white/[0.02] transition-colors">
     <div class="flex items-center gap-5 min-w-0">
       <div class="w-12 h-12 rounded-full bg-white/5 flex items-center justify-center shrink-0 border border-white/5">
         {{ ui.bank("text-gray-400 w-6 h-6") }}
@@ -52,7 +66,8 @@
 {% endfor %}
 
 {% if next_cursor %}
-<div hx-get="/transactions?before={{ next_cursor }}" hx-trigger="revealed" hx-swap="outerHTML" class="py-6 flex justify-center text-gray-500">
+{# `intersect` rather than `revealed`: it also fires when collapsing a month brings the loader into view without scrolling. #}
+<div hx-get="/transactions?before={{ next_cursor }}" hx-trigger="intersect once" hx-swap="outerHTML" class="py-6 flex justify-center text-gray-500">
   {{ ui.spinner("w-5 h-5") }}
 </div>
 {% endif %}

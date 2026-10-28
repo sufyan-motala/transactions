@@ -1,6 +1,7 @@
-// Caches static assets only. Pages contain financial data, so they are always
-// fetched from the network and never stored on the device.
-const CACHE_NAME = "transactions-static-v2";
+// Caches static assets only, as an offline fallback; they are always fetched
+// fresh when online so updates apply immediately. Pages contain financial data,
+// so they are never stored on the device.
+const CACHE_NAME = "transactions-static-v3";
 const STATIC_PREFIX = "/static/";
 
 self.addEventListener("install", () => self.skipWaiting());
@@ -23,11 +24,15 @@ self.addEventListener("fetch", (event) => {
 
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
-      const cached = await cache.match(event.request);
-      if (cached) return cached;
-      const response = await fetch(event.request);
-      if (response.ok) cache.put(event.request, response.clone());
-      return response;
+      try {
+        const response = await fetch(event.request);
+        if (response.ok) cache.put(event.request, response.clone());
+        return response;
+      } catch (error) {
+        const cached = await cache.match(event.request);
+        if (cached) return cached;
+        throw error;
+      }
     }),
   );
 });

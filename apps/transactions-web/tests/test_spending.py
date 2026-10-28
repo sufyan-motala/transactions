@@ -69,7 +69,7 @@ def _summary(page: str) -> str:
 
 
 def _month_total(page: str, month: str) -> str:
-    match = re.search(rf">{month}</h3>\s*<span[^>]*>([^<]+) spent</span>", page)
+    match = re.search(rf"data-month-name>{month}</span>\s*</span>\s*<span[^>]*>([^<]+) spent</span>", page)
     assert match, f"no total for {month}"
     return match.group(1)
 
