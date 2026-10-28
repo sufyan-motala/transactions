@@ -1,32 +1,33 @@
-const CACHE_NAME = "transactions-v1";
-const ASSETS = [
-    "/",
-    "/static/manifest.json",
-    "/static/icons/icon.svg",
-    "https://cdn.tailwindcss.com",
+// Caches static assets only. Pages contain financial data, so they are always
+// fetched from the network and never stored on the device.
+const CACHE_NAME = "transactions-static-v2";
+const STATIC_PREFIX = "/static/";
 
-    "https://unpkg.com/htmx.org@1.9.10"
-];
+self.addEventListener("install", () => self.skipWaiting());
 
-self.addEventListener("install", (event) => {
-    event.waitUntil(
-        caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS))
-    );
+self.addEventListener("activate", (event) => {
+  // Remove caches from earlier versions, which may contain cached pages.
+  event.waitUntil(
+    caches
+      .keys()
+      .then((names) => Promise.all(names.filter((name) => name !== CACHE_NAME).map((name) => caches.delete(name))))
+      .then(() => self.clients.claim()),
+  );
 });
 
 self.addEventListener("fetch", (event) => {
-    // For HTML requests (Dashboard), try Network first, then Cache
-    if (event.request.mode === 'navigate') {
-        event.respondWith(
-            fetch(event.request).catch(() => caches.match(event.request))
-        );
-        return;
-    }
+  const url = new URL(event.request.url);
+  if (event.request.method !== "GET" || url.origin !== self.location.origin || !url.pathname.startsWith(STATIC_PREFIX)) {
+    return;
+  }
 
-    // For everything else (Assets), stick to Cache First
-    event.respondWith(
-        caches.match(event.request).then((response) => {
-            return response || fetch(event.request);
-        })
-    );
+  event.respondWith(
+    caches.open(CACHE_NAME).then(async (cache) => {
+      const cached = await cache.match(event.request);
+      if (cached) return cached;
+      const response = await fetch(event.request);
+      if (response.ok) cache.put(event.request, response.clone());
+      return response;
+    }),
+  );
 });

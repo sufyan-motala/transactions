@@ -1,0 +1,99 @@
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
+from datetime import timedelta
+from pathlib import Path
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from starlette.middleware.sessions import SessionMiddleware
+
+from transactions_core.security import Encryptor
+
+from .auth import LoginRequired
+from .config import Settings
+from .db import create_db_engine, run_migrations
+from .routes import auth, dashboard, settings
+from .sync import SyncService, run_background_sync
+from .templating import create_templates
+
+STATIC_DIR = Path(__file__).parent / "static"
+SESSION_MAX_AGE = timedelta(days=30)
+PROVIDER_TIMEOUT = httpx.Timeout(30.0)
+
+
+def create_app(app_settings: Settings | None = None) -> FastAPI:
+    app_settings = app_settings or Settings.from_env()
+    engine = create_db_engine(app_settings.database_url)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        run_migrations(engine)
+        async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT) as client:
+            sync = SyncService(
+                engine, Encryptor.from_secret(app_settings.secret_key), client, app_settings.sync_cooldown
+            )
+            app.state.sync = sync
+            background = (
+                asyncio.create_task(run_background_sync(sync, app_settings.sync_interval))
+                if app_settings.sync_interval
+                else None
+            )
+            try:
+                yield
+            finally:
+                if background:
+                    background.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await background
+        engine.dispose()
+
+    # No public API, so no interactive API docs.
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.settings = app_settings
+    app.state.engine = engine
+    app.state.templates = create_templates(app_settings.timezone)
+
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key=app_settings.secret_key,
+        max_age=int(SESSION_MAX_AGE.total_seconds()),
+        same_site="lax",
+        https_only=app_settings.secure_cookies,
+    )
+    app.add_exception_handler(LoginRequired, _redirect_to_login)
+
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    _add_root_files(app)
+    for module in (auth, dashboard, settings):
+        app.include_router(module.router)
+    return app
+
+
+def _redirect_to_login(request: Request, exc: Exception) -> Response:
+    if request.headers.get("HX-Request"):
+        # HTMX swaps redirected responses into the page; ask it to navigate instead.
+        return Response(headers={"HX-Redirect": "/login"})
+    return RedirectResponse("/login", status_code=303)
+
+
+def _add_root_files(app: FastAPI) -> None:
+    """Files browsers expect at the site root."""
+    root_files = {
+        "/favicon.ico": "icons/favicon.png",
+        "/apple-touch-icon.png": "icons/apple-touch-icon.png",
+        "/apple-touch-icon-precomposed.png": "icons/apple-touch-icon.png",
+        # Served from the root so the service worker's scope covers the whole site.
+        "/sw.js": "sw.js",
+    }
+    for url, path in root_files.items():
+        app.add_api_route(url, _file_endpoint(STATIC_DIR / path), include_in_schema=False)
+
+
+def _file_endpoint(path: Path):
+    async def endpoint() -> FileResponse:
+        return FileResponse(path)
+
+    return endpoint

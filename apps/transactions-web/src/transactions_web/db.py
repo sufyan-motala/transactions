@@ -1,69 +1,94 @@
-from typing import Optional
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
-from sqlmodel import SQLModel, Field, create_engine, Session, Relationship
-from sqlalchemy import Column, Numeric
-from .config import settings
+from pathlib import Path
+from typing import Any
+
+from alembic import command
+from alembic.config import Config as AlembicConfig
+from sqlalchemy import JSON, DateTime, Engine, MetaData, String, TypeDecorator, create_engine, event, make_url
+from sqlalchemy.orm import DeclarativeBase
+
+MIGRATIONS_LOCATION = "transactions_web:migrations"
 
 
-class User(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    username: str = Field(index=True, unique=True)
-    hashed_password: str
-    connections: list["Connection"] = Relationship(back_populates="user")
+class UTCDateTime(TypeDecorator[datetime]):
+    """Stores timezone-aware datetimes as naive UTC, since SQLite has no timezone support."""
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Any) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            raise ValueError("Naive datetimes cannot be stored; use timezone-aware UTC datetimes")
+        return value.astimezone(UTC).replace(tzinfo=None)
+
+    def process_result_value(self, value: datetime | None, dialect: Any) -> datetime | None:
+        return None if value is None else value.replace(tzinfo=UTC)
 
 
-class Connection(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    user_id: int = Field(foreign_key="user.id")
-    access_url: str
-    name: str = "Bank Connection"
-    last_synced_at: Optional[datetime] = Field(default=None)
+class DecimalText(TypeDecorator[Decimal]):
+    """Stores decimals exactly as text; SQLite would otherwise round-trip them through float."""
 
-    user: Optional[User] = Relationship(back_populates="connections")
-    accounts: list["CachedAccount"] = Relationship(
-        back_populates="connection", sa_relationship_kwargs={"cascade": "all, delete"}
+    impl = String
+    cache_ok = True
+
+    def process_bind_param(self, value: Decimal | None, dialect: Any) -> str | None:
+        return None if value is None else str(value)
+
+    def process_result_value(self, value: str | None, dialect: Any) -> Decimal | None:
+        return None if value is None else Decimal(value)
+
+
+class Base(DeclarativeBase):
+    # Named constraints let Alembic alter them later, which SQLite requires.
+    metadata = MetaData(
+        naming_convention={
+            "ix": "ix_%(column_0_label)s",
+            "uq": "uq_%(table_name)s_%(column_0_N_name)s",
+            "ck": "ck_%(table_name)s_%(constraint_name)s",
+            "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+            "pk": "pk_%(table_name)s",
+        }
     )
-    transactions: list["CachedTransaction"] = Relationship(
-        back_populates="connection", sa_relationship_kwargs={"cascade": "all, delete"}
-    )
+    type_annotation_map = {
+        datetime: UTCDateTime,
+        Decimal: DecimalText,
+        dict[str, Any]: JSON,
+        list[str]: JSON,
+    }
 
 
-class CachedAccount(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    connection_id: int = Field(foreign_key="connection.id", index=True)
-    external_id: str
-    name: str
-    org_name: str
-    currency: str
-    # Use Numeric for precision, though SQLite treats as Real/Text
-    balance: Decimal = Field(default=0, sa_column=Column(Numeric(20, 2)))
-
-    connection: Optional[Connection] = Relationship(back_populates="accounts")
+def utcnow() -> datetime:
+    return datetime.now(UTC)
 
 
-class CachedTransaction(SQLModel, table=True):
-    id: Optional[int] = Field(default=None, primary_key=True)
-    connection_id: int = Field(foreign_key="connection.id", index=True)
-    external_id: str
-    date: datetime
-    # Use Numeric for precision
-    amount: Decimal = Field(default=0, sa_column=Column(Numeric(20, 2)))
-    payee: str
-    description: Optional[str] = None
-    account_name: str
-    org_name: str
+def create_db_engine(url: str) -> Engine:
+    database_url = make_url(url)
+    if database_url.get_backend_name() != "sqlite":
+        return create_engine(url)
 
-    connection: Optional[Connection] = Relationship(back_populates="transactions")
+    if database_url.database and database_url.database != ":memory:":
+        Path(database_url.database).parent.mkdir(parents=True, exist_ok=True)
+    engine = create_engine(url, connect_args={"check_same_thread": False})
+    event.listen(engine, "connect", _configure_sqlite)
+    return engine
 
 
-engine = create_engine(settings.DATABASE_URL, connect_args={"check_same_thread": False})
+def _configure_sqlite(dbapi_connection: Any, connection_record: Any) -> None:
+    cursor = dbapi_connection.cursor()
+    # Foreign keys (and so cascading deletes) are off by default in SQLite.
+    cursor.execute("PRAGMA foreign_keys = ON")
+    # Lets the background sync write while requests read.
+    cursor.execute("PRAGMA journal_mode = WAL")
+    cursor.close()
 
 
-def create_db_and_tables():
-    SQLModel.metadata.create_all(engine)
-
-
-def get_session():
-    with Session(engine) as session:
-        yield session
+def run_migrations(engine: Engine) -> None:
+    """Upgrade the database schema to the latest migration."""
+    config = AlembicConfig()
+    config.set_main_option("script_location", MIGRATIONS_LOCATION)
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")

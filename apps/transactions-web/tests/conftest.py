@@ -1,0 +1,172 @@
+import re
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import ClassVar
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine
+from sqlalchemy.orm import Session
+
+from transactions_core import (
+    Account,
+    Connection,
+    Credentials,
+    FetchIssue,
+    FetchResult,
+    InvalidSetupTokenError,
+    Provider,
+    Transaction,
+)
+from transactions_core.providers.registry import PROVIDERS
+from transactions_core.security import Encryptor
+from transactions_web.app import create_app
+from transactions_web.config import Settings
+from transactions_web.db import create_db_engine, run_migrations
+from transactions_web.models import User
+from transactions_web.sync import SyncService
+
+SECRET_KEY = "test-secret-key-that-is-long-enough"
+BALANCE_DATE = datetime(2026, 10, 1, tzinfo=UTC)
+
+
+class FakeProvider(Provider):
+    """Returns whatever the test sets as ``result``; raises it if it is an exception."""
+
+    name = "fake"
+    display_name = "Fake Bank"
+    result: ClassVar[FetchResult | Exception]
+    fetch_starts: ClassVar[list[datetime]]
+
+    @classmethod
+    async def connect(cls, setup_token: str, client: httpx.AsyncClient) -> Credentials:
+        if setup_token == "bad":
+            raise InvalidSetupTokenError("That setup token is not valid.")
+        return {"token": setup_token}
+
+    async def fetch(self, start: datetime, end: datetime | None = None) -> FetchResult:
+        FakeProvider.fetch_starts.append(start)
+        if isinstance(FakeProvider.result, Exception):
+            raise FakeProvider.result
+        return FakeProvider.result
+
+
+def make_transaction(external_id: str, posted: datetime | None, amount: str = "-10.00", **fields) -> Transaction:
+    return Transaction(
+        id=external_id,
+        connection_id="CON-1",
+        account_id="ACT-1",
+        amount=Decimal(amount),
+        description=f"Purchase {external_id}",
+        posted_at=posted,
+        pending=posted is None,
+        **fields,
+    )
+
+
+def make_result(transactions: list[Transaction], issues: list[FetchIssue] | None = None) -> FetchResult:
+    return FetchResult(
+        connections=[Connection(id="CON-1", name="Big Bank")],
+        accounts=[
+            Account(
+                id="ACT-1",
+                connection_id="CON-1",
+                name="Chequing",
+                currency="CAD",
+                balance=Decimal("1500.25"),
+                balance_date=BALANCE_DATE,
+            )
+        ],
+        transactions=transactions,
+        issues=issues or [],
+    )
+
+
+@pytest.fixture(name="make_transaction")
+def make_transaction_fixture() -> Callable[..., Transaction]:
+    return make_transaction
+
+
+@pytest.fixture(name="make_result")
+def make_result_fixture() -> Callable[..., FetchResult]:
+    return make_result
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.fixture
+def fake_provider(monkeypatch) -> type[FakeProvider]:
+    monkeypatch.setitem(PROVIDERS, FakeProvider.name, FakeProvider)
+    FakeProvider.result = make_result([])
+    FakeProvider.fetch_starts = []
+    return FakeProvider
+
+
+@pytest.fixture
+def settings(tmp_path) -> Settings:
+    return Settings(
+        secret_key=SECRET_KEY,
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        timezone=ZoneInfo("America/Toronto"),
+        sync_interval=None,
+        sync_cooldown=timedelta(0),
+        secure_cookies=False,
+    )
+
+
+@pytest.fixture
+def engine(settings) -> Engine:
+    engine = create_db_engine(settings.database_url)
+    run_migrations(engine)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def user_id(engine) -> int:
+    with Session(engine) as session:
+        user = User(username="alice", password_hash="unused")
+        session.add(user)
+        session.commit()
+        return user.id
+
+
+@pytest.fixture
+async def sync_service(engine, fake_provider) -> SyncService:
+    async with httpx.AsyncClient() as client:
+        yield SyncService(engine, Encryptor.from_secret(SECRET_KEY), client, cooldown=timedelta(minutes=15))
+
+
+@pytest.fixture
+def client(settings, fake_provider) -> TestClient:
+    with TestClient(create_app(settings)) as client:
+        yield client
+
+
+@pytest.fixture
+def csrf(client) -> Callable[[], str]:
+    """Returns the CSRF token of the client's current session."""
+
+    def token() -> str:
+        page = client.get("/login").text
+        return re.search(r'name="csrf_token" value="([^"]+)"', page).group(1)
+
+    return token
+
+
+@pytest.fixture
+def register(client, csrf) -> Callable[[str], None]:
+    """Registers and logs in a user."""
+
+    def register(username: str = "alice") -> None:
+        client.cookies.clear()
+        response = client.post("/register", data={"username": username, "password": "password", "csrf_token": csrf()})
+        assert response.status_code == 200, response.text
+
+    return register

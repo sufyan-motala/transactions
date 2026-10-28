@@ -1,0 +1,13 @@
+{# Expects `sync_status`; set `oob` to replace the header's copy from an HTMX response. #}
+<div id="sync-status" class="flex items-center gap-2 mt-1.5" {% if oob %}hx-swap-oob="true"{% endif %}>
+  {% if sync_status.problems %}
+  <div class="w-1.5 h-1.5 rounded-full bg-red-500"></div>
+  <a href="/settings" class="text-xs text-red-400 font-medium tracking-wide hover:underline">Sync issue · see settings</a>
+  {% elif sync_status.last_synced_at %}
+  <div class="w-1.5 h-1.5 rounded-full bg-green-500"></div>
+  <span class="text-xs text-green-500 font-medium tracking-wide">Synced {{ sync_status.last_synced_at | timestamp }}</span>
+  {% else %}
+  <div class="w-1.5 h-1.5 rounded-full bg-gray-500"></div>
+  <span class="text-xs text-gray-400 font-medium tracking-wide">Not synced yet</span>
+  {% endif %}
+</div>

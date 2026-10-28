@@ -1,0 +1,104 @@
+"""Database tables.
+
+Data mirrors the provider-neutral models in ``transactions_core``, scoped to the
+link it was fetched through::
+
+    User ─< Link ─< Connection ─< Account ─< Transaction
+
+``external_id`` columns hold the provider's identifier, which is only unique
+within the parent row.
+"""
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import ForeignKey, Index, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column
+
+from .db import Base, utcnow
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(unique=True)
+    password_hash: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class Link(Base):
+    """A set of provider credentials a user connected, such as one SimpleFIN access URL."""
+
+    __tablename__ = "links"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    provider: Mapped[str]
+    """Registry name of the provider, e.g. ``simplefin``."""
+    encrypted_credentials: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    last_sync_attempt_at: Mapped[datetime | None]
+    last_synced_at: Mapped[datetime | None]
+    """When data was last fetched successfully."""
+    last_sync_error: Mapped[str | None]
+    """Why the last attempt fetched nothing; cleared on success."""
+    sync_issues: Mapped[list[str]] = mapped_column(default=list)
+    """Partial problems the provider reported on the last successful sync."""
+
+
+class Connection(Base):
+    """A login at one institution, reached through a link."""
+
+    __tablename__ = "connections"
+    __table_args__ = (UniqueConstraint("link_id", "external_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    link_id: Mapped[int] = mapped_column(ForeignKey("links.id", ondelete="CASCADE"))
+    external_id: Mapped[str]
+    name: Mapped[str]
+    institution_id: Mapped[str | None]
+    institution_url: Mapped[str | None]
+
+
+class Account(Base):
+    __tablename__ = "accounts"
+    __table_args__ = (UniqueConstraint("connection_id", "external_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    connection_id: Mapped[int] = mapped_column(ForeignKey("connections.id", ondelete="CASCADE"))
+    external_id: Mapped[str]
+    name: Mapped[str]
+    currency: Mapped[str]
+    balance: Mapped[Decimal]
+    available_balance: Mapped[Decimal | None]
+    balance_date: Mapped[datetime]
+    extra: Mapped[dict[str, Any]] = mapped_column(default=dict)
+
+
+class Transaction(Base):
+    __tablename__ = "transactions"
+    __table_args__ = (
+        UniqueConstraint("account_id", "external_id"),
+        Index("ix_transactions_occurred_at_id", "occurred_at", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"))
+    external_id: Mapped[str]
+    amount: Mapped[Decimal]
+    description: Mapped[str]
+    payee: Mapped[str | None]
+    memo: Mapped[str | None]
+    pending: Mapped[bool]
+    posted_at: Mapped[datetime | None]
+    transacted_at: Mapped[datetime | None]
+    occurred_at: Mapped[datetime]
+    """Sort key: when it happened if known, else when it posted, else when first seen."""
+    first_seen_at: Mapped[datetime] = mapped_column(default=utcnow)
+    extra: Mapped[dict[str, Any]] = mapped_column(default=dict)
+
+    @property
+    def display_name(self) -> str:
+        return self.payee or self.description

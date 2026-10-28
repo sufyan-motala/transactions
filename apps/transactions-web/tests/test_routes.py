@@ -1,0 +1,167 @@
+import re
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+from fastapi.testclient import TestClient
+
+from transactions_web.app import create_app
+from transactions_web.queries import PAGE_SIZE
+from transactions_web.sync import SyncService
+
+NOW = datetime.now(UTC)
+
+
+def _connect(client, csrf, token="token"):
+    return client.post("/links", data={"provider": "fake", "token": token, "csrf_token": csrf()})
+
+
+def test_pages_require_login(client):
+    response = client.get("/", follow_redirects=False)
+    assert (response.status_code, response.headers["location"]) == (303, "/login")
+
+
+def test_htmx_requests_are_redirected_by_header(client):
+    response = client.get("/transactions?before=1", headers={"HX-Request": "true"}, follow_redirects=False)
+    assert response.headers["HX-Redirect"] == "/login"
+
+
+def test_register_login_and_logout(client, csrf, register):
+    register("alice")
+    assert "Transactions" in client.get("/").text
+
+    client.post("/logout", data={"csrf_token": csrf()})
+    assert client.get("/", follow_redirects=False).status_code == 303
+
+    response = client.post("/login", data={"username": "alice", "password": "password", "csrf_token": csrf()})
+    assert response.url.path == "/"
+
+
+def test_login_rejects_bad_credentials(client, csrf, register):
+    register("alice")
+    client.cookies.clear()
+
+    for username, password in [("alice", "wrong"), ("nobody", "password")]:
+        response = client.post("/login", data={"username": username, "password": password, "csrf_token": csrf()})
+        assert response.status_code == 400
+        assert "Invalid username or password" in response.text
+
+
+def test_register_rejects_taken_username(client, csrf, register):
+    register("alice")
+    client.cookies.clear()
+
+    response = client.post("/register", data={"username": "alice", "password": "x", "csrf_token": csrf()})
+    assert response.status_code == 400
+    assert "Username is taken" in response.text
+
+
+def test_rejects_posts_without_csrf_token(client, register):
+    register()
+    assert client.post("/links", data={"provider": "fake", "token": "t"}).status_code == 403
+    assert client.post("/sync", headers={"X-CSRF-Token": "wrong"}).status_code == 403
+
+
+def test_connect_shows_accounts_and_transactions(client, csrf, register, fake_provider, make_result, make_transaction):
+    register()
+    fake_provider.result = make_result(
+        [
+            make_transaction("T1", datetime(2026, 10, 15, 14, tzinfo=UTC), amount="-33.29", payee="Coffee Shop"),
+            make_transaction("T2", None, amount="-5.00"),
+            make_transaction("T3", datetime(2026, 9, 30, 12, tzinfo=UTC), amount="2500.00"),
+        ]
+    )
+
+    settings_page = _connect(client, csrf).text
+    assert "Fake Bank" in settings_page
+    assert "Chequing" in settings_page
+    assert "$1,500.25" in settings_page
+
+    dashboard = client.get("/").text
+    assert "Coffee Shop" in dashboard
+    assert "$33.29" in dashboard
+    assert "$2,500.00" in dashboard
+    assert "Pending" in dashboard
+    assert "October 2026" in dashboard
+    assert "September 2026" in dashboard
+    assert "Thu, Oct 15" in dashboard
+
+
+def test_connect_with_invalid_token_shows_error(client, csrf, register):
+    register()
+
+    response = _connect(client, csrf, token="bad")
+
+    assert "Could not connect: That setup token is not valid." in response.text
+
+
+def test_manual_sync_returns_fresh_transactions(client, csrf, register, fake_provider, make_result, make_transaction):
+    register()
+    _connect(client, csrf)
+    fake_provider.result = make_result([make_transaction("NEW", NOW, payee="Fresh Payee")])
+
+    response = client.post("/sync", headers={"X-CSRF-Token": csrf(), "HX-Request": "true"})
+
+    assert "Fresh Payee" in response.text
+    assert 'id="sync-status"' in response.text
+    assert 'hx-swap-oob="true"' in response.text
+
+
+def test_infinite_scroll_pages_through_transactions(
+    client, csrf, register, fake_provider, make_result, make_transaction
+):
+    register()
+    count = PAGE_SIZE + 5
+    fake_provider.result = make_result(
+        [make_transaction(f"T{i}", NOW - timedelta(minutes=i), payee=f"Payee {i:03}") for i in range(count)]
+    )
+    _connect(client, csrf)
+
+    first_page = client.get("/").text
+    cursor = re.search(r"/transactions\?before=(\d+)", first_page).group(1)
+    second_page = client.get(f"/transactions?before={cursor}").text
+
+    payees = re.findall(r"Payee \d{3}", first_page + second_page)
+    assert payees == [f"Payee {i:03}" for i in range(count)]
+    assert "/transactions?before=" not in second_page
+    # The second page continues the same month without repeating its header.
+    assert "<h3" not in second_page
+
+
+def test_users_only_see_their_own_data(client, csrf, register, fake_provider, make_result, make_transaction):
+    register("alice")
+    fake_provider.result = make_result([make_transaction("T1", NOW, payee="Alice Payee")])
+    _connect(client, csrf)
+    alice_link_id = re.search(r"/links/(\d+)/delete", client.get("/settings").text).group(1)
+
+    register("bob")
+    assert "Alice Payee" not in client.get("/").text
+    assert "Chequing" not in client.get("/settings").text
+    assert client.post(f"/links/{alice_link_id}/delete", data={"csrf_token": csrf()}).status_code == 404
+
+
+def test_disconnect_removes_link(client, csrf, register):
+    register()
+    link_id = re.search(r"/links/(\d+)/delete", _connect(client, csrf).text).group(1)
+
+    response = client.post(f"/links/{link_id}/delete", data={"csrf_token": csrf()})
+
+    assert "No connections yet" in response.text
+
+
+def test_service_worker_is_served_from_root(client):
+    response = client.get("/sw.js")
+    assert response.status_code == 200
+    assert "javascript" in response.headers["content-type"]
+
+
+def test_app_runs_background_sync_on_startup(settings, fake_provider, monkeypatch):
+    calls = []
+
+    async def record_sync_due(self, interval):
+        calls.append(interval)
+
+    monkeypatch.setattr(SyncService, "sync_due", record_sync_due)
+    with TestClient(create_app(replace(settings, sync_interval=timedelta(hours=6)))) as client:
+        assert client.get("/login").status_code == 200
+
+    assert calls == [timedelta(hours=6)]

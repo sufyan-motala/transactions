@@ -1,0 +1,204 @@
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from transactions_core import AuthenticationError, FetchIssue
+from transactions_web import sync as sync_module
+from transactions_web.models import Account, Connection, Link, Transaction
+from transactions_web.sync import INITIAL_HISTORY, OVERLAP
+
+pytestmark = pytest.mark.anyio
+
+NOW = datetime(2026, 10, 28, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def frozen_now(monkeypatch):
+    """Lets tests move time forward by assigning ``frozen_now.value``."""
+
+    class Clock:
+        value = NOW
+
+    monkeypatch.setattr(sync_module, "utcnow", lambda: Clock.value)
+    return Clock
+
+
+def _transactions(engine) -> dict[str, Transaction]:
+    with Session(engine) as session:
+        return {t.external_id: t for t in session.scalars(select(Transaction))}
+
+
+def _link(engine) -> Link:
+    with Session(engine) as session:
+        return session.scalars(select(Link)).one()
+
+
+async def test_connect_stores_encrypted_credentials_and_initial_history(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction
+):
+    fake_provider.result = make_result(
+        [make_transaction("T1", NOW - timedelta(days=2), payee="Coffee Shop", extra={"category": "food"})]
+    )
+
+    await sync_service.connect(user_id, "fake", "my-secret-token")
+
+    link = _link(engine)
+    assert link.provider == "fake"
+    assert "my-secret-token" not in link.encrypted_credentials
+    assert link.last_synced_at == NOW
+    assert link.last_sync_error is None
+    assert fake_provider.fetch_starts == [NOW - INITIAL_HISTORY]
+
+    with Session(engine) as session:
+        connection = session.scalars(select(Connection)).one()
+        account = session.scalars(select(Account)).one()
+    assert connection.name == "Big Bank"
+    assert (account.name, account.currency, account.balance) == ("Chequing", "CAD", Decimal("1500.25"))
+
+    transaction = _transactions(engine)["T1"]
+    assert transaction.amount == Decimal("-10.00")
+    assert transaction.payee == "Coffee Shop"
+    assert transaction.extra == {"category": "food"}
+    assert transaction.occurred_at == NOW - timedelta(days=2)
+    assert transaction.occurred_at.tzinfo is UTC
+
+
+async def test_resync_keeps_history_outside_the_window(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    old = make_transaction("OLD", NOW - timedelta(days=60))
+    recent = make_transaction("RECENT", NOW - timedelta(days=1))
+    fake_provider.result = make_result([old, recent])
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(days=1)
+    fake_provider.result = make_result([recent])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert fake_provider.fetch_starts[-1] == NOW - OVERLAP
+    assert set(_transactions(engine)) == {"OLD", "RECENT"}
+
+
+async def test_resync_updates_transactions_in_place(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("T1", None, amount="-10.00")])
+    await sync_service.connect(user_id, "fake", "token")
+    first_seen = _transactions(engine)["T1"]
+
+    posted = NOW - timedelta(hours=1)
+    fake_provider.result = make_result([make_transaction("T1", posted, amount="-12.50")])
+    await sync_service.sync_link(_link(engine).id)
+
+    updated = _transactions(engine)["T1"]
+    assert updated.id == first_seen.id
+    assert (updated.pending, updated.amount, updated.posted_at) == (False, Decimal("-12.50"), posted)
+
+
+async def test_pending_without_date_is_ordered_by_first_seen(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("P1", None)])
+
+    await sync_service.connect(user_id, "fake", "token")
+
+    pending = _transactions(engine)["P1"]
+    assert pending.pending is True
+    assert pending.occurred_at == pending.first_seen_at == NOW
+
+
+async def test_deletes_pending_transactions_that_vanish(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction
+):
+    posted = make_transaction("POSTED", NOW - timedelta(days=1))
+    fake_provider.result = make_result([posted, make_transaction("PENDING", None)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    fake_provider.result = make_result([posted])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert set(_transactions(engine)) == {"POSTED"}
+
+
+async def test_keeps_pending_transactions_when_account_reports_an_issue(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("PENDING", None)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    issue = FetchIssue(code="act.missingdata", message="Incomplete data", account_id="ACT-1")
+    fake_provider.result = make_result([], issues=[issue])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert set(_transactions(engine)) == {"PENDING"}
+    assert _link(engine).sync_issues == ["Incomplete data"]
+
+
+async def test_records_provider_errors_and_keeps_data(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("T1", NOW)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(hours=1)
+    fake_provider.result = AuthenticationError("Access was revoked.")
+    await sync_service.sync_link(_link(engine).id)
+
+    link = _link(engine)
+    assert link.last_sync_error == "Access was revoked."
+    assert link.last_sync_attempt_at == NOW + timedelta(hours=1)
+    assert link.last_synced_at == NOW
+    assert set(_transactions(engine)) == {"T1"}
+
+    fake_provider.result = make_result([])
+    await sync_service.sync_link(link.id)
+    assert _link(engine).last_sync_error is None
+
+
+async def test_records_unexpected_errors_without_details(sync_service, engine, user_id, fake_provider):
+    fake_provider.result = RuntimeError("internal detail")
+
+    await sync_service.connect(user_id, "fake", "token")
+
+    assert _link(engine).last_sync_error == "An unexpected error occurred while syncing."
+
+
+async def test_sync_user_respects_cooldown(sync_service, user_id, fake_provider, frozen_now):
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(minutes=5)
+    await sync_service.sync_user(user_id)
+    assert len(fake_provider.fetch_starts) == 1
+
+    frozen_now.value = NOW + timedelta(minutes=20)
+    await sync_service.sync_user(user_id)
+    assert len(fake_provider.fetch_starts) == 2
+
+
+async def test_sync_due_only_syncs_stale_links(sync_service, user_id, fake_provider, frozen_now):
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(hours=1)
+    await sync_service.sync_due(timedelta(hours=6))
+    assert len(fake_provider.fetch_starts) == 1
+
+    frozen_now.value = NOW + timedelta(hours=7)
+    await sync_service.sync_due(timedelta(hours=6))
+    assert len(fake_provider.fetch_starts) == 2
+
+
+async def test_deleting_a_link_deletes_its_data(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("T1", NOW)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    with Session(engine) as session:
+        session.delete(session.scalars(select(Link)).one())
+        session.commit()
+
+        for table in (Connection, Account, Transaction):
+            assert session.scalar(select(func.count()).select_from(table)) == 0

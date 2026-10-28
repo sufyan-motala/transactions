@@ -1,0 +1,81 @@
+from typing import Annotated
+
+from fastapi import APIRouter, Form, Request, status
+from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import select
+
+from .. import auth
+from ..auth import CsrfProtected
+from ..dependencies import DbSession
+from ..models import User
+from ..templating import render
+
+router = APIRouter()
+
+
+@router.get("/login", response_class=HTMLResponse)
+def login_page(request: Request):
+    return render(request, "login.html")
+
+
+@router.post("/login", dependencies=[CsrfProtected])
+def login(
+    request: Request,
+    session: DbSession,
+    username: Annotated[str, Form()],
+    password: Annotated[str, Form()],
+):
+    user = session.scalar(select(User).where(User.username == username.strip()))
+    # Always check a password, so unknown usernames take as long as wrong passwords.
+    if not auth.verify_password(password, user.password_hash if user else None) or user is None:
+        return render(
+            request,
+            "login.html",
+            {"error": "Invalid username or password", "username": username},
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    auth.login(request, user)
+    return RedirectResponse("/", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/register", response_class=HTMLResponse)
+def register_page(request: Request):
+    return render(request, "register.html")
+
+
+@router.post("/register", dependencies=[CsrfProtected])
+def register(
+    request: Request,
+    session: DbSession,
+    username: Annotated[str, Form()],
+    password: Annotated[str, Form()],
+):
+    username = username.strip()
+    error = None
+    if not username:
+        error = "Username is required"
+    elif len(password.encode()) > auth.MAX_PASSWORD_BYTES:
+        error = f"Password must be at most {auth.MAX_PASSWORD_BYTES} bytes"
+    elif session.scalar(select(User.id).where(User.username == username)) is not None:
+        error = "Username is taken"
+    if error:
+        return render(
+            request,
+            "register.html",
+            {"error": error, "username": username},
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    user = User(username=username, password_hash=auth.hash_password(password))
+    session.add(user)
+    session.commit()
+
+    auth.login(request, user)
+    return RedirectResponse("/", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/logout", dependencies=[CsrfProtected])
+def logout(request: Request):
+    auth.logout(request)
+    return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)

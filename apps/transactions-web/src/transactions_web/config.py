@@ -1,33 +1,85 @@
+"""Application settings, read from environment variables."""
+
 import os
+from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
-from transactions_core.security import Encryptor
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+APP_NAME = "transactions-web"
+MIN_SECRET_KEY_LENGTH = 32
 
 
+class ConfigError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
 class Settings:
-    # App Security
-    SECRET_KEY: str = os.getenv(
-        "SECRET_KEY", "change-this-in-production-to-a-secure-random-string"
-    )
-    ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 30  # 30 days
+    secret_key: str
+    """Signs sessions and encrypts provider credentials. Changing it invalidates both."""
+    database_url: str
+    timezone: ZoneInfo
+    """Used to display dates and group transactions by month."""
+    sync_interval: timedelta | None
+    """How often links are synced in the background; ``None`` disables background sync."""
+    sync_cooldown: timedelta
+    """Minimum time between syncs of a link, protecting provider rate limits."""
+    secure_cookies: bool
+    """Only send the session cookie over HTTPS. Enable when served behind TLS."""
 
-    # Persistence
-    # Use standard user data directory: ~/.local/share/transactions-web (Linux/Mac)
-    APP_NAME = "transactions-web"
-    DATA_DIR = (
-        Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
-        / APP_NAME
-    )
+    @classmethod
+    def from_env(cls) -> "Settings":
+        secret_key = os.environ.get("SECRET_KEY", "")
+        if len(secret_key) < MIN_SECRET_KEY_LENGTH:
+            raise ConfigError(
+                f"SECRET_KEY must be set to at least {MIN_SECRET_KEY_LENGTH} random characters, "
+                "e.g. the output of `openssl rand -hex 32`."
+            )
 
-    @property
-    def DATABASE_URL(self) -> str:
-        self.DATA_DIR.mkdir(parents=True, exist_ok=True)
-        return f"sqlite:///{self.DATA_DIR}/app.db"
+        sync_interval_minutes = _int_env("SYNC_INTERVAL_MINUTES", 360)
+        return cls(
+            secret_key=secret_key,
+            database_url=database_url_from_env(),
+            timezone=_timezone_env("TZ", "UTC"),
+            sync_interval=timedelta(minutes=sync_interval_minutes) if sync_interval_minutes > 0 else None,
+            sync_cooldown=timedelta(minutes=_int_env("SYNC_COOLDOWN_MINUTES", 15)),
+            secure_cookies=_bool_env("SECURE_COOKIES", False),
+        )
 
-    # Encryption (Derived from SECRET_KEY)
-    @property
-    def encryptor(self) -> Encryptor:
-        return Encryptor.from_secret(self.SECRET_KEY)
+
+def database_url_from_env() -> str:
+    """``DATABASE_URL``, or a SQLite file in the user data directory (``$XDG_DATA_HOME``)."""
+    if url := os.environ.get("DATABASE_URL"):
+        return url
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return f"sqlite:///{data_home / APP_NAME / 'transactions.db'}"
 
 
-settings = Settings()
+def _int_env(name: str, default: int) -> int:
+    value = os.environ.get(name)
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        raise ConfigError(f"{name} must be a whole number, got {value!r}") from None
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if not value:
+        return default
+    if value.lower() in ("1", "true", "yes"):
+        return True
+    if value.lower() in ("0", "false", "no"):
+        return False
+    raise ConfigError(f"{name} must be true or false, got {value!r}")
+
+
+def _timezone_env(name: str, default: str) -> ZoneInfo:
+    value = os.environ.get(name) or default
+    try:
+        return ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ConfigError(f"{name} must be an IANA time zone such as America/Toronto, got {value!r}") from None

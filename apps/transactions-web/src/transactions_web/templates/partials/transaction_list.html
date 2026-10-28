@@ -1,0 +1,57 @@
+{# One page of transactions grouped by month, followed by a loader for the next page. #}
+{% import "partials/components.html" as ui %}
+
+{% for month, rows in months %}
+  {% if not (loop.first and month == previous_month) %}
+  <div class="sticky top-[73px] z-10 bg-black/95 border-b border-white/5 px-1 py-3 mb-2 mt-6 backdrop-blur">
+    <h3 class="text-xs font-bold text-gray-500 uppercase tracking-widest pl-4">{{ month }}</h3>
+  </div>
+  {% endif %}
+
+  {% for row in rows %}
+  {% set txn = row.transaction %}
+  <div class="flex items-center justify-between p-5 border-b border-white/5 hover:bg-white/[0.02] transition-colors">
+    <div class="flex items-center gap-5 min-w-0">
+      <div class="w-12 h-12 rounded-full bg-white/5 flex items-center justify-center shrink-0 border border-white/5">
+        {{ ui.bank("text-gray-400 w-6 h-6") }}
+      </div>
+      <div class="flex flex-col gap-1 min-w-0">
+        <div class="flex items-center gap-2">
+          <span class="text-lg font-bold tracking-tight {{ 'text-green-400' if txn.amount > 0 else 'text-white' }}">
+            {{ txn.amount | abs | money(row.account.currency) }}
+          </span>
+          {% if txn.pending %}
+          <span class="text-[10px] uppercase tracking-wider font-bold text-amber-400 bg-amber-400/10 border border-amber-400/20 rounded px-1.5 py-0.5">Pending</span>
+          {% endif %}
+        </div>
+        <div class="text-sm font-medium text-gray-300 truncate">{{ txn.display_name }}</div>
+        <div class="text-xs text-gray-500 font-medium truncate">{{ row.account.name }} · {{ row.connection.name }}</div>
+      </div>
+    </div>
+    <div class="text-xs font-medium text-gray-600 self-start mt-1.5 uppercase tracking-wide shrink-0 pl-4">
+      {{ txn.occurred_at | day }}
+    </div>
+  </div>
+  {% endfor %}
+{% else %}
+  {% if is_first_page %}
+  <div class="flex flex-col items-center justify-center py-32 px-6 text-center">
+    <div class="w-20 h-20 rounded-full bg-white/5 flex items-center justify-center mb-6 border border-white/5">
+      {{ ui.bank("text-gray-600 w-10 h-10") }}
+    </div>
+    {% if has_links %}
+    <h3 class="text-xl font-bold text-white mb-2">No transactions yet</h3>
+    <p class="text-sm text-gray-500">They will appear here after the next sync.</p>
+    {% else %}
+    <h3 class="text-xl font-bold text-white mb-6">No connections</h3>
+    <a href="/settings" class="bg-white hover:bg-gray-200 text-black px-8 py-3 rounded-xl font-bold transition-colors">Add Connection</a>
+    {% endif %}
+  </div>
+  {% endif %}
+{% endfor %}
+
+{% if next_cursor %}
+<div hx-get="/transactions?before={{ next_cursor }}" hx-trigger="revealed" hx-swap="outerHTML" class="py-6 flex justify-center text-gray-500">
+  {{ ui.spinner("w-5 h-5") }}
+</div>
+{% endif %}
