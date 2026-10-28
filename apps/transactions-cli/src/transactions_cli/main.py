@@ -1,148 +1,154 @@
 import asyncio
-from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Annotated, Any, NoReturn
 
 import httpx
 import orjson
 import typer
-from rich import print as rprint
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
-from transactions_core import FetchResult, ProviderError, get_provider_class
+from transactions_core import PROVIDERS, FetchResult, ProviderError, Transaction, get_provider_class
 
-from . import config, factory
+from . import config
 
-app = typer.Typer(help="Financial Transactions CLI")
+app = typer.Typer(help="View accounts and transactions from your financial providers.")
 console = Console()
+errors = Console(stderr=True, soft_wrap=True)  # Keep paths and commands in messages copyable.
 
+PROVIDER_TIMEOUT = httpx.Timeout(30.0)
 
-async def _fetch(days: int) -> FetchResult:
-    """Fetch everything from the configured provider, with transactions from the last `days` days."""
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        try:
-            provider = factory.get_provider(client)
-        except (ValueError, ProviderError) as e:
-            rprint(f"[bold red]Configuration Error:[/bold red] {e}")
-            raise typer.Exit(1)
-
-        try:
-            return await provider.fetch(datetime.now(UTC) - timedelta(days=days))
-        except ProviderError as e:
-            rprint(f"[bold red]Fetch Failed:[/bold red] {e}")
-            raise typer.Exit(1)
-
-
-def _print_json(data: dict) -> None:
-    print(orjson.dumps(data, default=_json_default).decode())
-
-
-def _json_default(value):
-    if isinstance(value, Decimal):
-        return str(value)
-    raise TypeError
-
-
-def _print_issues(result: FetchResult) -> None:
-    for issue in result.issues:
-        rprint(f"[red]{issue.message}[/red]")
-
-
-# --- Commands ---
+JsonOption = Annotated[bool, typer.Option("--json", help="Print raw JSON instead of a table.")]
 
 
 @app.command()
 def setup(
-    provider: str = typer.Argument(
-        "simplefin", help="The provider to use (e.g., simplefin)"
-    ),
-    token: str = typer.Option(..., "--token", "-t", help="Setup token or API key"),
+    token: Annotated[str, typer.Option("--token", "-t", help="One-time setup token from the provider.")],
+    provider: Annotated[str, typer.Argument(help=f"Provider to connect: {', '.join(PROVIDERS)}.")] = "simplefin",
 ):
-    """Configure a new financial provider."""
+    """Connect to a provider, replacing any existing connection."""
 
     async def connect():
-        async with httpx.AsyncClient(timeout=30.0) as client:
+        async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT) as client:
             return await get_provider_class(provider).connect(token, client)
 
     try:
-        with console.status(f"[green]Connecting to {provider}..."):
+        with console.status(f"Connecting to {provider}..."):
             credentials = asyncio.run(connect())
-    except ProviderError as e:
-        rprint(f"[bold red]Setup Failed:[/bold red] {e}")
-        raise typer.Exit(1)
+        config.save(config.ProviderConfig(provider=provider, credentials=credentials))
+    except (ProviderError, config.ConfigError) as e:
+        _fail("Setup failed", e)
 
-    config.save_config(provider, dict(credentials))
-    rprint(f"[bold green]Success![/bold green] {provider} configured.")
+    console.print(f"[bold green]Connected to {get_provider_class(provider).display_name}.[/bold green]")
 
 
 @app.command()
-def accounts(json_out: bool = typer.Option(False, "--json")):
-    """List connected accounts."""
-    result = asyncio.run(_fetch(days=0))
+def accounts(json_out: JsonOption = False):
+    """List accounts and their balances."""
+    result = _fetch(days=0)
 
     if json_out:
-        _print_json(
-            {
-                "connections": [asdict(c) for c in result.connections],
-                "accounts": [asdict(a) for a in result.accounts],
-                "issues": [asdict(i) for i in result.issues],
-            }
-        )
+        _print_json({"connections": result.connections, "accounts": result.accounts, "issues": result.issues})
         return
 
     _print_issues(result)
-    connection_names = {c.id: c.name for c in result.connections}
+    connection_names = {connection.id: connection.name for connection in result.connections}
 
     table = Table(title="Accounts")
-    table.add_column("Bank", style="blue")
-    table.add_column("Name", style="white")
+    table.add_column("Institution", style="blue")
+    table.add_column("Account")
     table.add_column("Balance", justify="right", style="green")
+    table.add_column("Available", justify="right")
 
-    for acc in result.accounts:
+    for account in result.accounts:
         table.add_row(
-            connection_names.get(acc.connection_id, ""),
-            acc.name,
-            f"{acc.balance:,.2f} {acc.currency}",
+            escape(connection_names.get(account.connection_id, account.connection_id)),
+            escape(account.name),
+            f"{account.balance:,.2f} {account.currency}",
+            f"{account.available_balance:,.2f} {account.currency}" if account.available_balance is not None else "",
         )
     console.print(table)
 
 
 @app.command()
 def view(
-    days: int = typer.Option(30, "--days", "-d"),
-    json_out: bool = typer.Option(False, "--json"),
+    days: Annotated[int, typer.Option("--days", "-d", min=0, help="Days of history to fetch.")] = 30,
+    json_out: JsonOption = False,
 ):
-    """View transactions."""
-    result = asyncio.run(_fetch(days=days))
+    """List recent transactions, newest first."""
+    result = _fetch(days=days)
+    transactions = sorted(result.transactions, key=_newest_first)
 
     if json_out:
-        _print_json(
-            {
-                "transactions": [asdict(t) for t in result.transactions],
-                "issues": [asdict(i) for i in result.issues],
-            }
-        )
+        _print_json({"transactions": transactions, "issues": result.issues})
         return
 
     _print_issues(result)
+    account_names = {(account.connection_id, account.id): account.name for account in result.accounts}
 
-    table = Table(title=f"Transactions ({days} days)")
+    table = Table(title=f"Transactions (last {days} days)")
     table.add_column("Date", style="dim")
-    table.add_column("Payee")
+    table.add_column("Description")
+    table.add_column("Account", style="dim")
     table.add_column("Amount", justify="right")
 
-    newest_first = sorted(
-        result.transactions,
-        key=lambda t: t.occurred_at or datetime.max.replace(tzinfo=UTC),
-        reverse=True,
-    )
-    for t in newest_first:
-        color = "red" if t.amount < 0 else "green"
-        date = t.occurred_at.strftime("%Y-%m-%d") if t.occurred_at else "Pending"
-        table.add_row(date, t.payee or t.description, f"[{color}]{t.amount:,.2f}[/{color}]")
+    for transaction in transactions:
+        color = "green" if transaction.amount > 0 else "red"
+        date = transaction.occurred_at.strftime("%Y-%m-%d") if transaction.occurred_at else ""
+        if transaction.pending:
+            date += " (pending)"
+        table.add_row(
+            date,
+            escape(transaction.payee or transaction.description),
+            escape(account_names.get((transaction.connection_id, transaction.account_id), "")),
+            f"[{color}]{transaction.amount:,.2f}[/{color}]",
+        )
     console.print(table)
 
 
-if __name__ == "__main__":
-    app()
+def _fetch(days: int) -> FetchResult:
+    """Fetch accounts, with transactions from the last ``days`` days, from the configured provider."""
+    try:
+        provider_config = config.load()
+        provider_class = get_provider_class(provider_config.provider)
+    except (ProviderError, config.ConfigError) as e:
+        _fail("Configuration error", e)
+
+    async def fetch() -> FetchResult:
+        async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT) as client:
+            provider = provider_class(provider_config.credentials, client)
+            return await provider.fetch(datetime.now(UTC) - timedelta(days=days))
+
+    try:
+        return asyncio.run(fetch())
+    except ProviderError as e:
+        _fail("Fetch failed", e)
+
+
+def _newest_first(transaction: Transaction) -> tuple[bool, float]:
+    """Sort key placing undated pending transactions first, then newest first."""
+    occurred_at = transaction.occurred_at
+    return (occurred_at is not None, -occurred_at.timestamp() if occurred_at else 0)
+
+
+def _print_json(data: dict[str, Any]) -> None:
+    # orjson serializes dataclasses and datetimes; Decimals become strings to stay exact.
+    print(orjson.dumps(data, default=_json_default).decode())
+
+
+def _json_default(value: Any) -> str:
+    if isinstance(value, Decimal):
+        return str(value)
+    raise TypeError(f"Cannot serialize {type(value).__name__}")
+
+
+def _print_issues(result: FetchResult) -> None:
+    for issue in result.issues:
+        errors.print(f"[yellow]Warning:[/yellow] {escape(issue.message)}", highlight=False)
+
+
+def _fail(title: str, error: Exception) -> NoReturn:
+    errors.print(f"[bold red]{title}:[/bold red] {escape(str(error))}", highlight=False)
+    raise typer.Exit(1) from None

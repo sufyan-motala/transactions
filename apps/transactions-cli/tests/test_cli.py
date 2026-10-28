@@ -1,0 +1,128 @@
+import json
+import stat
+
+import pytest
+
+from transactions_cli import config
+from transactions_cli.main import app
+
+
+@pytest.fixture
+def configured(runner):
+    result = runner.invoke(app, ["setup", "fake", "--token", "my-secret-token"])
+    assert result.exit_code == 0, result.output
+
+
+def test_setup_stores_encrypted_credentials_readable_only_by_owner(runner, configured):
+    path = config.config_file()
+    assert "my-secret-token" not in path.read_text()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert config.load() == config.ProviderConfig(provider="fake", credentials={"token": "my-secret-token"})
+
+
+def test_setup_reports_provider_errors(runner):
+    result = runner.invoke(app, ["setup", "fake", "--token", "bad"])
+
+    assert result.exit_code == 1
+    assert "That setup token is not valid." in result.output
+    assert not config.config_file().exists()
+
+
+def test_setup_rejects_unknown_provider(runner):
+    result = runner.invoke(app, ["setup", "nope", "--token", "x"])
+
+    assert result.exit_code == 1
+    assert "Unknown provider: nope" in result.output
+
+
+def test_commands_require_setup(runner):
+    result = runner.invoke(app, ["view"])
+
+    assert result.exit_code == 1
+    assert "No provider configured" in result.output
+
+
+def test_view_prints_transactions_and_warnings(runner, configured, fake_provider):
+    result = runner.invoke(app, ["view", "--days", "7"])
+
+    assert result.exit_code == 0, result.output
+    assert "Coffee [Shop]" in result.stdout
+    assert "(pending)" in result.stdout
+    assert "-33.29" in result.stdout
+    assert "Reauthenticate with Big Bank" in result.stderr
+    # Stored credentials are passed back to the provider.
+    assert fake_provider.received_credentials == [{"token": "my-secret-token"}]
+
+
+def test_view_json_keeps_amounts_exact(runner, configured):
+    result = runner.invoke(app, ["view", "--json"])
+
+    data = json.loads(result.stdout)
+    pending, posted = data["transactions"]
+    assert pending["id"] == "T2"
+    assert posted["amount"] == "-33.29"
+    assert posted["posted_at"] == "2026-10-15T00:00:00+00:00"
+    assert data["issues"][0]["code"] == "con.auth"
+
+
+def test_accounts_prints_balances(runner, configured):
+    result = runner.invoke(app, ["accounts"])
+
+    assert result.exit_code == 0, result.output
+    assert "Big Bank" in result.stdout
+    assert "1,500.25 CAD" in result.stdout
+    assert "1,400.00 CAD" in result.stdout
+
+
+def test_accounts_json(runner, configured):
+    data = json.loads(runner.invoke(app, ["accounts", "--json"]).stdout)
+
+    assert data["connections"][0]["name"] == "Big Bank"
+    assert data["accounts"][0]["balance"] == "1500.25"
+
+
+def test_without_keyring_explains_how_to_use_an_environment_key(runner, unavailable_keyring):
+    result = runner.invoke(app, ["setup", "fake", "--token", "token"])
+
+    assert result.exit_code == 1
+    assert config.KEY_ENV in result.output
+    assert not config.config_file().exists()
+
+
+def test_environment_key_replaces_keyring(runner, unavailable_keyring, monkeypatch):
+    monkeypatch.setenv(config.KEY_ENV, "k" * 64)
+
+    assert runner.invoke(app, ["setup", "fake", "--token", "token"]).exit_code == 0
+    assert runner.invoke(app, ["view"]).exit_code == 0
+
+    monkeypatch.setenv(config.KEY_ENV, "different-key-" * 4)
+    result = runner.invoke(app, ["view"])
+    assert result.exit_code == 1
+    assert "could not be decrypted" in result.output
+
+
+def test_environment_key_must_be_long_enough(runner, monkeypatch):
+    monkeypatch.setenv(config.KEY_ENV, "short")
+
+    result = runner.invoke(app, ["setup", "fake", "--token", "token"])
+
+    assert result.exit_code == 1
+    assert "at least 32" in result.output
+
+
+def test_missing_keyring_key_asks_to_run_setup_again(runner, configured, isolated_config):
+    isolated_config.passwords.clear()
+
+    result = runner.invoke(app, ["view"])
+
+    assert result.exit_code == 1
+    assert "missing from the system keyring" in result.output
+
+
+def test_corrupt_config_is_reported(runner, configured):
+    config.config_file().write_text("{not json")
+
+    result = runner.invoke(app, ["view"])
+
+    assert result.exit_code == 1
+    assert "is corrupt" in result.output

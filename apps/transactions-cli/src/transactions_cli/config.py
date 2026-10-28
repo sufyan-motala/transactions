@@ -1,91 +1,89 @@
+"""The configured provider and its credentials, stored encrypted on disk.
+
+The encryption key lives in the system keyring, or comes from
+``TRANSACTIONS_CLI_KEY`` on machines without one (servers, cron jobs).
+"""
+
 import json
 import os
-import keyring
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict
-from transactions_core.security import Encryptor
+
+import keyring
+from keyring.errors import KeyringError
+
+from transactions_core import Credentials
+from transactions_core.security import DecryptionError, Encryptor
 
 APP_NAME = "transactions-cli"
-KEYRING_SERVICE_NAME = "transactions-cli"
+KEY_ENV = "TRANSACTIONS_CLI_KEY"
+MIN_KEY_LENGTH = 32
+KEYRING_SERVICE = APP_NAME
 KEYRING_USERNAME = "master-key"
 
-# Standard config paths
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP_NAME
-CONFIG_FILE = CONFIG_DIR / "config.json"
+
+class ConfigError(Exception):
+    pass
 
 
-def _get_encryptor() -> Encryptor:
-    """
-    Retrieves the encryption key from the OS System Keyring (Keychain/CredMgr).
-    If no key exists, generates one and saves it to the Keyring.
-    """
-    # Try to get the key from the system keyring
-    stored_key = keyring.get_password(KEYRING_SERVICE_NAME, KEYRING_USERNAME)
-
-    if stored_key:
-        # Keyring stores strings, so we encode back to bytes
-        return Encryptor(stored_key.encode("utf-8"))
-
-    # If no key found, generate a new one
-    new_key_bytes = Encryptor.generate_key()
-    new_key_str = new_key_bytes.decode("utf-8")
-
-    try:
-        # Save the new key to the secure keyring
-        keyring.set_password(KEYRING_SERVICE_NAME, KEYRING_USERNAME, new_key_str)
-    except Exception as e:
-        # Fallback for headless servers/CI where no keyring exists
-        print(
-            f"Warning: Could not access system keyring ({e}). Falling back to memory-only key (session will not persist)."
-        )
-        # In a real production CLI, you may fallback to a file here with a warning,
-        # but for security strictness, we'll just return the key.
-        pass
-
-    return Encryptor(new_key_bytes)
+@dataclass(frozen=True)
+class ProviderConfig:
+    provider: str
+    credentials: Credentials
 
 
-def get_config() -> Dict:
-    """
-    Reads the config file and decrypts sensitive payloads.
-    """
-    if not CONFIG_FILE.exists():
-        return {}
+def config_file() -> Path:
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return config_home / APP_NAME / "config.json"
+
+
+def load() -> ProviderConfig:
+    path = config_file()
+    if not path.exists():
+        raise ConfigError("No provider configured. Run `finance setup` first.")
 
     try:
-        encryptor = _get_encryptor()
-        with open(CONFIG_FILE, "r") as f:
-            data = json.load(f)
+        data = json.loads(path.read_text())
+        provider, encrypted_credentials = data["provider"], data["credentials"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise ConfigError(f"{path} is corrupt. Run `finance setup` again.") from e
 
-        # Decrypt the payload if it exists
-        if "payload" in data and isinstance(data["payload"], dict):
-            for k, v in data["payload"].items():
-                if isinstance(v, str):
-                    # Attempt to decrypt; if it fails (wrong key), keep original
-                    data["payload"][k] = encryptor.decrypt(v)
-
-        return data
-    except Exception:
-        # Return empty config on corruption or key failure
-        return {}
+    try:
+        credentials = json.loads(_encryptor(create=False).decrypt(encrypted_credentials))
+    except DecryptionError as e:
+        raise ConfigError("Stored credentials could not be decrypted. Run `finance setup` again.") from e
+    return ProviderConfig(provider=provider, credentials=credentials)
 
 
-def save_config(provider_name: str, payload: Dict):
-    """
-    Encrypts sensitive data and saves to the config file.
-    """
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    encryptor = _get_encryptor()
+def save(config: ProviderConfig) -> None:
+    encrypted_credentials = _encryptor(create=True).encrypt(json.dumps(dict(config.credentials)))
 
-    # Create a copy to encrypt
-    secure_payload = {}
-    for k, v in payload.items():
-        if isinstance(v, str):
-            secure_payload[k] = encryptor.encrypt(v)
-        else:
-            secure_payload[k] = v
+    path = config_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Create the file readable by the owner only, before any secrets are written to it.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # In case the file already existed with wider permissions.
+    with os.fdopen(fd, "w") as file:
+        json.dump({"provider": config.provider, "credentials": encrypted_credentials}, file, indent=2)
 
-    data = {"provider": provider_name, "payload": secure_payload}
 
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(data, f, indent=2)
+def _encryptor(create: bool) -> Encryptor:
+    """Use the key from the environment, else the keyring, generating one there if ``create``."""
+    if secret := os.environ.get(KEY_ENV):
+        if len(secret) < MIN_KEY_LENGTH:
+            raise ConfigError(f"{KEY_ENV} must be at least {MIN_KEY_LENGTH} random characters.")
+        return Encryptor.from_secret(secret)
+
+    try:
+        key = keyring.get_password(KEYRING_SERVICE, KEYRING_USERNAME)
+        if key is None:
+            if not create:
+                raise ConfigError("The encryption key is missing from the system keyring. Run `finance setup` again.")
+            key = Encryptor.generate_key().decode()
+            keyring.set_password(KEYRING_SERVICE, KEYRING_USERNAME, key)
+    except KeyringError as e:
+        raise ConfigError(
+            f"No usable system keyring ({e}). Set {KEY_ENV} to a random secret instead, "
+            f"e.g. `export {KEY_ENV}=$(openssl rand -hex 32)`."
+        ) from e
+    return Encryptor(key.encode())
