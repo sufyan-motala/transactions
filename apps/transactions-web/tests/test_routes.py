@@ -163,6 +163,15 @@ def test_service_worker_is_served_from_root(client):
     assert "javascript" in response.headers["content-type"]
 
 
+def test_service_worker_never_caches_pages(client):
+    # Pages hold financial data and must not outlive a logout on the device, so
+    # the worker may only cache /static/ assets and must not precache anything.
+    script = client.get("/sw.js").text
+    assert 'STATIC_PREFIX = "/static/"' in script
+    assert "!url.pathname.startsWith(STATIC_PREFIX)" in script
+    assert "addAll" not in script
+
+
 def test_app_runs_background_sync_on_startup(settings, fake_provider, monkeypatch):
     calls = []
 
