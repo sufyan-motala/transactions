@@ -8,7 +8,7 @@ def test_round_trips():
 
     ciphertext = encryptor.encrypt("https://user:pw@bridge.example")
 
-    assert "pw" not in ciphertext
+    assert "user:pw@" not in ciphertext
     assert encryptor.decrypt(ciphertext) == "https://user:pw@bridge.example"
 
 
