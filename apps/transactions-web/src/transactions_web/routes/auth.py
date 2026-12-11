@@ -25,9 +25,21 @@ def login(
     username: Annotated[str, Form()],
     password: Annotated[str, Form()],
 ):
-    user = session.scalar(select(User).where(User.username == username.strip()))
+    throttle: auth.LoginThrottle = request.app.state.login_throttle
+    key = username.strip()
+    if throttle.is_blocked(key):
+        minutes = int(throttle.window.total_seconds() // 60)
+        return render(
+            request,
+            "login.html",
+            {"error": f"Too many failed attempts. Try again in {minutes} minutes.", "username": username},
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
+    user = session.scalar(select(User).where(User.username == key))
     # Always check a password, so unknown usernames take as long as wrong passwords.
     if not auth.verify_password(password, user.password_hash if user else None) or user is None:
+        throttle.record_failure(key)
         return render(
             request,
             "login.html",
@@ -35,6 +47,7 @@ def login(
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
+    throttle.reset(key)
     auth.login(request, user)
     return RedirectResponse("/", status_code=status.HTTP_303_SEE_OTHER)
 

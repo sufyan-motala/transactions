@@ -12,7 +12,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from transactions_core.security import Encryptor
 
-from .auth import LoginRequired
+from .auth import LoginRequired, LoginThrottle
 from .config import Settings
 from .db import create_db_engine, run_migrations
 from .headers import SecurityHeadersMiddleware
@@ -56,6 +56,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     app.state.settings = app_settings
     app.state.engine = engine
     app.state.templates = create_templates(app_settings.timezone)
+    app.state.login_throttle = LoginThrottle()
 
     app.add_middleware(
         SessionMiddleware,

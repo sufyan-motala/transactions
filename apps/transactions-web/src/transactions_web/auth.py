@@ -1,4 +1,7 @@
 import secrets
+from collections import deque
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 import bcrypt
@@ -17,6 +20,57 @@ MAX_USERNAME_LENGTH = 64
 # Compared against when a username does not exist, so the response takes as long
 # as a wrong password and does not reveal which usernames are registered.
 _DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"dummy", bcrypt.gensalt()).decode()
+
+
+class LoginThrottle:
+    """Blocks logins to a username after too many recent failures.
+
+    Kept in memory, which is enough for the single process the app runs as.
+    Unknown usernames are throttled the same way, so it reveals nothing about
+    which usernames exist.
+    """
+
+    max_tracked = 10_000
+    """Usernames remembered at once, so failed logins can't exhaust memory."""
+
+    def __init__(
+        self,
+        max_failures: int = 10,
+        window: timedelta = timedelta(minutes=15),
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.max_failures = max_failures
+        self.window = window
+        self.clock = clock
+        self._failures: dict[str, deque[datetime]] = {}
+
+    def is_blocked(self, username: str) -> bool:
+        return self._prune(username) >= self.max_failures
+
+    def record_failure(self, username: str) -> None:
+        self._prune(username)
+        self._failures.setdefault(username, deque()).append(self.clock())
+        if len(self._failures) > self.max_tracked:
+            for key in list(self._failures):
+                self._prune(key)
+            # Still full: forget the usernames that were added first.
+            while len(self._failures) > self.max_tracked:
+                del self._failures[next(iter(self._failures))]
+
+    def reset(self, username: str) -> None:
+        self._failures.pop(username, None)
+
+    def _prune(self, username: str) -> int:
+        """Forget failures older than the window; returns how many are left."""
+        failures = self._failures.get(username)
+        if failures is None:
+            return 0
+        cutoff = self.clock() - self.window
+        while failures and failures[0] <= cutoff:
+            failures.popleft()
+        if not failures:
+            del self._failures[username]
+        return len(failures)
 
 
 class LoginRequired(Exception):
