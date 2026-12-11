@@ -248,3 +248,36 @@ async def test_link_deleted_during_sync_is_not_an_error(
     with Session(engine) as session:
         for table in (Link, Connection, Account, Transaction):
             assert session.scalar(select(func.count()).select_from(table)) == 0
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        FetchIssue(code="con.auth", message="Reauthenticate", connection_id="CON-1"),
+        FetchIssue(code="gen.", message="Something went wrong"),
+    ],
+    ids=["connection", "unscoped"],
+)
+async def test_keeps_pending_transactions_when_an_issue_may_cover_the_account(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction, issue
+):
+    fake_provider.result = make_result([make_transaction("PENDING", None)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    fake_provider.result = make_result([], issues=[issue])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert set(_transactions(engine)) == {"PENDING"}
+
+
+async def test_issue_for_another_connection_does_not_keep_vanished_pending(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("PENDING", None)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    issue = FetchIssue(code="con.auth", message="Reauthenticate", connection_id="CON-2")
+    fake_provider.result = make_result([], issues=[issue])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert set(_transactions(engine)) == set()

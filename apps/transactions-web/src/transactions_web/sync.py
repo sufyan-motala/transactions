@@ -164,10 +164,16 @@ def store_result(session: Session, link: Link, result: FetchResult, now: datetim
     accounts = _upsert_accounts(session, link, connections, result.accounts)
     seen = _upsert_transactions(session, accounts, result.transactions, now)
 
-    # A reported problem with an account may mean its transaction list is incomplete.
+    # A reported problem may mean the transaction lists it covers are incomplete: an
+    # account's, every account of a connection, or, when it names neither, every account.
+    if any(not issue.connection_id and not issue.account_id for issue in result.issues):
+        return
     accounts_with_issues = {issue.account_id for issue in result.issues if issue.account_id}
-    for (_, account_id), account in accounts.items():
-        if account_id not in accounts_with_issues:
+    connections_with_issues = {
+        issue.connection_id for issue in result.issues if issue.connection_id and not issue.account_id
+    }
+    for (connection_id, account_id), account in accounts.items():
+        if account_id not in accounts_with_issues and connection_id not in connections_with_issues:
             _delete_vanished_pending(session, account, seen[account.id])
 
 
