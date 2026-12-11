@@ -59,7 +59,7 @@ automatically when the container starts.
 | `TZ` | `UTC` | [Time zone](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) used to display dates and group transactions by month. |
 | `SYNC_INTERVAL_MINUTES` | `360` | How often connections are synced in the background. `0` disables background sync. |
 | `SYNC_COOLDOWN_MINUTES` | `15` | Minimum time between syncs of a connection, including manual syncs. Protects provider rate limits. |
-| `SECURE_COOKIES` | `false` | Set to `true` when serving over HTTPS (e.g. behind a reverse proxy) so the session cookie is never sent over plain HTTP. |
+| `SECURE_COOKIES` | `false` | Set to `true` when serving over HTTPS (e.g. behind a reverse proxy) so the session cookie is never sent over plain HTTP. Also sends HSTS, so browsers keep using HTTPS for a year. |
 | `PORT` | `8000` | Port the server listens on inside the container. |
 | `DATABASE_URL` | SQLite in `$XDG_DATA_HOME/transactions-web` | SQLAlchemy URL, to store data elsewhere. |
 
