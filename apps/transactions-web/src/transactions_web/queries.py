@@ -78,7 +78,7 @@ def transaction_page(session: Session, user: User, before: int | None = None) ->
     if not user.show_money_in:
         statement = statement.where(_not_money_in)
     if before is not None:
-        cursor = session.get(Transaction, before)
+        cursor = owned_transaction(session, user.id, before)
         if cursor is None:
             return TransactionPage(rows=[], next_cursor=None)
         statement = statement.where(
@@ -177,4 +177,14 @@ def owned_connection(session: Session, user_id: int, connection_id: int) -> Conn
 def owned_account(session: Session, user_id: int, account_id: int) -> Account | None:
     return session.scalar(
         select(Account).join(Connection).join(Link).where(Account.id == account_id, Link.user_id == user_id)
+    )
+
+
+def owned_transaction(session: Session, user_id: int, transaction_id: int) -> Transaction | None:
+    return session.scalar(
+        select(Transaction)
+        .join(Account)
+        .join(Connection)
+        .join(Link)
+        .where(Transaction.id == transaction_id, Link.user_id == user_id)
     )
