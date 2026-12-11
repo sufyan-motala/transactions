@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from .. import queries
 from ..auth import CsrfProtected, CurrentUser
 from ..dependencies import AppSettings, DbSession, Sync
-from ..models import Transaction, User
+from ..models import User
 from ..months import month_bounds, month_label
 from ..templating import group_by_month, render
 
@@ -75,7 +75,8 @@ def _month_summary(session: Session, user_id: int, timezone: ZoneInfo) -> dict[s
 def _transaction_list(session: Session, user: User, timezone: ZoneInfo, before: int | None = None) -> dict[str, Any]:
     """Context for ``partials/transaction_list.html``."""
     page = queries.transaction_page(session, user, before)
-    cursor = session.get(Transaction, before) if before is not None else None
+    # Only the user's own transaction can be a cursor; another user's would leak its date.
+    cursor = queries.owned_transaction(session, user.id, before) if before is not None else None
     month_totals = {}
     if page.rows:
         # Totals cover each whole month on the page, not just the rows loaded so far.

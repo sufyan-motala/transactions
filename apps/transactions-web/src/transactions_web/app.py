@@ -12,9 +12,10 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from transactions_core.security import Encryptor
 
-from .auth import LoginRequired
+from .auth import LoginRequired, LoginThrottle
 from .config import Settings
 from .db import create_db_engine, run_migrations
+from .headers import SecurityHeadersMiddleware
 from .routes import auth, connect, dashboard, settings
 from .sync import SyncService, run_background_sync
 from .templating import create_templates, is_htmx
@@ -55,6 +56,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     app.state.settings = app_settings
     app.state.engine = engine
     app.state.templates = create_templates(app_settings.timezone)
+    app.state.login_throttle = LoginThrottle()
 
     app.add_middleware(
         SessionMiddleware,
@@ -63,6 +65,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         same_site="lax",
         https_only=app_settings.secure_cookies,
     )
+    app.add_middleware(SecurityHeadersMiddleware, https=app_settings.secure_cookies)
     app.add_exception_handler(LoginRequired, _redirect_to_login)
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

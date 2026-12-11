@@ -25,9 +25,21 @@ def login(
     username: Annotated[str, Form()],
     password: Annotated[str, Form()],
 ):
-    user = session.scalar(select(User).where(User.username == username.strip()))
+    throttle: auth.LoginThrottle = request.app.state.login_throttle
+    key = username.strip()
+    if throttle.is_blocked(key):
+        minutes = int(throttle.window.total_seconds() // 60)
+        return render(
+            request,
+            "login.html",
+            {"error": f"Too many failed attempts. Try again in {minutes} minutes.", "username": username},
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+
+    user = session.scalar(select(User).where(User.username == key))
     # Always check a password, so unknown usernames take as long as wrong passwords.
     if not auth.verify_password(password, user.password_hash if user else None) or user is None:
+        throttle.record_failure(key)
         return render(
             request,
             "login.html",
@@ -35,6 +47,7 @@ def login(
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
+    throttle.reset(key)
     auth.login(request, user)
     return RedirectResponse("/", status_code=status.HTTP_303_SEE_OTHER)
 
@@ -55,6 +68,12 @@ def register(
     error = None
     if not username:
         error = "Username is required"
+    elif len(username) > auth.MAX_USERNAME_LENGTH:
+        error = f"Username must be at most {auth.MAX_USERNAME_LENGTH} characters"
+    elif not username.isprintable():
+        error = "Username can't contain control characters"
+    elif len(password) < auth.MIN_PASSWORD_LENGTH:
+        error = f"Password must be at least {auth.MIN_PASSWORD_LENGTH} characters"
     elif len(password.encode()) > auth.MAX_PASSWORD_BYTES:
         error = f"Password must be at most {auth.MAX_PASSWORD_BYTES} bytes"
     elif session.scalar(select(User.id).where(User.username == username)) is not None:
