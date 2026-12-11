@@ -75,7 +75,8 @@ at most once per `SYNC_COOLDOWN_MINUTES`.
 The first sync fetches 90 days of history. Later syncs re-fetch from two weeks
 before the last successful sync, so late-posting and amended transactions are
 picked up. History older than that is kept. Pending transactions that the
-provider stops returning are removed.
+provider stops returning are removed, unless the provider reported a problem that
+may cover them.
 
 If a sync fails, the previous data stays visible and the problem is shown on the
 **Settings** page.

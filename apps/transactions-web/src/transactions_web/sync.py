@@ -30,6 +30,7 @@ OVERLAP = timedelta(days=14)
 """How far before the last successful sync to re-fetch, to pick up late-posting and amended transactions."""
 BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 """How often the background task looks for links that are due a sync."""
+UNEXPECTED_ERROR = "An unexpected error occurred while syncing."
 
 
 class SyncService:
@@ -70,7 +71,8 @@ class SyncService:
         return await self._sync_each(link_ids, min_age=self._cooldown)
 
     async def sync_due(self, interval: timedelta) -> None:
-        """Sync every link not attempted within ``interval``."""
+        """Sync every link not attempted within ``interval``, or the cooldown if it is longer."""
+        interval = max(interval, self._cooldown)
         cutoff = utcnow() - interval
         with Session(self._engine) as session:
             link_ids = session.scalars(
@@ -90,26 +92,42 @@ class SyncService:
                 if link is None or (link.last_sync_attempt_at and now - link.last_sync_attempt_at < min_age):
                     return False
 
+                # Committed before fetching, so the attempt counts towards the cooldown even if storing fails.
                 link.last_sync_attempt_at = now
                 start = link.last_synced_at - OVERLAP if link.last_synced_at else now - INITIAL_HISTORY
-                try:
-                    result = await self._fetch(link, start, now)
-                except ProviderError as e:
-                    link.last_sync_error = str(e)
-                except DecryptionError:
-                    link.last_sync_error = (
-                        "Stored credentials could not be decrypted; SECRET_KEY may have changed. Reconnect."
-                    )
-                except Exception:
-                    logger.exception("Unexpected error syncing link %s", link_id)
-                    link.last_sync_error = "An unexpected error occurred while syncing."
-                else:
-                    store_result(session, link, result, now)
-                    link.last_synced_at = now
-                    link.last_sync_error = None
-                    link.sync_issues = [issue.message for issue in result.issues]
+                provider_name, encrypted_credentials = link.provider, link.encrypted_credentials
                 session.commit()
-                return True
+
+            result: FetchResult | None = None
+            error: str | None = None
+            try:
+                result = await self._fetch(provider_name, encrypted_credentials, start, now)
+            except ProviderError as e:
+                error = str(e)
+            except DecryptionError:
+                error = "Stored credentials could not be decrypted; SECRET_KEY may have changed. Reconnect."
+            except Exception:
+                logger.exception("Unexpected error syncing link %s", link_id)
+                error = UNEXPECTED_ERROR
+
+            with Session(self._engine) as session:
+                # The link may have been disconnected while fetching.
+                if result is not None and (link := session.get(Link, link_id)):
+                    try:
+                        store_result(session, link, result, now)
+                    except Exception:
+                        logger.exception("Could not store sync of link %s", link_id)
+                        session.rollback()
+                        error = UNEXPECTED_ERROR
+                    else:
+                        link.last_synced_at = now
+                        link.last_sync_error = None
+                        link.sync_issues = [issue.message for issue in result.issues]
+                        session.commit()
+                if error is not None and (link := session.get(Link, link_id)):
+                    link.last_sync_error = error
+                    session.commit()
+            return True
 
     async def _sync_each(self, link_ids: Sequence[int], min_age: timedelta) -> bool:
         """Sync links concurrently, so one failing (e.g. deleted mid-sync) does not stop the others.
@@ -124,9 +142,11 @@ class SyncService:
                 logger.error("Could not save sync of link %s", link_id, exc_info=result)
         return any(result is True for result in results)
 
-    async def _fetch(self, link: Link, start: datetime, end: datetime) -> FetchResult:
-        credentials = json.loads(self._encryptor.decrypt(link.encrypted_credentials))
-        provider = get_provider_class(link.provider)(credentials, self._client)
+    async def _fetch(
+        self, provider_name: str, encrypted_credentials: str, start: datetime, end: datetime
+    ) -> FetchResult:
+        credentials = json.loads(self._encryptor.decrypt(encrypted_credentials))
+        provider = get_provider_class(provider_name)(credentials, self._client)
         return await provider.fetch(start, end)
 
 
@@ -145,10 +165,16 @@ def store_result(session: Session, link: Link, result: FetchResult, now: datetim
     accounts = _upsert_accounts(session, link, connections, result.accounts)
     seen = _upsert_transactions(session, accounts, result.transactions, now)
 
-    # A reported problem with an account may mean its transaction list is incomplete.
+    # A reported problem may mean the transaction lists it covers are incomplete: an
+    # account's, every account of a connection, or, when it names neither, every account.
+    if any(not issue.connection_id and not issue.account_id for issue in result.issues):
+        return
     accounts_with_issues = {issue.account_id for issue in result.issues if issue.account_id}
-    for (_, account_id), account in accounts.items():
-        if account_id not in accounts_with_issues:
+    connections_with_issues = {
+        issue.connection_id for issue in result.issues if issue.connection_id and not issue.account_id
+    }
+    for (connection_id, account_id), account in accounts.items():
+        if account_id not in accounts_with_issues and connection_id not in connections_with_issues:
             _delete_vanished_pending(session, account, seen[account.id])
 
 
@@ -185,6 +211,8 @@ def _upsert_accounts(
             connections[account.connection_id] = connection
 
         row = existing.get((connection.id, account.id)) or Account(connection_id=connection.id, external_id=account.id)
+        # A provider repeating an account updates the same row instead of inserting a duplicate.
+        existing[(connection.id, account.id)] = row
         row.name = account.name
         row.currency = account.currency
         row.balance = account.balance

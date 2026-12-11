@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from transactions_core import AuthenticationError, FetchIssue
+from transactions_core import AuthenticationError, FetchIssue, FetchResult
 from transactions_web import sync as sync_module
 from transactions_web.models import Account, Connection, Link, Transaction
 from transactions_web.sync import INITIAL_HISTORY, OVERLAP
@@ -203,3 +203,126 @@ async def test_deleting_a_link_deletes_its_data(
 
         for table in (Connection, Account, Transaction):
             assert session.scalar(select(func.count()).select_from(table)) == 0
+
+
+async def test_storage_failure_is_recorded_and_keeps_cooldown_and_data(
+    sync_service, engine, user_id, fake_provider, frozen_now, monkeypatch, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("T1", NOW)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("database detail")
+
+    monkeypatch.setattr(sync_module, "store_result", fail)
+    frozen_now.value = NOW + timedelta(hours=1)
+    assert await sync_service.sync_link(_link(engine).id) is True
+
+    link = _link(engine)
+    assert link.last_sync_error == "An unexpected error occurred while syncing."
+    assert link.last_sync_attempt_at == NOW + timedelta(hours=1)
+    assert link.last_synced_at == NOW
+    assert set(_transactions(engine)) == {"T1"}
+
+    # The failed attempt still counts towards the cooldown, protecting provider rate limits.
+    frozen_now.value = NOW + timedelta(hours=1, minutes=5)
+    assert await sync_service.sync_user(user_id) is False
+    assert len(fake_provider.fetch_starts) == 2
+
+
+async def test_link_deleted_during_sync_is_not_an_error(
+    sync_service, engine, user_id, fake_provider, monkeypatch, make_result, make_transaction
+):
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+
+    async def fetch_then_disconnect(self, start, end=None) -> FetchResult:
+        with Session(engine) as session:
+            session.delete(session.get_one(Link, link_id))
+            session.commit()
+        return make_result([make_transaction("T1", NOW)])
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch_then_disconnect)
+
+    assert await sync_service.sync_link(link_id) is True
+    with Session(engine) as session:
+        for table in (Link, Connection, Account, Transaction):
+            assert session.scalar(select(func.count()).select_from(table)) == 0
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        FetchIssue(code="con.auth", message="Reauthenticate", connection_id="CON-1"),
+        FetchIssue(code="gen.", message="Something went wrong"),
+    ],
+    ids=["connection", "unscoped"],
+)
+async def test_keeps_pending_transactions_when_an_issue_may_cover_the_account(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction, issue
+):
+    fake_provider.result = make_result([make_transaction("PENDING", None)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    fake_provider.result = make_result([], issues=[issue])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert set(_transactions(engine)) == {"PENDING"}
+
+
+async def test_issue_for_another_connection_does_not_keep_vanished_pending(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("PENDING", None)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    issue = FetchIssue(code="con.auth", message="Reauthenticate", connection_id="CON-2")
+    fake_provider.result = make_result([], issues=[issue])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert set(_transactions(engine)) == set()
+
+
+async def test_sync_due_respects_a_cooldown_longer_than_the_interval(sync_service, user_id, fake_provider, frozen_now):
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(minutes=10)
+    await sync_service.sync_due(timedelta(minutes=5))
+    assert len(fake_provider.fetch_starts) == 1
+
+    frozen_now.value = NOW + timedelta(minutes=20)
+    await sync_service.sync_due(timedelta(minutes=5))
+    assert len(fake_provider.fetch_starts) == 2
+
+
+async def test_duplicate_accounts_in_one_result_are_stored_once(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction
+):
+    result = make_result([make_transaction("T1", NOW)])
+    fake_provider.result = FetchResult(
+        connections=result.connections,
+        accounts=result.accounts * 2,
+        transactions=result.transactions,
+        issues=[],
+    )
+
+    await sync_service.connect(user_id, "fake", "token")
+
+    assert _link(engine).last_sync_error is None
+    with Session(engine) as session:
+        assert session.scalar(select(func.count()).select_from(Account)) == 1
+    assert set(_transactions(engine)) == {"T1"}
+
+
+async def test_resync_of_the_same_data_is_idempotent(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("T1", NOW), make_transaction("P1", None)])
+    await sync_service.connect(user_id, "fake", "token")
+    before = {key: (t.id, t.amount, t.pending, t.occurred_at) for key, t in _transactions(engine).items()}
+
+    frozen_now.value = NOW + timedelta(hours=1)
+    await sync_service.sync_link(_link(engine).id)
+
+    after = {key: (t.id, t.amount, t.pending, t.occurred_at) for key, t in _transactions(engine).items()}
+    assert after == before
