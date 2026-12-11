@@ -211,6 +211,8 @@ def _upsert_accounts(
             connections[account.connection_id] = connection
 
         row = existing.get((connection.id, account.id)) or Account(connection_id=connection.id, external_id=account.id)
+        # A provider repeating an account updates the same row instead of inserting a duplicate.
+        existing[(connection.id, account.id)] = row
         row.name = account.name
         row.currency = account.currency
         row.balance = account.balance

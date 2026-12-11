@@ -293,3 +293,36 @@ async def test_sync_due_respects_a_cooldown_longer_than_the_interval(sync_servic
     frozen_now.value = NOW + timedelta(minutes=20)
     await sync_service.sync_due(timedelta(minutes=5))
     assert len(fake_provider.fetch_starts) == 2
+
+
+async def test_duplicate_accounts_in_one_result_are_stored_once(
+    sync_service, engine, user_id, fake_provider, make_result, make_transaction
+):
+    result = make_result([make_transaction("T1", NOW)])
+    fake_provider.result = FetchResult(
+        connections=result.connections,
+        accounts=result.accounts * 2,
+        transactions=result.transactions,
+        issues=[],
+    )
+
+    await sync_service.connect(user_id, "fake", "token")
+
+    assert _link(engine).last_sync_error is None
+    with Session(engine) as session:
+        assert session.scalar(select(func.count()).select_from(Account)) == 1
+    assert set(_transactions(engine)) == {"T1"}
+
+
+async def test_resync_of_the_same_data_is_idempotent(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("T1", NOW), make_transaction("P1", None)])
+    await sync_service.connect(user_id, "fake", "token")
+    before = {key: (t.id, t.amount, t.pending, t.occurred_at) for key, t in _transactions(engine).items()}
+
+    frozen_now.value = NOW + timedelta(hours=1)
+    await sync_service.sync_link(_link(engine).id)
+
+    after = {key: (t.id, t.amount, t.pending, t.occurred_at) for key, t in _transactions(engine).items()}
+    assert after == before
