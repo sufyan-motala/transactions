@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from transactions_core import AuthenticationError, FetchIssue
+from transactions_core import AuthenticationError, FetchIssue, FetchResult
 from transactions_web import sync as sync_module
 from transactions_web.models import Account, Connection, Link, Transaction
 from transactions_web.sync import INITIAL_HISTORY, OVERLAP
@@ -202,4 +202,49 @@ async def test_deleting_a_link_deletes_its_data(
         session.commit()
 
         for table in (Connection, Account, Transaction):
+            assert session.scalar(select(func.count()).select_from(table)) == 0
+
+
+async def test_storage_failure_is_recorded_and_keeps_cooldown_and_data(
+    sync_service, engine, user_id, fake_provider, frozen_now, monkeypatch, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("T1", NOW)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("database detail")
+
+    monkeypatch.setattr(sync_module, "store_result", fail)
+    frozen_now.value = NOW + timedelta(hours=1)
+    assert await sync_service.sync_link(_link(engine).id) is True
+
+    link = _link(engine)
+    assert link.last_sync_error == "An unexpected error occurred while syncing."
+    assert link.last_sync_attempt_at == NOW + timedelta(hours=1)
+    assert link.last_synced_at == NOW
+    assert set(_transactions(engine)) == {"T1"}
+
+    # The failed attempt still counts towards the cooldown, protecting provider rate limits.
+    frozen_now.value = NOW + timedelta(hours=1, minutes=5)
+    assert await sync_service.sync_user(user_id) is False
+    assert len(fake_provider.fetch_starts) == 2
+
+
+async def test_link_deleted_during_sync_is_not_an_error(
+    sync_service, engine, user_id, fake_provider, monkeypatch, make_result, make_transaction
+):
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+
+    async def fetch_then_disconnect(self, start, end=None) -> FetchResult:
+        with Session(engine) as session:
+            session.delete(session.get_one(Link, link_id))
+            session.commit()
+        return make_result([make_transaction("T1", NOW)])
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch_then_disconnect)
+
+    assert await sync_service.sync_link(link_id) is True
+    with Session(engine) as session:
+        for table in (Link, Connection, Account, Transaction):
             assert session.scalar(select(func.count()).select_from(table)) == 0

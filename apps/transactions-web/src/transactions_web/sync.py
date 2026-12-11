@@ -30,6 +30,7 @@ OVERLAP = timedelta(days=14)
 """How far before the last successful sync to re-fetch, to pick up late-posting and amended transactions."""
 BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 """How often the background task looks for links that are due a sync."""
+UNEXPECTED_ERROR = "An unexpected error occurred while syncing."
 
 
 class SyncService:
@@ -90,26 +91,42 @@ class SyncService:
                 if link is None or (link.last_sync_attempt_at and now - link.last_sync_attempt_at < min_age):
                     return False
 
+                # Committed before fetching, so the attempt counts towards the cooldown even if storing fails.
                 link.last_sync_attempt_at = now
                 start = link.last_synced_at - OVERLAP if link.last_synced_at else now - INITIAL_HISTORY
-                try:
-                    result = await self._fetch(link, start, now)
-                except ProviderError as e:
-                    link.last_sync_error = str(e)
-                except DecryptionError:
-                    link.last_sync_error = (
-                        "Stored credentials could not be decrypted; SECRET_KEY may have changed. Reconnect."
-                    )
-                except Exception:
-                    logger.exception("Unexpected error syncing link %s", link_id)
-                    link.last_sync_error = "An unexpected error occurred while syncing."
-                else:
-                    store_result(session, link, result, now)
-                    link.last_synced_at = now
-                    link.last_sync_error = None
-                    link.sync_issues = [issue.message for issue in result.issues]
+                provider_name, encrypted_credentials = link.provider, link.encrypted_credentials
                 session.commit()
-                return True
+
+            result: FetchResult | None = None
+            error: str | None = None
+            try:
+                result = await self._fetch(provider_name, encrypted_credentials, start, now)
+            except ProviderError as e:
+                error = str(e)
+            except DecryptionError:
+                error = "Stored credentials could not be decrypted; SECRET_KEY may have changed. Reconnect."
+            except Exception:
+                logger.exception("Unexpected error syncing link %s", link_id)
+                error = UNEXPECTED_ERROR
+
+            with Session(self._engine) as session:
+                # The link may have been disconnected while fetching.
+                if result is not None and (link := session.get(Link, link_id)):
+                    try:
+                        store_result(session, link, result, now)
+                    except Exception:
+                        logger.exception("Could not store sync of link %s", link_id)
+                        session.rollback()
+                        error = UNEXPECTED_ERROR
+                    else:
+                        link.last_synced_at = now
+                        link.last_sync_error = None
+                        link.sync_issues = [issue.message for issue in result.issues]
+                        session.commit()
+                if error is not None and (link := session.get(Link, link_id)):
+                    link.last_sync_error = error
+                    session.commit()
+            return True
 
     async def _sync_each(self, link_ids: Sequence[int], min_age: timedelta) -> bool:
         """Sync links concurrently, so one failing (e.g. deleted mid-sync) does not stop the others.
@@ -124,9 +141,11 @@ class SyncService:
                 logger.error("Could not save sync of link %s", link_id, exc_info=result)
         return any(result is True for result in results)
 
-    async def _fetch(self, link: Link, start: datetime, end: datetime) -> FetchResult:
-        credentials = json.loads(self._encryptor.decrypt(link.encrypted_credentials))
-        provider = get_provider_class(link.provider)(credentials, self._client)
+    async def _fetch(
+        self, provider_name: str, encrypted_credentials: str, start: datetime, end: datetime
+    ) -> FetchResult:
+        credentials = json.loads(self._encryptor.decrypt(encrypted_credentials))
+        provider = get_provider_class(provider_name)(credentials, self._client)
         return await provider.fetch(start, end)
 
 
