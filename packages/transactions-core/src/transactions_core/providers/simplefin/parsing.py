@@ -28,7 +28,7 @@ def parse_account_set(payload: Any) -> FetchResult:
     accounts: list[Account] = []
     transactions: list[Transaction] = []
 
-    for raw_connection in payload.get("connections", []):
+    for raw_connection in _records(payload, "connections", "the connections", issues):
         try:
             connection = _parse_connection(raw_connection)
         except _MALFORMED:
@@ -36,7 +36,7 @@ def parse_account_set(payload: Any) -> FetchResult:
             continue
         connections[connection.id] = connection
 
-    for raw_account in payload.get("accounts", []):
+    for raw_account in _records(payload, "accounts", "the accounts", issues):
         try:
             if "conn_id" in raw_account:
                 connection_id = str(raw_account["conn_id"])
@@ -50,7 +50,7 @@ def parse_account_set(payload: Any) -> FetchResult:
             continue
         accounts.append(account)
 
-        for raw_transaction in raw_account.get("transactions", []):
+        for raw_transaction in _records(raw_account, "transactions", f"the transactions in {account.name}", issues):
             try:
                 transactions.append(_parse_transaction(raw_transaction, account))
             except _MALFORMED:
@@ -64,8 +64,25 @@ def parse_account_set(payload: Any) -> FetchResult:
     )
 
 
+def _records(parent: dict[str, Any], key: str, what: str, issues: list[FetchIssue]) -> list[Any]:
+    """The list under ``key``: empty if absent, an issue if it isn't a list.
+
+    Without this, ``null`` raised a TypeError that failed the whole fetch, and a
+    string was walked character by character.
+    """
+    if key not in parent:
+        return []
+    value = parent[key]
+    if isinstance(value, list):
+        return value
+    issues.append(_invalid_data_issue(what))
+    return []
+
+
 def _parse_issues(payload: dict[str, Any]) -> list[FetchIssue]:
-    if "errlist" in payload:
+    if payload.get("errlist") is not None:
+        if not isinstance(payload["errlist"], list):
+            return [_invalid_data_issue("the error list")]
         return [
             FetchIssue(
                 code=str(error.get("code") or "gen."),
@@ -77,7 +94,10 @@ def _parse_issues(payload: dict[str, Any]) -> list[FetchIssue]:
             if isinstance(error, dict)
         ]
     # v1 only had display-ready strings.
-    return [FetchIssue(code="gen.", message=str(message)) for message in payload.get("errors", [])]
+    errors = payload.get("errors") or []
+    if not isinstance(errors, list):
+        return [_invalid_data_issue("the error list")]
+    return [FetchIssue(code="gen.", message=str(message)) for message in errors]
 
 
 def _parse_connection(raw: dict[str, Any]) -> Connection:
