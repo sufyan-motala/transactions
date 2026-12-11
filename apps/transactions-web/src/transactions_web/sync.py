@@ -71,7 +71,8 @@ class SyncService:
         return await self._sync_each(link_ids, min_age=self._cooldown)
 
     async def sync_due(self, interval: timedelta) -> None:
-        """Sync every link not attempted within ``interval``."""
+        """Sync every link not attempted within ``interval``, or the cooldown if it is longer."""
+        interval = max(interval, self._cooldown)
         cutoff = utcnow() - interval
         with Session(self._engine) as session:
             link_ids = session.scalars(

@@ -281,3 +281,15 @@ async def test_issue_for_another_connection_does_not_keep_vanished_pending(
     await sync_service.sync_link(_link(engine).id)
 
     assert set(_transactions(engine)) == set()
+
+
+async def test_sync_due_respects_a_cooldown_longer_than_the_interval(sync_service, user_id, fake_provider, frozen_now):
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(minutes=10)
+    await sync_service.sync_due(timedelta(minutes=5))
+    assert len(fake_provider.fetch_starts) == 1
+
+    frozen_now.value = NOW + timedelta(minutes=20)
+    await sync_service.sync_due(timedelta(minutes=5))
+    assert len(fake_provider.fetch_starts) == 2
