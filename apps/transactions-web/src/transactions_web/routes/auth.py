@@ -55,6 +55,12 @@ def register(
     error = None
     if not username:
         error = "Username is required"
+    elif len(username) > auth.MAX_USERNAME_LENGTH:
+        error = f"Username must be at most {auth.MAX_USERNAME_LENGTH} characters"
+    elif not username.isprintable():
+        error = "Username can't contain control characters"
+    elif len(password) < auth.MIN_PASSWORD_LENGTH:
+        error = f"Password must be at least {auth.MIN_PASSWORD_LENGTH} characters"
     elif len(password.encode()) > auth.MAX_PASSWORD_BYTES:
         error = f"Password must be at most {auth.MAX_PASSWORD_BYTES} bytes"
     elif session.scalar(select(User.id).where(User.username == username)) is not None:

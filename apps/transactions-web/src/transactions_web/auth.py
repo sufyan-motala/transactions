@@ -11,6 +11,8 @@ CSRF_HEADER = "X-CSRF-Token"
 CSRF_FIELD = "csrf_token"
 MAX_PASSWORD_BYTES = 72
 """bcrypt only accepts passwords up to this length."""
+MIN_PASSWORD_LENGTH = 8
+MAX_USERNAME_LENGTH = 64
 
 # Compared against when a username does not exist, so the response takes as long
 # as a wrong password and does not reveal which usernames are registered.

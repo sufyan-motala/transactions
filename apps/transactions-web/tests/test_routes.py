@@ -2,6 +2,7 @@ import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fastapi.testclient import TestClient
 
 from transactions_core import FetchIssue
@@ -58,9 +59,27 @@ def test_register_rejects_taken_username(client, csrf, register):
     register("alice")
     client.cookies.clear()
 
-    response = client.post("/register", data={"username": "alice", "password": "x", "csrf_token": csrf()})
+    response = client.post("/register", data={"username": "alice", "password": "password", "csrf_token": csrf()})
     assert response.status_code == 400
     assert "Username is taken" in response.text
+
+
+@pytest.mark.parametrize(
+    ("username", "password", "error"),
+    [
+        ("  ", "password", "Username is required"),
+        ("a" * 65, "password", "Username must be at most 64 characters"),
+        ("al\nice", "password", "Username can&#39;t contain control characters"),
+        ("alice", "short", "Password must be at least 8 characters"),
+        ("alice", "é" * 37, "Password must be at most 72 bytes"),
+    ],
+)
+def test_register_validates_input(client, csrf, username, password, error):
+    response = client.post("/register", data={"username": username, "password": password, "csrf_token": csrf()})
+
+    assert response.status_code == 400
+    assert error in response.text
+    assert client.get("/", follow_redirects=False).status_code == 303
 
 
 def test_rejects_posts_without_csrf_token(client, register):
