@@ -33,4 +33,5 @@ VOLUME /data
 EXPOSE 8000
 
 # One worker: the app runs its own background sync, which must not be duplicated.
-CMD ["sh", "-c", "exec uvicorn transactions_web.main:app --host 0.0.0.0 --port \"$PORT\""]
+# No proxy headers: the app reads X-Forwarded-For itself, only from TRUSTED_PROXIES.
+CMD ["sh", "-c", "exec uvicorn transactions_web.main:app --host 0.0.0.0 --port \"$PORT\" --no-proxy-headers"]

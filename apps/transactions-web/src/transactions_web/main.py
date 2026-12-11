@@ -16,4 +16,6 @@ def start():
         host=os.environ.get("HOST", "127.0.0.1"),
         port=int(os.environ.get("PORT", "8000")),
         reload=True,
+        # The app reads X-Forwarded-For itself, only from TRUSTED_PROXIES.
+        proxy_headers=False,
     )
