@@ -1,5 +1,6 @@
 from .errors import (
     AuthenticationError,
+    BlockedAddressError,
     InvalidSetupTokenError,
     ProviderError,
     ProviderUnavailableError,
@@ -12,6 +13,7 @@ __all__ = [
     "PROVIDERS",
     "Account",
     "AuthenticationError",
+    "BlockedAddressError",
     "Connection",
     "Credentials",
     "FetchIssue",

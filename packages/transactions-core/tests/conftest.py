@@ -1,4 +1,29 @@
+import socket
+
 import pytest
+
+PUBLIC_ADDRESS = "1.1.1.1"
+"""Any globally routable address will do: DNS is faked and respx intercepts every request."""
+
+
+@pytest.fixture(autouse=True)
+def dns(monkeypatch) -> dict[str, list[str]]:
+    """Fake DNS: maps host names to addresses. Tests edit it; unknown names fail to resolve.
+
+    Keeps tests off the real network, since providers resolve hosts before requesting them.
+    """
+    records = {"bridge.example": [PUBLIC_ADDRESS]}
+
+    def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if host not in records:
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+        return [
+            (socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))
+            for address in records[host]
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    return records
 
 
 @pytest.fixture

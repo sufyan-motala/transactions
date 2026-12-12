@@ -13,6 +13,7 @@ from ...errors import (
     ProviderUnavailableError,
 )
 from ...models import Account, Connection, FetchIssue, FetchResult, Transaction
+from ...network import ensure_public_url
 from ..base import Credentials, Provider
 from .parsing import parse_account_set
 
@@ -35,6 +36,7 @@ class SimpleFinProvider(Provider):
     @classmethod
     async def connect(cls, setup_token: str, client: httpx.AsyncClient) -> Credentials:
         claim_url = _decode_setup_token(setup_token)
+        await ensure_public_url(claim_url)
         try:
             response = await client.post(claim_url)
         except httpx.HTTPError as e:
@@ -50,9 +52,10 @@ class SimpleFinProvider(Provider):
 
         access_url = response.text.strip()
         try:
-            _split_access_url(access_url)
+            base_url, _ = _split_access_url(access_url)
         except ValueError as e:
             raise ProviderUnavailableError("SimpleFIN returned an invalid access URL.") from e
+        await ensure_public_url(base_url)
         return {"access_url": access_url}
 
     async def fetch(self, start: datetime, end: datetime | None = None) -> FetchResult:
@@ -65,6 +68,8 @@ class SimpleFinProvider(Provider):
             raise AuthenticationError(
                 "Stored SimpleFIN credentials are invalid. Reconnect with a new setup token."
             ) from e
+        # Checked on every sync too: the host's DNS may have changed since connecting.
+        await ensure_public_url(base_url)
 
         results = [
             await self._fetch_window(base_url, auth, window_start, window_end)
