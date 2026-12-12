@@ -1,5 +1,7 @@
 import ipaddress
+import logging
 import secrets
+import time
 from collections import deque
 from collections.abc import Callable, Hashable
 from datetime import UTC, datetime, timedelta
@@ -18,6 +20,11 @@ MAX_PASSWORD_BYTES = 72
 MIN_PASSWORD_LENGTH = 8
 MAX_USERNAME_LENGTH = 64
 
+logger = logging.getLogger(__name__)
+
+EVICTION_WARNING_INTERVAL = 3600.0
+"""Seconds between repeats of the throttle-eviction warning."""
+
 # Compared against when a username does not exist, so the response takes as long
 # as a wrong password and does not reveal which usernames are registered.
 _DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"dummy", bcrypt.gensalt()).decode()
@@ -26,7 +33,11 @@ _DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"dummy", bcrypt.gensalt()).decode()
 class FailureWindow[K: Hashable]:
     """Counts recent failures per key, forgetting those older than ``window``."""
 
-    def __init__(self, limit: int, window: timedelta, clock: Callable[[], datetime], max_tracked: int) -> None:
+    def __init__(
+        self, limit: int, window: timedelta, clock: Callable[[], datetime], max_tracked: int, name: str = ""
+    ) -> None:
+        self.name = name
+        self._last_eviction_warning: float | None = None
         self.limit = limit
         self.window = window
         self.clock = clock
@@ -55,8 +66,23 @@ class FailureWindow[K: Hashable]:
             for tracked in list(self._failures):
                 self.count(tracked)
             # Still full: forget the keys that were added first.
+            if len(self._failures) > self.max_tracked:
+                self._warn_evicting()
             while len(self._failures) > self.max_tracked:
                 del self._failures[next(iter(self._failures))]
+
+    def _warn_evicting(self) -> None:
+        now = time.monotonic()
+        last = self._last_eviction_warning
+        if last is not None and now - last < EVICTION_WARNING_INTERVAL:
+            return
+        self._last_eviction_warning = now
+        logger.warning(
+            "Login throttle (%s) is tracking more than %d keys with live failures, so the oldest are being "
+            "forgotten and their failures no longer count. This looks like a flood of failed logins.",
+            self.name or "unnamed",
+            self.max_tracked,
+        )
 
     def reset(self, key: K) -> None:
         self._failures.pop(key, None)
@@ -94,9 +120,9 @@ class LoginThrottle:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.window = window
-        self.pairs = FailureWindow[tuple[str, str]](per_pair, window, clock, self.max_tracked)
-        self.ips = FailureWindow[str](per_ip, window, clock, self.max_tracked)
-        self.usernames = FailureWindow[str](per_username, window, clock, self.max_tracked)
+        self.pairs = FailureWindow[tuple[str, str]](per_pair, window, clock, self.max_tracked, "username+IP")
+        self.ips = FailureWindow[str](per_ip, window, clock, self.max_tracked, "IP")
+        self.usernames = FailureWindow[str](per_username, window, clock, self.max_tracked, "username")
 
     def is_blocked(self, username: str, ip: str) -> bool:
         client = _client_key(ip)

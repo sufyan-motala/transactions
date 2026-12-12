@@ -80,3 +80,50 @@ def test_trusted_proxies_is_read_from_the_environment(monkeypatch):
     monkeypatch.setenv("TRUSTED_PROXIES", "192.0.2.300")
     with pytest.raises(ConfigError, match="TRUSTED_PROXIES"):
         Settings.from_env()
+
+
+def test_warns_once_when_forwarded_header_comes_from_an_untrusted_peer(caplog: pytest.LogCaptureFixture):
+    from transactions_web import network
+
+    network._last_proxy_warning = None
+    request = make_request("172.18.0.2", ["203.0.113.10"])
+    with caplog.at_level("WARNING", logger="transactions_web.network"):
+        client_ip(request, ())
+        client_ip(request, ())
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == 1
+    assert "TRUSTED_PROXIES" in messages[0] and "172.18.0.2" in messages[0]
+
+
+def test_warns_again_after_the_interval(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch):
+    from transactions_web import network
+
+    network._last_proxy_warning = None
+    now = [1000.0]
+    monkeypatch.setattr(network.time, "monotonic", lambda: now[0])
+    request = make_request("172.18.0.2", ["203.0.113.10"])
+    with caplog.at_level("WARNING", logger="transactions_web.network"):
+        client_ip(request, ())
+        now[0] += network.PROXY_WARNING_INTERVAL + 1
+        client_ip(request, ())
+    assert len(caplog.records) == 2
+
+
+def test_forwarded_header_variant_warns(caplog: pytest.LogCaptureFixture):
+    from transactions_web import network
+
+    network._last_proxy_warning = None
+    request = Request({"type": "http", "headers": [(b"forwarded", b"for=203.0.113.10")], "client": ("10.0.0.2", 1)})
+    with caplog.at_level("WARNING", logger="transactions_web.network"):
+        client_ip(request, ())
+    assert len(caplog.records) == 1
+
+
+def test_no_warning_without_header_or_from_trusted_peer(caplog: pytest.LogCaptureFixture):
+    from transactions_web import network
+
+    network._last_proxy_warning = None
+    with caplog.at_level("WARNING", logger="transactions_web.network"):
+        client_ip(make_request("192.0.2.1"), ())
+        client_ip(make_request("192.0.2.1", ["203.0.113.10"]), parse_trusted_proxies("192.0.2.1"))
+    assert caplog.records == []

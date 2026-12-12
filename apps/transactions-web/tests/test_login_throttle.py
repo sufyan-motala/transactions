@@ -101,6 +101,18 @@ def test_tracked_keys_are_capped(monkeypatch):
     assert throttle.is_blocked("d", IP)
 
 
+def test_eviction_of_live_entries_warns_once(monkeypatch, caplog):
+    monkeypatch.setattr(LoginThrottle, "max_tracked", 3)
+    throttle = make_throttle(per_pair=1)
+    with caplog.at_level("WARNING", logger="transactions_web.auth"):
+        for name in ("a", "b", "c", "d", "e", "f"):
+            throttle.record_failure(name, IP)
+    messages = [r.getMessage() for r in caplog.records]
+    # One warning per kind of key that overflowed (username+IP and username); rate limited after that.
+    assert len(messages) == 2
+    assert all("flood" in m for m in messages)
+
+
 # Through the login route
 
 

@@ -69,7 +69,17 @@ username from one client IP, 50 from one client IP across all usernames, and
 200 for one username from all IPs. A single client therefore can't lock anyone
 else out of their account; that takes failures from at least 20 different IPs.
 IPv6 clients are counted per /64 network. Behind a reverse proxy, set
-`TRUSTED_PROXIES`, or every client will share the proxy's IP.
+`TRUSTED_PROXIES` to the proxy's address (in Docker, usually its network, e.g.
+`172.18.0.0/16`; check with `docker network inspect`). Without it every client
+shares the proxy's IP, so 50 failed logins from anyone block logins for
+everyone for 15 minutes. When a request carries `X-Forwarded-For` or
+`Forwarded` from an address not in `TRUSTED_PROXIES`, the app logs a warning
+(at most hourly) saying so. If the number of tracked failing IPs or usernames
+exceeds 10,000 (a flood of failed logins), the oldest entries are forgotten and
+a warning is logged.
+
+**Upgrading:** if you run behind a reverse proxy, set `TRUSTED_PROXIES` before
+upgrading to this version, and check the logs for the warning afterwards.
 
 Run a single instance (one container, one worker). The app runs its own
 background sync, which would be duplicated by additional workers.
