@@ -99,6 +99,11 @@ may cover them.
 If a sync fails, the previous data stays visible and the problem is shown on the
 **Settings** page.
 
+Provider servers must be reachable over HTTPS at a public internet address. A
+setup token or access URL pointing to a loopback, private (e.g. `192.168.x.x`),
+link-local or other non-public address is refused, so a token can't be used to
+make the server request its own network.
+
 ### Spending totals and preferences
 
 The dashboard shows how much was spent so far this month, and each month in the
@@ -204,14 +209,19 @@ The app applies new migrations on startup.
    and implements:
    - `connect(setup_token)`: exchange a setup token for credentials
    - `fetch(start, end)`: return a `FetchResult`
-2. Follow the provider's specification fully. Map fields to the neutral models in
+2. Before requesting any URL that comes from a setup token or from the provider's
+   server, call `transactions_core.network.ensure_public_url`. It rejects URLs
+   that aren't HTTPS or whose host resolves to a loopback, private, link-local or
+   otherwise non-public address, so a token can't make the server request its own
+   network.
+3. Follow the provider's specification fully. Map fields to the neutral models in
    `transactions_core.models`, and keep anything without an equivalent in `extra`.
-3. Register the class in `providers/registry.py`.
-4. Add the web app's connect form at
+4. Register the class in `providers/registry.py`.
+5. Add the web app's connect form at
    `apps/transactions-web/src/transactions_web/templates/connect/<name>.html`.
    It walks the user through the provider's setup and ends by posting the setup
    token to `/connect/<name>`. For a widget-based provider such as Plaid, the
    form runs the widget and posts the token it returns.
-5. Add tests with recorded responses, as in `packages/transactions-core/tests`.
+6. Add tests with recorded responses, as in `packages/transactions-core/tests`.
 
 The provider then appears in the web app's **Add Connection** list and in the CLI.

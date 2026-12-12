@@ -9,6 +9,7 @@ import respx
 
 from transactions_core import (
     AuthenticationError,
+    BlockedAddressError,
     InvalidSetupTokenError,
     ProviderError,
     ProviderUnavailableError,
@@ -71,6 +72,41 @@ async def test_connect_rejects_access_url_without_credentials(client):
 
     with pytest.raises(ProviderUnavailableError):
         await SimpleFinProvider.connect(_setup_token(CLAIM_URL), client)
+
+
+@respx.mock(assert_all_called=False)
+async def test_connect_refuses_claim_url_on_private_network(client, dns):
+    dns["internal.example"] = ["169.254.169.254"]
+    claim_url = "https://internal.example/latest/meta-data/"
+    route = respx.post(claim_url).respond(text=ACCESS_URL)
+
+    with pytest.raises(BlockedAddressError):
+        await SimpleFinProvider.connect(_setup_token(claim_url), client)
+
+    assert not route.called
+
+
+@respx.mock
+async def test_connect_refuses_access_url_on_private_network(client, dns):
+    dns["internal.example"] = ["10.0.0.5"]
+    respx.post(CLAIM_URL).respond(text="https://user:s3cret@internal.example/simplefin")
+
+    with pytest.raises(BlockedAddressError) as exc_info:
+        await SimpleFinProvider.connect(_setup_token(CLAIM_URL), client)
+
+    assert "s3cret" not in str(exc_info.value)
+
+
+@respx.mock(assert_all_called=False)
+async def test_fetch_refuses_access_url_now_on_private_network(provider, dns, v2_account_set):
+    dns["bridge.example"] = ["127.0.0.1"]
+    route = respx.get(ACCOUNTS_URL).respond(json=v2_account_set)
+
+    with pytest.raises(BlockedAddressError) as exc_info:
+        await provider.fetch(START)
+
+    assert not route.called
+    assert "s3cret" not in str(exc_info.value)
 
 
 @respx.mock

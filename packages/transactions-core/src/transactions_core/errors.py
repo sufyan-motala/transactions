@@ -21,5 +21,9 @@ class ProviderUnavailableError(ProviderError):
     """The provider could not be reached or returned an unusable response. Retrying may help."""
 
 
+class BlockedAddressError(ProviderError):
+    """A provider URL points somewhere the server must not request, such as a private network."""
+
+
 class UnknownProviderError(ProviderError):
     """No provider is registered under the requested name."""
