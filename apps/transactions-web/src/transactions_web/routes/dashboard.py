@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
+from pydantic import AwareDatetime
 from sqlalchemy.orm import Session
 
 from .. import queries
@@ -30,12 +31,26 @@ def dashboard(request: Request, user: CurrentUser, session: DbSession, settings:
 
 
 @router.get("/transactions", response_class=HTMLResponse)
-def more_transactions(request: Request, before: int, user: CurrentUser, session: DbSession, settings: AppSettings):
-    """The page of transactions after ``before``, appended by infinite scroll."""
+def more_transactions(
+    request: Request,
+    before: int,
+    user: CurrentUser,
+    session: DbSession,
+    settings: AppSettings,
+    at: AwareDatetime | None = None,
+):
+    """The page of transactions after the cursor ``(at, before)``, appended by infinite scroll."""
+    if at is not None:
+        cursor = queries.Cursor(at, before)
+    else:
+        # Links rendered before the cursor carried its time. Only the user's own
+        # transaction can be a cursor; another user's would leak its date.
+        row = queries.owned_transaction(session, user.id, before)
+        cursor = queries.Cursor(row.occurred_at, row.id) if row else None
     return render(
         request,
         "partials/transaction_list.html",
-        _transaction_list(session, user, settings.timezone, before),
+        _transaction_list(session, user, settings.timezone, cursor, continuing=True),
     )
 
 
@@ -72,11 +87,17 @@ def _month_summary(session: Session, user_id: int, timezone: ZoneInfo) -> dict[s
     return {"current_month": current_month, "current_month_spent": spent.get(current_month, {})}
 
 
-def _transaction_list(session: Session, user: User, timezone: ZoneInfo, before: int | None = None) -> dict[str, Any]:
-    """Context for ``partials/transaction_list.html``."""
-    page = queries.transaction_page(session, user, before)
-    # Only the user's own transaction can be a cursor; another user's would leak its date.
-    cursor = queries.owned_transaction(session, user.id, before) if before is not None else None
+def _transaction_list(
+    session: Session, user: User, timezone: ZoneInfo, before: queries.Cursor | None = None, continuing: bool = False
+) -> dict[str, Any]:
+    """Context for ``partials/transaction_list.html``.
+
+    ``continuing`` pages follow ``before``, and are empty without it.
+    """
+    if continuing and before is None:
+        page = queries.TransactionPage(rows=[], next_cursor=None)
+    else:
+        page = queries.transaction_page(session, user, before)
     month_totals = {}
     if page.rows:
         # Totals cover each whole month on the page, not just the rows loaded so far.
@@ -87,8 +108,8 @@ def _transaction_list(session: Session, user: User, timezone: ZoneInfo, before: 
         "months": group_by_month(page.rows, timezone),
         "month_totals": month_totals,
         "next_cursor": page.next_cursor,
-        "is_first_page": before is None,
+        "is_first_page": not continuing,
         "has_links": bool(queries.links(session, user.id)),
         # Lets a continued page skip repeating the month header it starts in.
-        "previous_month": month_label(cursor.occurred_at, timezone) if cursor else None,
+        "previous_month": month_label(before.occurred_at, timezone) if before else None,
     }

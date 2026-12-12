@@ -36,9 +36,21 @@ class TransactionRow:
 
 
 @dataclass(frozen=True)
+class Cursor:
+    """The sort key of the last row already shown; the next page starts after it.
+
+    Carried by value rather than looked up by id, so paging still continues after a
+    sync deletes or re-dates that row, as it does when a pending transaction posts.
+    """
+
+    occurred_at: datetime
+    id: int
+
+
+@dataclass(frozen=True)
 class TransactionPage:
     rows: list[TransactionRow]
-    next_cursor: int | None
+    next_cursor: Cursor | None
     """Pass as ``before`` to fetch the following page; ``None`` on the last page."""
 
 
@@ -66,7 +78,7 @@ class SyncStatus:
     problems: list[str]
 
 
-def transaction_page(session: Session, user: User, before: int | None = None) -> TransactionPage:
+def transaction_page(session: Session, user: User, before: Cursor | None = None) -> TransactionPage:
     """The user's visible transactions, filtered by their preferences, newest first after ``before``."""
     statement = (
         _visible_transactions(select(Transaction, Account, Connection), user.id)
@@ -78,20 +90,18 @@ def transaction_page(session: Session, user: User, before: int | None = None) ->
     if not user.show_money_in:
         statement = statement.where(_not_money_in)
     if before is not None:
-        cursor = owned_transaction(session, user.id, before)
-        if cursor is None:
-            return TransactionPage(rows=[], next_cursor=None)
         statement = statement.where(
             or_(
-                Transaction.occurred_at < cursor.occurred_at,
-                and_(Transaction.occurred_at == cursor.occurred_at, Transaction.id < cursor.id),
+                Transaction.occurred_at < before.occurred_at,
+                and_(Transaction.occurred_at == before.occurred_at, Transaction.id < before.id),
             )
         )
 
     rows = [TransactionRow(*row) for row in session.execute(statement)]
     has_more = len(rows) > PAGE_SIZE
     rows = rows[:PAGE_SIZE]
-    return TransactionPage(rows=rows, next_cursor=rows[-1].transaction.id if has_more else None)
+    last = rows[-1].transaction if has_more else None
+    return TransactionPage(rows=rows, next_cursor=Cursor(last.occurred_at, last.id) if last else None)
 
 
 def spent_by_month(

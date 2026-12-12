@@ -145,13 +145,57 @@ def test_infinite_scroll_pages_through_transactions(
     _connect(client, csrf)
 
     first_page = client.get("/").text
-    cursor = _find(r"/transactions\?before=(\d+)", first_page)
-    second_page = client.get(f"/transactions?before={cursor}").text
+    next_page_url = _find(r'hx-get="(/transactions\?[^"]+)"', first_page).replace("&amp;", "&")
+    second_page = client.get(next_page_url).text
 
     payees = re.findall(r"Payee \d{3}", first_page + second_page)
     assert payees == [f"Payee {i:03}" for i in range(count)]
     assert "/transactions?before=" not in second_page
     # The second page continues the same month without repeating its header.
+    assert "<h3" not in second_page
+
+
+def test_infinite_scroll_accepts_links_without_the_cursor_time(
+    client, csrf, register, fake_provider, make_result, make_transaction
+):
+    # Pages rendered before the cursor carried its time link with only ``before``.
+    register()
+    count = PAGE_SIZE + 5
+    fake_provider.result = make_result(
+        [make_transaction(f"T{i}", NOW - timedelta(minutes=i), payee=f"Payee {i:03}") for i in range(count)]
+    )
+    _connect(client, csrf)
+
+    next_page_url = _find(r'hx-get="(/transactions\?[^"&]+)', client.get("/").text)
+    second_page = client.get(next_page_url).text
+
+    assert re.findall(r"Payee \d{3}", second_page) == [f"Payee {i:03}" for i in range(PAGE_SIZE, count)]
+    assert "<h3" not in second_page
+
+
+def test_infinite_scroll_continues_after_sync_removes_the_last_loaded_row(
+    client, csrf, register, fake_provider, make_result, make_transaction
+):
+    # The last row of the first page is pending; a sync before the next page loads
+    # drops it, as happens when a pending transaction posts under a new id.
+    register()
+    count = PAGE_SIZE + 5
+    boundary = PAGE_SIZE - 1
+    transactions = [
+        make_transaction(f"T{i}", None, transacted_at=NOW - timedelta(minutes=i), payee=f"Payee {i:03}")
+        if i == boundary
+        else make_transaction(f"T{i}", NOW - timedelta(minutes=i), payee=f"Payee {i:03}")
+        for i in range(count)
+    ]
+    fake_provider.result = make_result(transactions)
+    _connect(client, csrf)
+
+    next_page_url = _find(r'hx-get="(/transactions\?[^"]+)"', client.get("/").text).replace("&amp;", "&")
+    fake_provider.result = make_result(transactions[:boundary] + transactions[boundary + 1 :])
+    client.post("/sync", headers={"X-CSRF-Token": csrf(), "HX-Request": "true"})
+    second_page = client.get(next_page_url).text
+
+    assert re.findall(r"Payee \d{3}", second_page) == [f"Payee {i:03}" for i in range(PAGE_SIZE, count)]
     assert "<h3" not in second_page
 
 
