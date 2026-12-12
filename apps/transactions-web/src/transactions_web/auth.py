@@ -9,12 +9,14 @@ from typing import Annotated
 
 import bcrypt
 from fastapi import Depends, HTTPException, Request, status
+from sqlalchemy.orm import Session
 
 from .dependencies import DbSession
 from .models import User
 
 CSRF_HEADER = "X-CSRF-Token"
 CSRF_FIELD = "csrf_token"
+SESSION_VERSION_FIELD = "session_version"
 MAX_PASSWORD_BYTES = 72
 """bcrypt only accepts passwords up to this length."""
 MIN_PASSWORD_LENGTH = 8
@@ -181,11 +183,26 @@ def login(request: Request, user: User) -> None:
     # Start a fresh session so nothing from before login carries over.
     request.session.clear()
     request.session["user_id"] = user.id
+    request.session[SESSION_VERSION_FIELD] = user.session_version
     request.session[CSRF_FIELD] = secrets.token_urlsafe(32)
 
 
-def logout(request: Request) -> None:
+def logout(request: Request, session: Session) -> None:
+    """Signs out every session of the current user, not only this one.
+
+    The session lives in a signed cookie, so clearing it can't stop a copy of
+    the cookie from working. Bumping the user's ``session_version`` does.
+    """
+    user = _session_user(request, session)
+    if user is not None:
+        revoke_sessions(user)
+        session.commit()
     request.session.clear()
+
+
+def revoke_sessions(user: User) -> None:
+    """Invalidates every existing session of ``user``; the caller commits."""
+    user.session_version += 1
 
 
 def csrf_token(request: Request) -> str:
@@ -206,9 +223,17 @@ async def verify_csrf(request: Request) -> None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid CSRF token. Reload the page and try again.")
 
 
-def get_current_user(request: Request, session: DbSession) -> User:
+def _session_user(request: Request, session: Session) -> User | None:
+    """The user this session belongs to, or None if it is signed out or revoked."""
     user_id = request.session.get("user_id")
     user = session.get(User, user_id) if user_id is not None else None
+    if user is None or request.session.get(SESSION_VERSION_FIELD) != user.session_version:
+        return None
+    return user
+
+
+def get_current_user(request: Request, session: DbSession) -> User:
+    user = _session_user(request, session)
     if user is None:
         raise LoginRequired
     return user

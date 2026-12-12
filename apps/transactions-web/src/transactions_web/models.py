@@ -29,6 +29,8 @@ class User(Base):
     username: Mapped[str] = mapped_column(unique=True)
     password_hash: Mapped[str]
     created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    session_version: Mapped[int] = mapped_column(default=0, server_default="0")
+    """Stored in each session at login; bumping it signs out all of the user's sessions."""
 
     # Dashboard preferences; see transactions_web.preferences.
     show_money_in: Mapped[bool] = mapped_column(default=True, server_default=true())

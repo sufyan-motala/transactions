@@ -97,6 +97,6 @@ def register(
 
 
 @router.post("/logout", dependencies=[CsrfProtected])
-def logout(request: Request):
-    auth.logout(request)
+def logout(request: Request, session: DbSession):
+    auth.logout(request, session)
     return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)

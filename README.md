@@ -81,6 +81,10 @@ a warning is logged.
 **Upgrading:** if you run behind a reverse proxy, set `TRUSTED_PROXIES` before
 upgrading to this version, and check the logs for the warning afterwards.
 
+Sessions last 30 days from your last visit. Logging out signs you out on every
+device and browser, and makes any copy of the session cookie stop working.
+Upgrading to this version signs everyone out once.
+
 Run a single instance (one container, one worker). The app runs its own
 background sync, which would be duplicated by additional workers.
 

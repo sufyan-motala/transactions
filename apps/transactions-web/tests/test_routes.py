@@ -45,6 +45,60 @@ def test_register_login_and_logout(client, csrf, register):
     assert response.url.path == "/"
 
 
+def _replay(client, cookie: str):
+    """Swaps the client's session cookie for ``cookie``, as if it had been copied."""
+    client.cookies.clear()
+    client.cookies.set("session", cookie)
+
+
+def test_session_cookie_replayed_after_logout_is_rejected(client, csrf, register):
+    register("alice")
+    copied = client.cookies["session"]
+    client.post("/logout", data={"csrf_token": csrf()})
+
+    _replay(client, copied)
+    response = client.get("/", follow_redirects=False)
+    assert (response.status_code, response.headers["location"]) == (303, "/login")
+
+
+def test_logout_signs_out_every_session_of_the_user(client, csrf, register):
+    register("alice")
+    other_device = client.cookies["session"]
+    response = client.post("/login", data={"username": "alice", "password": "password", "csrf_token": csrf()})
+    assert response.url.path == "/"
+
+    client.post("/logout", data={"csrf_token": csrf()})
+
+    _replay(client, other_device)
+    assert client.get("/", follow_redirects=False).status_code == 303
+
+
+def test_logging_in_again_after_logout_works(client, csrf, register):
+    register("alice")
+    client.post("/logout", data={"csrf_token": csrf()})
+
+    response = client.post(
+        "/login", data={"username": "alice", "password": "password", "csrf_token": csrf()}, follow_redirects=False
+    )
+    assert (response.status_code, response.headers["location"]) == (303, "/")
+    assert client.get("/", follow_redirects=False).status_code == 200
+
+
+def test_revoked_session_cannot_sign_out_newer_sessions(client, csrf, register):
+    register("alice")
+    revoked = client.cookies["session"]
+    revoked_csrf = csrf()
+    client.post("/logout", data={"csrf_token": revoked_csrf})
+    client.post("/login", data={"username": "alice", "password": "password", "csrf_token": csrf()})
+    current = client.cookies["session"]
+
+    _replay(client, revoked)
+    client.post("/logout", data={"csrf_token": revoked_csrf})
+
+    _replay(client, current)
+    assert client.get("/", follow_redirects=False).status_code == 200
+
+
 def test_login_rejects_bad_credentials(client, csrf, register):
     register("alice")
     client.cookies.clear()
