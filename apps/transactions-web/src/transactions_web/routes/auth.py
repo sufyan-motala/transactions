@@ -8,6 +8,7 @@ from .. import auth
 from ..auth import CsrfProtected
 from ..dependencies import DbSession
 from ..models import User
+from ..network import client_ip
 from ..templating import render
 
 router = APIRouter()
@@ -27,7 +28,8 @@ def login(
 ):
     throttle: auth.LoginThrottle = request.app.state.login_throttle
     key = username.strip()
-    if throttle.is_blocked(key):
+    ip = client_ip(request, request.app.state.settings.trusted_proxies)
+    if throttle.is_blocked(key, ip):
         minutes = int(throttle.window.total_seconds() // 60)
         return render(
             request,
@@ -39,7 +41,7 @@ def login(
     user = session.scalar(select(User).where(User.username == key))
     # Always check a password, so unknown usernames take as long as wrong passwords.
     if not auth.verify_password(password, user.password_hash if user else None) or user is None:
-        throttle.record_failure(key)
+        throttle.record_failure(key, ip)
         return render(
             request,
             "login.html",
@@ -47,7 +49,7 @@ def login(
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
-    throttle.reset(key)
+    throttle.reset(key, ip)
     auth.login(request, user)
     return RedirectResponse("/", status_code=status.HTTP_303_SEE_OTHER)
 

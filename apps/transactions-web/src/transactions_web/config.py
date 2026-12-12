@@ -6,6 +6,8 @@ from datetime import timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .network import IPNetwork, parse_trusted_proxies
+
 APP_NAME = "transactions-web"
 MIN_SECRET_KEY_LENGTH = 32
 
@@ -27,6 +29,8 @@ class Settings:
     """Minimum time between syncs of a link, protecting provider rate limits."""
     secure_cookies: bool
     """Only send the session cookie over HTTPS. Enable when served behind TLS."""
+    trusted_proxies: tuple[IPNetwork, ...] = ()
+    """Reverse proxies whose ``X-Forwarded-For`` header is believed. Empty: none."""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -45,6 +49,7 @@ class Settings:
             sync_interval=timedelta(minutes=sync_interval_minutes) if sync_interval_minutes > 0 else None,
             sync_cooldown=timedelta(minutes=_int_env("SYNC_COOLDOWN_MINUTES", 15)),
             secure_cookies=_bool_env("SECURE_COOKIES", False),
+            trusted_proxies=_trusted_proxies_env("TRUSTED_PROXIES"),
         )
 
 
@@ -75,6 +80,16 @@ def _bool_env(name: str, default: bool) -> bool:
     if value.lower() in ("0", "false", "no"):
         return False
     raise ConfigError(f"{name} must be true or false, got {value!r}")
+
+
+def _trusted_proxies_env(name: str) -> tuple[IPNetwork, ...]:
+    value = os.environ.get(name, "")
+    try:
+        return parse_trusted_proxies(value)
+    except ValueError:
+        raise ConfigError(
+            f"{name} must be comma-separated IP addresses or CIDR ranges such as 192.0.2.0/24, got {value!r}"
+        ) from None
 
 
 def _timezone_env(name: str, default: str) -> ZoneInfo:
