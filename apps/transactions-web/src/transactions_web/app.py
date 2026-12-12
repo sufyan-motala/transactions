@@ -16,7 +16,7 @@ from .auth import LoginRequired, LoginThrottle
 from .config import Settings
 from .db import create_db_engine, run_migrations
 from .headers import SecurityHeadersMiddleware
-from .routes import auth, connect, dashboard, settings
+from .routes import auth, connect, dashboard, health, settings
 from .sync import SyncService, run_background_sync
 from .templating import create_templates, is_htmx
 
@@ -70,7 +70,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     _add_root_files(app)
-    for module in (auth, connect, dashboard, settings):
+    for module in (auth, connect, dashboard, health, settings):
         app.include_router(module.router)
     return app
 
