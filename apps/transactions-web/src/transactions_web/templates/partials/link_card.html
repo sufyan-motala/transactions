@@ -53,7 +53,7 @@
   {% endfor %}
 
   <div class="pt-4 border-t border-white/5 flex justify-end">
-    <form action="/links/{{ link.id }}/delete" method="post" onsubmit="return confirm('Disconnect and delete all of its data?');">
+    <form action="/links/{{ link.id }}/delete" method="post" data-confirm="Disconnect and delete all of its data?">
       {% include "partials/csrf.html" %}
       <button class="text-xs text-red-900 hover:text-red-500 hover:underline transition-colors">Disconnect</button>
     </form>

@@ -13,8 +13,15 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png" />
     <link rel="icon" type="image/png" href="/static/icons/favicon.png" />
 
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://unpkg.com/htmx.org@2.0.11/dist/htmx.min.js"></script>
+    {# The Tailwind CDN sends no CORS headers, so it can't carry an integrity hash;
+       the version is pinned and the CSP allows only this exact file. #}
+    <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+    <script
+      src="https://unpkg.com/htmx.org@2.0.11/dist/htmx.min.js"
+      integrity="sha384-2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg"
+      crossorigin="anonymous"
+    ></script>
+    <script src="/static/app.js" defer></script>
     <style>
       body {
         -webkit-font-smoothing: antialiased;
@@ -32,11 +39,5 @@
     </div>
 
     {{ ui.toast([flash_error] if flash_error else []) }}
-
-    <script>
-      if ("serviceWorker" in navigator) {
-        navigator.serviceWorker.register("/sw.js");
-      }
-    </script>
   </body>
 </html>
