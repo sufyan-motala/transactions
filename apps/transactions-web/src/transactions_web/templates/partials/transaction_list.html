@@ -67,7 +67,7 @@
 
 {% if next_cursor %}
 {# `intersect` rather than `revealed`: it also fires when collapsing a month brings the loader into view without scrolling. #}
-<div hx-get="/transactions?before={{ next_cursor }}" hx-trigger="intersect once" hx-swap="outerHTML" class="py-6 flex justify-center text-gray-500">
+<div hx-get="/transactions?before={{ next_cursor.id }}&amp;at={{ next_cursor.occurred_at.isoformat() | urlencode }}" hx-trigger="intersect once" hx-swap="outerHTML" class="py-6 flex justify-center text-gray-500">
   {{ ui.spinner("w-5 h-5") }}
 </div>
 {% endif %}
