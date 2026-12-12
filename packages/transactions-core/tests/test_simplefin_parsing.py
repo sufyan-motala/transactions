@@ -92,3 +92,54 @@ def test_skips_transaction_with_invalid_amount(v2_account_set, amount):
 def test_rejects_non_object_payload():
     with pytest.raises(ProviderUnavailableError):
         parse_account_set(["not", "an", "account", "set"])
+
+
+@pytest.mark.parametrize("key", ["connections", "accounts"])
+@pytest.mark.parametrize("value", [None, {"not": "a list"}, "text"])
+def test_non_list_top_level_collection_is_reported_not_raised(v2_account_set, key, value):
+    v2_account_set[key] = value
+
+    result = parse_account_set(v2_account_set)
+
+    assert result.issues[-1].code == INVALID_DATA_CODE
+
+
+@pytest.mark.parametrize("value", [None, {"not": "a list"}])
+def test_non_list_transactions_keep_the_account_and_report_an_issue(v2_account_set, value):
+    v2_account_set["accounts"][0]["transactions"] = value
+
+    result = parse_account_set(v2_account_set)
+
+    assert [account.id for account in result.accounts] == ["ACT-1"]
+    assert result.transactions == []
+    # An issue without an account id makes the sync keep pending transactions it didn't see.
+    assert result.issues[-1].code == INVALID_DATA_CODE
+
+
+def test_account_without_transactions_key_has_no_issue(v2_account_set):
+    del v2_account_set["accounts"][0]["transactions"]
+    v2_account_set.pop("errlist")
+
+    result = parse_account_set(v2_account_set)
+
+    assert [account.id for account in result.accounts] == ["ACT-1"]
+    assert result.issues == []
+
+
+@pytest.mark.parametrize("key", ["errlist", "errors"])
+def test_null_error_list_means_no_errors(v2_account_set, key):
+    v2_account_set.pop("errlist")
+    v2_account_set[key] = None
+
+    assert parse_account_set(v2_account_set).issues == []
+
+
+def test_non_object_records_are_skipped(v2_account_set):
+    v2_account_set["accounts"].append("not an account")
+    v2_account_set["accounts"][0]["transactions"].append(42)
+
+    result = parse_account_set(v2_account_set)
+
+    assert [account.id for account in result.accounts] == ["ACT-1"]
+    assert [t.id for t in result.transactions] == ["TXN-1", "TXN-2"]
+    assert [issue.code for issue in result.issues[-2:]] == [INVALID_DATA_CODE, INVALID_DATA_CODE]
