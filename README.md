@@ -63,6 +63,9 @@ automatically when the container starts.
 | `PORT` | `8000` | Port the server listens on inside the container. |
 | `DATABASE_URL` | SQLite in `$XDG_DATA_HOME/transactions-web` | SQLAlchemy URL, to store data elsewhere. |
 
+`GET /healthz` returns `ok` without signing in once the app can reach its
+database; the image's `HEALTHCHECK` uses it, and so can an uptime monitor.
+
 Run a single instance (one container, one worker). The app runs its own
 background sync, which would be duplicated by additional workers.
 
