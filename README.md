@@ -85,6 +85,9 @@ Sessions last 30 days from your last visit. Logging out signs you out on every
 device and browser, and makes any copy of the session cookie stop working.
 Upgrading to this version signs everyone out once.
 
+`GET /healthz` returns `ok` without signing in once the app can reach its
+database; the image's `HEALTHCHECK` uses it, and so can an uptime monitor.
+
 Run a single instance (one container, one worker). The app runs its own
 background sync, which would be duplicated by additional workers.
 
