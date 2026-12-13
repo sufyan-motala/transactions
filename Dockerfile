@@ -1,4 +1,4 @@
-FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
+FROM ghcr.io/astral-sh/uv:python3.14-trixie-slim
 
 # Compile bytecode for faster startup; copy (not link) packages into the venv.
 ENV UV_COMPILE_BYTECODE=1 \
