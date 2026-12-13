@@ -111,8 +111,13 @@ If a sync fails, the previous data stays visible and the problem is shown on the
 
 Provider servers must be reachable over HTTPS at a public internet address. A
 setup token or access URL pointing to a loopback, private (e.g. `192.168.x.x`),
-link-local or other non-public address is refused, so a token can't be used to
-make the server request its own network.
+link-local or other non-public address is refused, including IPv6 addresses that
+embed one (IPv4-mapped, IPv4-compatible, 6to4, NAT64), which makes it harder to use
+a token to make the server request its own network. It isn't a complete defence:
+the host is resolved again when connecting, so a DNS server that answers
+differently the second time (DNS rebinding) can get past the check. If that
+matters for your deployment, also block outbound traffic to private networks at
+the network level.
 
 ### Spending totals and preferences
 
@@ -259,8 +264,8 @@ The app applies new migrations on startup.
 2. Before requesting any URL that comes from a setup token or from the provider's
    server, call `transactions_core.network.ensure_public_url`. It rejects URLs
    that aren't HTTPS or whose host resolves to a loopback, private, link-local or
-   otherwise non-public address, so a token can't make the server request its own
-   network.
+   otherwise non-public address, so a token can't plainly make the server request
+   its own network (DNS rebinding isn't covered; see above).
 3. Follow the provider's specification fully. Map fields to the neutral models in
    `transactions_core.models`, and keep anything without an equivalent in `extra`.
 4. Register the class in `providers/registry.py`.

@@ -23,6 +23,8 @@ from .errors import BlockedAddressError, ProviderUnavailableError
 type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 _NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+_IPV4_COMPATIBLE = ipaddress.IPv6Network("::/96")
+"""Deprecated IPv4-compatible addresses (``::a.b.c.d``), which some stacks still route over IPv4."""
 
 
 async def ensure_public_url(url: str | httpx.URL) -> None:
@@ -56,14 +58,24 @@ def is_public_address(address: IPAddress) -> bool:
     Rejects loopback, private (RFC 1918, unique local), shared (CGNAT),
     link-local (including cloud metadata endpoints), multicast, unspecified,
     documentation and reserved addresses. IPv4 addresses embedded in IPv6 ones
-    (IPv4-mapped and NAT64) are checked as IPv4.
+    are checked too: IPv4-mapped and NAT64 addresses are checked as IPv4, and
+    6to4 and Teredo addresses must be public both as IPv6 and in the IPv4
+    addresses they carry. Deprecated IPv4-compatible addresses (``::/96``) are
+    always refused.
     """
+    candidates: list[IPAddress] = [address]
     if isinstance(address, ipaddress.IPv6Address):
         if address.ipv4_mapped is not None:
-            address = address.ipv4_mapped
+            candidates = [address.ipv4_mapped]
         elif address in _NAT64_PREFIX:
-            address = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
-    return address.is_global and not address.is_multicast
+            candidates = [ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)]
+        elif address in _IPV4_COMPATIBLE:
+            return False
+        elif address.sixtofour is not None:
+            candidates.append(address.sixtofour)
+        elif address.teredo is not None:
+            candidates.extend(address.teredo)
+    return all(candidate.is_global and not candidate.is_multicast for candidate in candidates)
 
 
 async def _resolve(host: str, port: int) -> list[IPAddress]:

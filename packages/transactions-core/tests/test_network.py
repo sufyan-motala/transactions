@@ -29,6 +29,13 @@ BLOCKED_ADDRESSES = [
     "::ffff:127.0.0.1",  # IPv4-mapped loopback
     "::ffff:169.254.169.254",
     "64:ff9b::a00:5",  # NAT64 of 10.0.0.5
+    "64:ff9b::7f00:1",  # NAT64 of 127.0.0.1
+    "::7f00:1",  # IPv4-compatible (deprecated) 127.0.0.1
+    "::a9fe:a9fe",  # IPv4-compatible 169.254.169.254
+    "::101:101",  # IPv4-compatible addresses are refused even with a public IPv4 inside
+    "2002:7f00:1::1",  # 6to4 of 127.0.0.1
+    "2002:a00:5::1",  # 6to4 of 10.0.0.5
+    "2002:a9fe:a9fe::1",  # 6to4 of 169.254.169.254
 ]
 
 
@@ -37,7 +44,7 @@ def test_non_public_addresses_are_blocked(address):
     assert not is_public_address(ipaddress.ip_address(address))
 
 
-@pytest.mark.parametrize("address", ["1.1.1.1", "2606:4700:4700::1111", "::ffff:1.1.1.1"])
+@pytest.mark.parametrize("address", ["1.1.1.1", "2606:4700:4700::1111", "::ffff:1.1.1.1", "64:ff9b::101:101"])
 def test_public_addresses_are_allowed(address):
     assert is_public_address(ipaddress.ip_address(address))
 
