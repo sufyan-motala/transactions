@@ -3,6 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Form, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from .. import auth
 from ..auth import CsrfProtected
@@ -89,19 +90,28 @@ def register(
     elif session.scalar(select(User.id).where(User.username == username)) is not None:
         error = "Username is taken"
     if error:
-        return render(
-            request,
-            "register.html",
-            {"error": error, "username": username},
-            status_code=status.HTTP_400_BAD_REQUEST,
-        )
+        return _invalid_registration(request, username, error)
 
     user = User(username=username, password_hash=auth.hash_password(password))
     session.add(user)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        # Another request registered the same name after the check above.
+        session.rollback()
+        return _invalid_registration(request, username, "Username is taken")
 
     auth.login(request, user)
     return RedirectResponse("/", status_code=status.HTTP_303_SEE_OTHER)
+
+
+def _invalid_registration(request: Request, username: str, error: str) -> Response:
+    return render(
+        request,
+        "register.html",
+        {"error": error, "username": username},
+        status_code=status.HTTP_400_BAD_REQUEST,
+    )
 
 
 @router.post("/logout", dependencies=[CsrfProtected])

@@ -4,9 +4,12 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
 
 from transactions_core import FetchIssue
+from transactions_web import auth
 from transactions_web.app import create_app
+from transactions_web.models import User
 from transactions_web.queries import PAGE_SIZE
 from transactions_web.sync import SyncService
 
@@ -32,6 +35,24 @@ def test_pages_require_login(client):
 def test_htmx_requests_are_redirected_by_header(client):
     response = client.get("/transactions?before=1", headers={"HX-Request": "true"}, follow_redirects=False)
     assert response.headers["HX-Redirect"] == "/login"
+
+
+def test_registering_a_name_taken_concurrently_is_refused(client, csrf, monkeypatch):
+    # Another request registers the same name after this one checked it was free.
+    hash_password = auth.hash_password
+
+    def hash_and_register_elsewhere(password: str) -> str:
+        with Session(client.app.state.engine) as other:  # type: ignore[attr-defined]
+            other.add(User(username="alice", password_hash=hash_password("other-password")))
+            other.commit()
+        return hash_password(password)
+
+    monkeypatch.setattr(auth, "hash_password", hash_and_register_elsewhere)
+    response = client.post(
+        "/register", data={"username": "alice", "password": "password", "csrf_token": csrf()}, follow_redirects=False
+    )
+    assert response.status_code == 400
+    assert "Username is taken" in response.text
 
 
 def test_register_login_and_logout(client, csrf, register):
