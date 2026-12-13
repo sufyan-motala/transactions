@@ -64,8 +64,8 @@ Don't revisit these unless asked:
 ## Working in this repo
 
 - Before finishing, run all four checks: `uv run ruff check .`,
-  `uv run ruff format .`, `uv run pyright` and `uv run pytest`. CI runs the
-  same ones.
+  `uv run ruff format --check .`, `uv run pyright` and `uv run pytest`. CI runs
+  the same ones. Fix formatting with `uv run ruff format .`.
 - Add or update tests with every behaviour change. Provider tests use recorded
   responses through `respx` and never make real network calls.
 - Tests must be deterministic. Don't make assertions that can pass or fail

@@ -237,7 +237,7 @@ These run in CI on every push and pull request:
 
 ```bash
 uv run ruff check .          # lint
-uv run ruff format .         # format
+uv run ruff format --check . # formatting (fix with: uv run ruff format .)
 uv run pyright               # type-check
 uv run pytest                # test
 ```
