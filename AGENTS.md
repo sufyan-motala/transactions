@@ -41,6 +41,14 @@ file adds only what the README doesn't.
 - **A failed sync must not lose data.** The previous data stays visible and the
   error is shown on the Settings page. Partial failures are reported as
   `FetchResult.issues` rather than raised.
+- **Demo mode stays isolated.** Everything `DEMO_MODE` changes lives in
+  `apps/transactions-web/src/transactions_web/demo.py`, installed by `app.py`
+  only when it is on; elsewhere, demo behaviour is at most a check of
+  `settings.demo_mode` or of the `Provider.sample_data` capability, never of a
+  provider's name. With demo mode off, none of it runs.
+- **Demo mode never makes outbound requests.** Only `sample_data` providers can
+  be connected there, and its HTTP client refuses every request. Never relax
+  either, and keep sample-data providers off the network entirely.
 - **Run a single process.** The app runs its own background sync, so don't add
   anything that assumes several workers.
 
@@ -48,7 +56,7 @@ file adds only what the README doesn't.
 
 Don't revisit these unless asked:
 
-- Registration stays open.
+- Registration stays open (except in demo mode, which has no accounts).
 - Tailwind and HTMX are loaded from a CDN, with no frontend build step.
 - Schema changes go through Alembic migrations (see the README). Existing data
   from versions before the redesign is not migrated.
