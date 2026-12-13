@@ -164,23 +164,38 @@ a dashboard full of sample data, without signing in:
 - Signing in and registering are turned off. Only sample data can be connected,
   and the app makes no outbound requests at all, so no real bank is ever
   contacted.
-- Each client IP can start 10 sandboxes an hour, each sandbox can have up to 3
-  connections, and at most 500 sandboxes exist at once; the oldest are deleted
-  to make room.
+- Abuse limits: each client IP can start 10 sandboxes an hour, and everyone
+  together 120 every ten minutes (beyond that the demo answers "busy"). Each
+  sandbox can have up to 3 connections and add at most 10 an hour, and at most
+  500 sandboxes exist at once; the oldest are deleted to make room. Request
+  bodies over 16 KB are refused.
+- The demo needs cookies. A client without them (such as `curl -L` or a link
+  preview) starts one sandbox and is then asked to enable cookies, rather than
+  starting a new one on every redirect. `/robots.txt` asks crawlers to stay
+  away.
 - `SECRET_KEY` is optional. Without it a random key is generated on every
   start, which resets everyone's sandbox session.
+- Demo mode refuses to start over a database that holds anything but
+  sandboxes, so give it a database of its own.
 
 Run it locally:
 
 ```bash
 DEMO_MODE=true uv run web
+# or, with Docker:
+docker run --rm -e DEMO_MODE=true -p 127.0.0.1:8000:8000 sufyanmotala/transactions-web
 ```
 
-To host it, use [`docker-compose.demo.yml`](docker-compose.demo.yml), which
-keeps the database on a `tmpfs` so nothing outlives the container. Behind a
-reverse proxy or Cloudflare Tunnel, set `SECURE_COOKIES` and `TRUSTED_PROXIES`
-as described in the file, or every visitor shares the proxy's IP and its
-sandbox limit.
+To host it, use [`docker-compose.demo.yml`](docker-compose.demo.yml). It keeps
+the database on a `tmpfs`, so nothing outlives the container, and turns off
+background sync, since sandboxes only live a day. It is set up for a
+Cloudflare Tunnel: the app publishes no ports and shares a Docker network with
+the cloudflared container, which reaches it at `http://transactions-demo:8000`.
+`TRUSTED_PROXIES` is set to cloudflared's fixed address on that network (the
+file shows how to give it one), so each visitor's own IP counts towards the
+limits; trust only that address, never the whole Docker subnet. With
+`SECURE_COOKIES` on, the session cookie is only sent over HTTPS. For a public
+demo, also add Cloudflare rate limiting rules in front of it.
 
 ---
 

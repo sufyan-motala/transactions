@@ -1,26 +1,62 @@
-# A public demo with sample data (see "Demo" in the README):
+# A public demo with sample data (see "Demo" in the README), served through a
+# Cloudflare Tunnel whose cloudflared container shares a Docker network with it:
 #   docker compose -f docker-compose.demo.yml up -d
 # Visitors get a throwaway sandbox without signing in. Nothing here is real or
 # worth keeping, so the database lives in memory and goes with the container.
+#
+# Nothing is published on the host: only cloudflared reaches the app, at
+# http://transactions-demo:8000. Point the tunnel's public hostname there.
+#
+# One-time setup: a network with a fixed subnet, and cloudflared on it at a
+# fixed address, so that address alone can be trusted below:
+#   docker network create --subnet 172.30.0.0/24 cloudflared
+# then, in cloudflared's own compose file:
+#   services:
+#     cloudflared:
+#       image: cloudflare/cloudflared:latest
+#       command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN}
+#       networks:
+#         cloudflared:
+#           ipv4_address: 172.30.0.2
+#   networks:
+#     cloudflared:
+#       external: true
+# If cloudflared already runs elsewhere, connect it with a fixed address:
+#   docker network connect --ip 172.30.0.2 cloudflared <cloudflared container>
+# and check with `docker network inspect cloudflared`.
+#
+# To try the demo locally instead, uncomment `ports` (it binds to localhost
+# only), comment out both `networks` sections, TRUSTED_PROXIES and
+# SECURE_COOKIES, and open http://127.0.0.1:8000.
 services:
   web:
     image: sufyanmotala/transactions-web:latest
     container_name: transactions-demo
     restart: unless-stopped
-    ports:
-      - "8000:8000"
+    # ports:
+    #   - "127.0.0.1:8000:8000"
+    networks:
+      - cloudflared
     environment:
       DEMO_MODE: "true"
       # SECRET_KEY is optional in demo mode: without it a random one is made on
       # every start, which only resets visitors' sandbox sessions.
       TZ: America/Toronto
-      # Behind a reverse proxy or Cloudflare Tunnel that serves HTTPS:
-      # SECURE_COOKIES: "true"
-      # Set to the address of the proxy (or the cloudflared container's Docker
-      # network, e.g. 172.18.0.0/16; see `docker network inspect`), so each
-      # visitor's IP is read from X-Forwarded-For. Without it all visitors share
-      # the proxy's IP, and with it the limit of 10 new sandboxes per IP per hour.
-      # TRUSTED_PROXIES: 172.18.0.0/16
+      # Cloudflare serves the demo over HTTPS, so the session cookie is only
+      # sent over HTTPS.
+      SECURE_COOKIES: "true"
+      # cloudflared's fixed address, and nothing else: X-Forwarded-For is only
+      # believed from it, so each visitor's own IP counts towards the limit of
+      # 10 new sandboxes per IP per hour. Never trust the whole subnet: any
+      # other container on it could then make up visitors' IPs.
+      TRUSTED_PROXIES: 172.30.0.2
+      # No background sync: sandboxes only live 24 hours, and the Sync button
+      # still refreshes one on demand.
+      SYNC_INTERVAL_MINUTES: "0"
     tmpfs:
       # The image keeps its data in /data, owned by its app user (uid 1000).
       - /data:uid=1000,gid=1000,mode=0700,size=256m
+
+networks:
+  cloudflared:
+    external: true
