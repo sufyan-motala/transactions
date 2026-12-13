@@ -197,7 +197,7 @@ uv run finance view --days 30                # recent transactions, newest first
 
 | Command | Options |
 | --- | --- |
-| `setup [PROVIDER]` | `--token`, `-t` *(required)*: one-time setup token. `PROVIDER` defaults to `simplefin`; `demo` gives sample data, and its token is any word, used as the seed for the data. |
+| `setup [PROVIDER]` | `--token`, `-t` *(required)*: one-time setup token. `PROVIDER` defaults to `simplefin`; `demo` gives sample data, and its token is any word: the same word gives the same data. |
 | `accounts` | `--json`: print JSON instead of a table. |
 | `view` | `--days`, `-d` (default `30`): days of history. `--json`: print JSON instead of a table. |
 

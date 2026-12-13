@@ -3,8 +3,13 @@
 The data is generated, not fetched. Each day's transactions are derived only
 from the seed in the credentials and the date, so fetching the same period
 again returns the same records, while each new day brings new ones.
+
+Generating is CPU-only and runs in a worker thread, so it doesn't hold up an
+event loop serving other requests.
 """
 
+import asyncio
+import hashlib
 import random
 import secrets
 from collections.abc import Iterator
@@ -24,6 +29,8 @@ LOCAL_TIMEZONE = ZoneInfo("America/Toronto")
 CURRENCY = "CAD"
 RANDOM_SEED = "random"
 """Setup token asking for a random seed, so each connection gets its own data."""
+SEED_LENGTH = 16
+"""Hex digits in a seed. Any setup token is hashed down to this, so credentials stay tiny."""
 
 BANK = Connection(
     id="demo-maple",
@@ -84,11 +91,15 @@ class DemoProvider(Provider):
 
     @classmethod
     async def connect(cls, setup_token: str, client: httpx.AsyncClient) -> Credentials:
-        """The setup token is the seed; blank or ``random`` picks a random one."""
-        seed = setup_token.strip()
-        if not seed or seed == RANDOM_SEED:
-            seed = secrets.token_hex(8)
-        return {"seed": seed}
+        """The seed is a hash of the setup token; blank or ``random`` picks a random one.
+
+        Hashing keeps the stored credentials the same small size whatever the token,
+        while the same token still gives the same data.
+        """
+        token = setup_token.strip()
+        if not token or token == RANDOM_SEED:
+            return {"seed": secrets.token_hex(SEED_LENGTH // 2)}
+        return {"seed": _digest(token)[:SEED_LENGTH]}
 
     async def fetch(self, start: datetime, end: datetime | None = None) -> FetchResult:
         end = end or datetime.now(UTC)
@@ -97,11 +108,13 @@ class DemoProvider(Provider):
         seed = self.credentials.get("seed")
         if not seed:
             raise AuthenticationError("Stored demo credentials have no seed. Reconnect.")
-        return generate(seed, start, end)
+        return await asyncio.to_thread(generate, seed, start, end)
 
 
 def generate(seed: str, start: datetime, end: datetime) -> FetchResult:
     """Accounts as of ``end``, with the transactions that happened in ``[start, end)``."""
+    # Hashed once, so the per-day generators are seeded from a short string whatever the seed's length.
+    seed = _digest(seed)
     profile = _profile(seed)
     earliest = min(start, end - max(BALANCE_WINDOWS.values()))
     transactions = [
@@ -278,6 +291,10 @@ def _account(profile: _Profile, account_id: str, transactions: list[Transaction]
         available_balance=available,
         extra=extra,
     )
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def _cents(rng: random.Random, low: int, high: int) -> Decimal:

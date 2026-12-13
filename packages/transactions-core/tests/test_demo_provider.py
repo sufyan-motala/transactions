@@ -1,4 +1,6 @@
+import re
 import socket
+import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -7,6 +9,8 @@ import httpx
 import pytest
 
 from transactions_core import PROVIDERS, AuthenticationError, DemoProvider, FetchResult, get_provider_class
+from transactions_core.providers.demo import provider as demo_provider
+from transactions_core.providers.demo.provider import SEED_LENGTH
 
 pytestmark = pytest.mark.anyio
 
@@ -44,13 +48,51 @@ def test_is_registered_as_a_sample_data_provider():
     assert not get_provider_class("simplefin").sample_data
 
 
-async def test_connect_uses_the_token_as_seed_without_the_network():
+async def test_connect_derives_the_seed_from_the_token_without_the_network():
     async with refusing_client() as client:
-        assert await DemoProvider.connect(" my-seed ", client) == {"seed": "my-seed"}
+        seed = await DemoProvider.connect(" my-seed ", client)
+        assert seed == await DemoProvider.connect("my-seed", client)
+        assert seed != await DemoProvider.connect("other-seed", client)
         random_seed = await DemoProvider.connect("random", client)
         blank_seed = await DemoProvider.connect("", client)
     assert random_seed["seed"] and blank_seed["seed"]
     assert random_seed["seed"] not in ("random", blank_seed["seed"])
+    for credentials in (seed, random_seed, blank_seed):
+        assert re.fullmatch(f"[0-9a-f]{{{SEED_LENGTH}}}", credentials["seed"])
+
+
+async def test_a_huge_token_still_gives_tiny_credentials():
+    async with refusing_client() as client:
+        credentials = await DemoProvider.connect("x" * 5_000_000, client)
+
+    assert credentials.keys() == {"seed"}
+    assert len(credentials["seed"]) == SEED_LENGTH
+
+
+async def test_a_long_stored_seed_is_hashed_once_not_per_day(monkeypatch):
+    seed = "y" * 100_000
+    digests = []
+    real_digest = demo_provider._digest
+    monkeypatch.setattr(demo_provider, "_digest", lambda text: digests.append(len(text)) or real_digest(text))
+
+    result = await fetch(seed)
+
+    assert result.transactions
+    assert digests == [len(seed)]
+
+
+async def test_generating_runs_off_the_event_loop(monkeypatch):
+    threads = []
+    real_generate = demo_provider.generate
+
+    def generate(*args):
+        threads.append(threading.current_thread())
+        return real_generate(*args)
+
+    monkeypatch.setattr(demo_provider, "generate", generate)
+    await fetch()
+
+    assert threads and threads[0] is not threading.main_thread()
 
 
 async def test_two_banks_with_cad_accounts():
