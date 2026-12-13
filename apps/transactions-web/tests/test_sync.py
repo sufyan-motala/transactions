@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -326,3 +327,34 @@ async def test_resync_of_the_same_data_is_idempotent(
 
     after = {key: (t.id, t.amount, t.pending, t.occurred_at) for key, t in _transactions(engine).items()}
     assert after == before
+
+
+async def test_link_locks_are_freed_once_no_sync_needs_them(sync_service, engine, user_id, fake_provider):
+    await sync_service.connect(user_id, "fake", "token")
+    await sync_service.sync_link(_link(engine).id)
+    await sync_service.sync_link(12345)  # A link that doesn't exist.
+
+    assert sync_service._locks == {}
+
+
+async def test_concurrent_syncs_of_a_link_still_take_turns(sync_service, engine, user_id, fake_provider, monkeypatch):
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+    running = 0
+    overlapped = False
+    real_fetch = fake_provider.fetch
+
+    async def slow_fetch(self, start, end=None):
+        nonlocal running, overlapped
+        running += 1
+        overlapped |= running > 1
+        await asyncio.sleep(0.01)
+        running -= 1
+        return await real_fetch(self, start, end)
+
+    monkeypatch.setattr(fake_provider, "fetch", slow_fetch)
+    await asyncio.gather(*(sync_service.sync_link(link_id) for _ in range(3)))
+
+    assert not overlapped
+    assert len(fake_provider.fetch_starts) == 4
+    assert sync_service._locks == {}

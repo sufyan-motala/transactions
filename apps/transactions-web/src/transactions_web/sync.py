@@ -8,8 +8,8 @@ are deleted, since they have either posted under a new id or been dropped.
 import asyncio
 import json
 import logging
-from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
 import httpx
@@ -39,7 +39,8 @@ class SyncService:
         self._encryptor = encryptor
         self._client = client
         self._cooldown = cooldown
-        self._locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # Per link, with how many callers hold or await it; freed when none do, so it can't grow forever.
+        self._locks: dict[int, tuple[asyncio.Lock, int]] = {}
 
     async def connect(self, user_id: int, provider_name: str, setup_token: str) -> None:
         """Create a link from a setup token and run its first sync.
@@ -85,7 +86,7 @@ class SyncService:
 
         Returns whether a sync was attempted. Failures are recorded on the link rather than raised.
         """
-        async with self._locks[link_id]:
+        async with self._link_lock(link_id):
             with Session(self._engine) as session:
                 link = session.get(Link, link_id)
                 now = utcnow()
@@ -128,6 +129,21 @@ class SyncService:
                     link.last_sync_error = error
                     session.commit()
             return True
+
+    @asynccontextmanager
+    async def _link_lock(self, link_id: int) -> AsyncIterator[None]:
+        """Serialises syncs of one link."""
+        lock, users = self._locks.get(link_id, (asyncio.Lock(), 0))
+        self._locks[link_id] = (lock, users + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            lock, users = self._locks[link_id]
+            if users == 1:
+                del self._locks[link_id]
+            else:
+                self._locks[link_id] = (lock, users - 1)
 
     async def _sync_each(self, link_ids: Sequence[int], min_age: timedelta) -> bool:
         """Sync links concurrently, so one failing (e.g. deleted mid-sync) does not stop the others.
