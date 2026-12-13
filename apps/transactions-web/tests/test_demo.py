@@ -104,8 +104,9 @@ def test_the_requested_page_is_shown_after_the_sandbox_is_made(demo_client):
     response = demo_client.get("/settings", follow_redirects=False)
 
     assert response.status_code == 303
-    assert response.headers["location"] == "/settings"
-    page = demo_client.get("/settings").text
+    location = response.headers["location"]
+    assert location.startswith("/settings?sandbox=")
+    page = demo_client.get(location).text
     assert "Maple Leaf Bank" in page
     assert "Rewards Visa" in page
 
@@ -259,6 +260,154 @@ def test_per_ip_limit_uses_the_trusted_proxy_header(settings):
         assert proxy.get("/", headers={"X-Forwarded-For": "203.0.113.0"}).status_code == 200
         proxy.cookies.clear()
         assert proxy.get("/", headers={"X-Forwarded-For": "203.0.113.0"}).status_code == 429
+
+
+def test_a_client_without_cookies_starts_one_sandbox_and_is_told_to_enable_them(demo_client, demo_app, db):
+    with visitor(demo_app) as client:
+        first = client.get("/", follow_redirects=False)
+        assert first.status_code == 303
+        location = first.headers["location"]
+        client.cookies.clear()
+
+        response = client.get(location)
+        # Again, as a link preview bot might.
+        again = client.get(location)
+
+    assert response.status_code == again.status_code == 200
+    assert "Enable cookies" in response.text
+    assert response.headers["content-type"].startswith("text/plain")
+    assert len(usernames(db)) == 1
+
+
+def test_the_cookies_page_is_only_for_a_fresh_genuine_marker(demo_client, demo_app, db, monkeypatch):
+    secret = demo_app.state.settings.secret_key
+    forged = f"{int(demo.time.time())}.{'0' * 32}"
+    stale = demo._marker(secret, now=demo.time.time() - demo.MARKER_LIFETIME.total_seconds() - 5)
+    other_key = demo._marker("another-secret-key-that-is-long-enough")
+
+    for marker in (forged, stale, other_key, "", "nonsense"):
+        with visitor(demo_app) as client:
+            response = client.get("/", params={"sandbox": marker})
+        assert response.status_code == 200
+        assert "Enable cookies" not in response.text
+    assert len(usernames(db)) == 5
+
+
+def test_the_marked_redirect_keeps_the_query_and_stays_on_this_site(demo_client, demo_app):
+    with visitor(demo_app) as client:
+        response = client.get("/transactions?before=1&sandbox=old", follow_redirects=False)
+    location = response.headers["location"]
+    assert location.startswith("/transactions?before=1&sandbox=")
+    assert "old" not in location
+
+    # Whatever the query holds, the redirect is to a path on this site.
+    with visitor(demo_app, "203.0.113.11") as client:
+        response = client.get(
+            "/", params={"next": "https://evil.example", "sandbox": "//evil.example"}, follow_redirects=False
+        )
+    location = response.headers["location"]
+    assert location.startswith("/?next=https%3A%2F%2Fevil.example&sandbox=")
+    assert "//evil.example" not in location
+
+
+def test_robots_are_asked_to_stay_away(demo_client, db):
+    response = demo_client.get("/robots.txt")
+
+    assert response.status_code == 200
+    assert response.text == "User-agent: *\nDisallow: /\n"
+    assert usernames(db) == []
+
+
+def test_large_request_bodies_are_refused(demo_client, db):
+    demo_client.get("/")
+    token = csrf_token(demo_client)
+    links = count(db, Link)
+
+    response = demo_client.post("/connect/demo", data={"token": "x" * 1_000_000, "csrf_token": token})
+    assert response.status_code == 413
+
+    def chunks():
+        yield f"csrf_token={token}&token=".encode()
+        for _ in range(100):
+            yield b"x" * 1024
+
+    response = demo_client.post(
+        "/connect/demo", content=chunks(), headers={"Content-Type": "application/x-www-form-urlencoded"}
+    )
+    assert response.status_code == 413
+    assert count(db, Link) == links
+
+    # A normal form still works.
+    demo_client.post("/connect/demo", data={"token": "random", "csrf_token": token})
+    assert count(db, Link) == links + 1
+
+
+def test_the_posted_token_is_ignored_and_credentials_stay_small(demo_client, db):
+    demo_client.get("/")
+    token = csrf_token(demo_client)
+
+    demo_client.post("/connect/demo", data={"token": "x" * 15_000, "csrf_token": token})
+    demo_client.post("/connect/demo", data={"token": "x" * 15_000, "csrf_token": token})
+
+    links = _links(db)
+    assert len(links) == 3
+    assert all(len(link.encrypted_credentials) < 500 for link in links)
+    # Each connection still gets its own data, whatever the token.
+    assert links[1].encrypted_credentials != links[2].encrypted_credentials
+
+
+def test_connects_per_sandbox_are_rate_limited(demo_client, demo_app, db):
+    demo_app.state.demo.connects.limit = 2
+    demo_client.get("/")
+    token = csrf_token(demo_client)
+
+    for _ in range(2):
+        demo_client.post("/connect/demo", data={"token": "random", "csrf_token": token})
+        [_, added] = _links(db)
+        demo_client.post(f"/links/{added.id}/delete", data={"csrf_token": token})
+
+    response = demo_client.post("/connect/demo", data={"token": "random", "csrf_token": token})
+    assert "Too many connections were added recently" in response.text
+    assert count(db, Link) == 1
+
+
+def test_new_sandboxes_are_limited_globally(demo_client, demo_app, db):
+    sandboxes: demo.Sandboxes = demo_app.state.demo
+    sandboxes.global_rate_limit.limit = 2
+    for number in range(2):
+        with visitor(demo_app, f"203.0.113.{40 + number}") as client:
+            assert client.get("/").status_code == 200
+
+    with visitor(demo_app, "203.0.113.50") as client:
+        response = client.get("/")
+    assert response.status_code == 503
+    assert "busy" in response.text
+    assert 0 < int(response.headers["Retry-After"]) <= 600
+    assert len(usernames(db)) == 2
+
+    # The refused visitor's own quota wasn't used up, and the limit lifts as the window slides.
+    sandboxes.global_rate_limit.clock = lambda: utcnow() + demo.NEW_SANDBOXES_WINDOW
+    with visitor(demo_app, "203.0.113.50") as client:
+        assert client.get("/").status_code == 200
+    assert sandboxes.rate_limit._created[auth_key("203.0.113.50")].__len__() == 1
+
+
+def test_demo_mode_refuses_to_start_over_a_real_database(demo_settings, demo_app):
+    with TestClient(demo_app):
+        pass
+    with Session(demo_app.state.engine) as session:
+        session.add(User(username="alice", password_hash="unused"))
+        session.commit()
+
+    with pytest.raises(ConfigError, match="not demo sandboxes"), TestClient(create_app(demo_settings)):
+        pass
+    # Normal mode is unaffected.
+    with TestClient(create_app(replace(demo_settings, demo_mode=False))) as client:
+        assert client.get("/healthz").status_code == 200
+
+
+def auth_key(ip: str) -> str:
+    return demo.auth.client_key(ip)
 
 
 def test_rate_limit_window_slides():

@@ -33,6 +33,8 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         run_migrations(engine)
+        if app_settings.demo_mode:
+            demo.check_database(app)
         transport = demo.NoNetworkTransport() if app_settings.demo_mode else None
         async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT, transport=transport) as client:
             sync = SyncService(

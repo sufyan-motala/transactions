@@ -65,6 +65,9 @@ async def connect(
     if settings.demo_mode and (error := demo.link_limit_error(request, user.id)):
         flash_error(request, error)
         return RedirectResponse("/settings", status_code=status.HTTP_303_SEE_OTHER)
+    if settings.demo_mode:
+        # Sample-data providers make up a seed from a blank token; whatever was posted doesn't matter.
+        token = ""
     try:
         await sync.connect(user.id, provider.name, token)
     except ProviderError as e:
