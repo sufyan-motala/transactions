@@ -1,9 +1,11 @@
 import ipaddress
 import logging
 import secrets
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Hashable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
@@ -61,9 +63,9 @@ class FailureWindow[K: Hashable]:
             del self._failures[key]
         return len(failures)
 
-    def add(self, key: K) -> None:
+    def add(self, key: K, when: datetime | None = None) -> None:
         self.count(key)
-        self._failures.setdefault(key, deque()).append(self.clock())
+        self._failures.setdefault(key, deque()).append(when or self.clock())
         if len(self._failures) > self.max_tracked:
             for tracked in list(self._failures):
                 self.count(tracked)
@@ -89,6 +91,27 @@ class FailureWindow[K: Hashable]:
     def reset(self, key: K) -> None:
         self._failures.pop(key, None)
 
+    def discard(self, key: K, recorded: datetime) -> None:
+        """Forgets one failure recorded at ``recorded``, if it is still tracked."""
+        failures = self._failures.get(key)
+        if failures is None:
+            return
+        try:
+            failures.remove(recorded)
+        except ValueError:
+            return
+        if not failures:
+            del self._failures[key]
+
+
+@dataclass(frozen=True)
+class LoginAttempt:
+    """An attempt allowed by ``LoginThrottle.begin_attempt``, counted as a failure until it succeeds."""
+
+    username: str
+    client: str
+    recorded: datetime
+
 
 class LoginThrottle:
     """Blocks logins after too many recent failures.
@@ -108,6 +131,12 @@ class LoginThrottle:
     customer, so rotating addresses within it doesn't help. Kept in memory,
     which is enough for the single process the app runs as. Unknown usernames
     are throttled the same way, so it reveals nothing about which exist.
+
+    Logins run in a thread pool, so the state is guarded by a lock, and
+    ``begin_attempt`` counts an attempt as a failure before its password is
+    checked. Otherwise concurrent requests could all pass the check before any
+    of them recorded its failure. The (slow) password check itself runs
+    outside the lock.
     """
 
     max_tracked = 10_000
@@ -122,12 +151,17 @@ class LoginThrottle:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.window = window
+        self.clock = clock
+        self._lock = threading.Lock()
         self.pairs = FailureWindow[tuple[str, str]](per_pair, window, clock, self.max_tracked, "username+IP")
         self.ips = FailureWindow[str](per_ip, window, clock, self.max_tracked, "IP")
         self.usernames = FailureWindow[str](per_username, window, clock, self.max_tracked, "username")
 
     def is_blocked(self, username: str, ip: str) -> bool:
-        client = client_key(ip)
+        with self._lock:
+            return self._is_blocked(username, client_key(ip))
+
+    def _is_blocked(self, username: str, client: str) -> bool:
         return (
             self.pairs.is_blocked((username, client))
             or self.ips.is_blocked(client)
@@ -135,10 +169,33 @@ class LoginThrottle:
         )
 
     def record_failure(self, username: str, ip: str) -> None:
+        with self._lock:
+            self._record_failure(username, client_key(ip))
+
+    def _record_failure(self, username: str, client: str) -> datetime:
+        recorded = self.clock()
+        self.pairs.add((username, client), recorded)
+        self.ips.add(client, recorded)
+        self.usernames.add(username, recorded)
+        return recorded
+
+    def begin_attempt(self, username: str, ip: str) -> LoginAttempt | None:
+        """Allows a login attempt and counts it as a failure, or returns None if blocked.
+
+        Pass the result to ``succeeded`` if the password turns out to be right.
+        """
         client = client_key(ip)
-        self.pairs.add((username, client))
-        self.ips.add(client)
-        self.usernames.add(username)
+        with self._lock:
+            if self._is_blocked(username, client):
+                return None
+            return LoginAttempt(username, client, self._record_failure(username, client))
+
+    def succeeded(self, attempt: LoginAttempt) -> None:
+        """Takes back an attempt's failure and clears the client's failures for that user."""
+        with self._lock:
+            self.ips.discard(attempt.client, attempt.recorded)
+            self.usernames.discard(attempt.username, attempt.recorded)
+            self.pairs.reset((attempt.username, attempt.client))
 
     def reset(self, username: str, ip: str) -> None:
         """Clears failures for this user from this client after a successful login.
@@ -147,7 +204,8 @@ class LoginThrottle:
         valid account could clear their IP's count, and a user logging in would
         give an attacker spread over many IPs a fresh allowance.
         """
-        self.pairs.reset((username, client_key(ip)))
+        with self._lock:
+            self.pairs.reset((username, client_key(ip)))
 
 
 def client_key(ip: str) -> str:

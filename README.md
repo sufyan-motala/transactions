@@ -70,7 +70,8 @@ Failed logins are throttled for 15 minutes, counted three ways: 10 for one
 username from one client IP, 50 from one client IP across all usernames, and
 200 for one username from all IPs. A single client therefore can't lock anyone
 else out of their account; that takes failures from at least 20 different IPs.
-IPv6 clients are counted per /64 network. Behind a reverse proxy, set
+An attempt counts as a failure while its password is checked, so parallel
+guesses can't get past the limits. IPv6 clients are counted per /64 network. Behind a reverse proxy, set
 `TRUSTED_PROXIES` to the proxy's address (in Docker, usually its network, e.g.
 `172.18.0.0/16`; check with `docker network inspect`). Without it every client
 shares the proxy's IP, so 50 failed logins from anyone block logins for

@@ -1,7 +1,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Form, Request, status
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy import select
 
 from .. import auth
@@ -28,8 +28,12 @@ def login(
 ):
     throttle: auth.LoginThrottle = request.app.state.login_throttle
     key = username.strip()
+    if len(key) > auth.MAX_USERNAME_LENGTH:
+        # No account can have this name; refuse it before the throttle stores it.
+        return _invalid_login(request, "")
     ip = client_ip(request, request.app.state.settings.trusted_proxies)
-    if throttle.is_blocked(key, ip):
+    attempt = throttle.begin_attempt(key, ip)
+    if attempt is None:
         minutes = int(throttle.window.total_seconds() // 60)
         return render(
             request,
@@ -38,20 +42,24 @@ def login(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
         )
 
+    # The attempt already counts as a failure, so concurrent guesses can't exceed the limit.
     user = session.scalar(select(User).where(User.username == key))
     # Always check a password, so unknown usernames take as long as wrong passwords.
     if not auth.verify_password(password, user.password_hash if user else None) or user is None:
-        throttle.record_failure(key, ip)
-        return render(
-            request,
-            "login.html",
-            {"error": "Invalid username or password", "username": username},
-            status_code=status.HTTP_400_BAD_REQUEST,
-        )
+        return _invalid_login(request, username)
 
-    throttle.reset(key, ip)
+    throttle.succeeded(attempt)
     auth.login(request, user)
     return RedirectResponse("/", status_code=status.HTTP_303_SEE_OTHER)
+
+
+def _invalid_login(request: Request, username: str) -> Response:
+    return render(
+        request,
+        "login.html",
+        {"error": "Invalid username or password", "username": username},
+        status_code=status.HTTP_400_BAD_REQUEST,
+    )
 
 
 @router.get("/register", response_class=HTMLResponse)

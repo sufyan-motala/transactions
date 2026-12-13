@@ -1,11 +1,15 @@
 import re
+import threading
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from transactions_web import auth
 from transactions_web.app import create_app
 from transactions_web.auth import LoginThrottle
 from transactions_web.network import parse_trusted_proxies
@@ -88,6 +92,34 @@ def test_reset_clears_only_that_ips_failures_for_the_username():
     # The username-wide count is kept, so logging in can't wipe out an attack's progress.
     throttle.record_failure("alice", OTHER_IP)
     assert throttle.is_blocked("alice", "192.0.2.200")
+
+
+def test_begin_attempt_counts_the_attempt_until_it_succeeds():
+    throttle = make_throttle()
+    attempts = [throttle.begin_attempt("alice", IP) for _ in range(4)]
+    # The fourth is refused: the three before it count as failures while they are checked.
+    assert [a is not None for a in attempts] == [True, True, True, False]
+
+    first = attempts[0]
+    assert first is not None
+    throttle.succeeded(first)
+    assert not throttle.is_blocked("alice", IP)
+    # A success isn't a failure for the IP or the username either.
+    assert throttle.ips.count(IP) == 2
+    assert throttle.usernames.count("alice") == 2
+
+
+def test_concurrent_attempts_cannot_exceed_the_limit():
+    throttle = make_throttle(per_pair=3)
+    barrier = threading.Barrier(20)
+
+    def attempt() -> bool:
+        barrier.wait()
+        return throttle.begin_attempt("alice", IP) is not None
+
+    with ThreadPoolExecutor(20) as pool:
+        allowed = list(pool.map(lambda _: attempt(), range(20)))
+    assert allowed.count(True) == 3
 
 
 def test_tracked_keys_are_capped(monkeypatch):
@@ -225,3 +257,59 @@ def test_forwarded_for_identifies_clients_behind_a_trusted_proxy(settings, fake_
         assert _login(client, csrf, "password", attacker).status_code == 429
 
         assert _login(client, csrf, "password", {"X-Forwarded-For": OTHER_IP}).status_code == 303
+
+
+def test_overlong_usernames_are_refused_without_being_tracked(settings, fake_provider):
+    app = create_app(settings)
+    with TestClient(app, client=(IP, 50000)) as client:
+        csrf = _csrf(client)
+        response = client.post(
+            "/login",
+            data={"username": "a" * (auth.MAX_USERNAME_LENGTH + 1), "password": "password", "csrf_token": csrf()},
+        )
+        assert response.status_code == 400
+        assert "Invalid username or password" in response.text
+        throttle = app.state.login_throttle
+        assert not throttle.pairs._failures
+        assert not throttle.usernames._failures
+        assert not throttle.ips._failures
+
+
+def test_concurrent_wrong_passwords_are_checked_at_most_the_limit(settings, fake_provider, monkeypatch):
+    # Logins run in a thread pool; checking the throttle and recording a failure must not race.
+    app = create_app(settings)
+    checks = 0
+    checks_lock = threading.Lock()
+    release = threading.Event()
+
+    def slow_verify(password: str, password_hash: str | None) -> bool:
+        nonlocal checks
+        with checks_lock:
+            checks += 1
+        release.wait(timeout=10)
+        return False
+
+    with TestClient(app, client=(IP, 50000)) as client:
+        _register_alice(app)
+        _set_pair_limit(app, 3)
+        csrf = _csrf(client)
+        tokens = [csrf() for _ in range(20)]
+        monkeypatch.setattr(auth, "verify_password", slow_verify)
+        with ThreadPoolExecutor(20) as pool:
+            futures = [
+                pool.submit(
+                    client.post,
+                    "/login",
+                    data={"username": "alice", "password": "wrong-password", "csrf_token": token},
+                    follow_redirects=False,
+                )
+                for token in tokens
+            ]
+            # Everything beyond the limit is refused without waiting for the checks in progress.
+            deadline = time.monotonic() + 10
+            while sum(f.done() for f in futures) < 17 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            release.set()
+            statuses = sorted(f.result().status_code for f in futures)
+    assert checks == 3
+    assert statuses == [400] * 3 + [429] * 17
