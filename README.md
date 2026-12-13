@@ -8,6 +8,7 @@ Supported providers:
 
 - **[SimpleFIN](https://www.simplefin.org)**: available now
 - **Canada's Consumer-Driven Banking**: planned once its technical standard is published
+- **Demo Bank**: generated sample data for the [demo](#-demo) and for trying the CLI; it never contacts a bank
 
 > [!IMPORTANT]
 > To use SimpleFIN, first link your bank accounts through a SimpleFIN server such as
@@ -62,6 +63,7 @@ automatically when the container starts.
 | `SECURE_COOKIES` | `false` | Set to `true` when serving over HTTPS (e.g. behind a reverse proxy) so the session cookie is never sent over plain HTTP. Also sends HSTS, so browsers keep using HTTPS for a year. |
 | `TRUSTED_PROXIES` | *(empty)* | Comma-separated IP addresses or CIDR ranges of reverse proxies in front of the app, e.g. `192.0.2.0/24`. The client's IP is read from `X-Forwarded-For` only when the connection comes from one of these; otherwise the connection's own address is used and the header is ignored. Leave empty unless the app is only reachable through the proxy. |
 | `PORT` | `8000` | Port the server listens on inside the container. |
+| `DEMO_MODE` | `false` | Run as a public demo with sample data; see [Demo](#-demo). Never enable it for your own data. |
 | `DATABASE_URL` | SQLite in `$XDG_DATA_HOME/transactions-web` | SQLAlchemy URL, to store data elsewhere. |
 
 Failed logins are throttled for 15 minutes, counted three ways: 10 for one
@@ -140,6 +142,42 @@ The old file can be deleted.
 
 ---
 
+## 🎭 Demo
+
+Live demo: (link)
+
+With `DEMO_MODE=true` the app becomes a public demo. Visitors land straight on
+a dashboard full of sample data, without signing in:
+
+- Each visitor gets their own sandbox: a throwaway account with a **Demo Bank**
+  connection (a chequing and a savings account, and a credit card) holding about
+  three months of generated Canadian transactions. Changes in one sandbox don't
+  affect anyone else's.
+- Sandboxes are deleted 24 hours after they are created. **Reset demo** in
+  Settings deletes yours straight away, and the next page view starts a new one.
+- Signing in and registering are turned off. Only sample data can be connected,
+  and the app makes no outbound requests at all, so no real bank is ever
+  contacted.
+- Each client IP can start 10 sandboxes an hour, each sandbox can have up to 3
+  connections, and at most 500 sandboxes exist at once; the oldest are deleted
+  to make room.
+- `SECRET_KEY` is optional. Without it a random key is generated on every
+  start, which resets everyone's sandbox session.
+
+Run it locally:
+
+```bash
+DEMO_MODE=true uv run web
+```
+
+To host it, use [`docker-compose.demo.yml`](docker-compose.demo.yml), which
+keeps the database on a `tmpfs` so nothing outlives the container. Behind a
+reverse proxy or Cloudflare Tunnel, set `SECURE_COOKIES` and `TRUSTED_PROXIES`
+as described in the file, or every visitor shares the proxy's IP and its
+sandbox limit.
+
+---
+
 ## 🖥️ CLI (`transactions-cli`)
 
 The CLI talks to the provider directly and keeps nothing but the credentials,
@@ -153,7 +191,7 @@ uv run finance view --days 30                # recent transactions, newest first
 
 | Command | Options |
 | --- | --- |
-| `setup [PROVIDER]` | `--token`, `-t` *(required)*: one-time setup token. `PROVIDER` defaults to `simplefin`. |
+| `setup [PROVIDER]` | `--token`, `-t` *(required)*: one-time setup token. `PROVIDER` defaults to `simplefin`; `demo` gives sample data, and its token is any word, used as the seed for the data. |
 | `accounts` | `--json`: print JSON instead of a table. |
 | `view` | `--days`, `-d` (default `30`): days of history. `--json`: print JSON instead of a table. |
 
@@ -212,8 +250,9 @@ The app applies new migrations on startup.
 ### Adding a provider
 
 1. Create a module under `packages/transactions-core/src/transactions_core/providers/`
-   with a subclass of `Provider` that sets `name`, `display_name` and `description`,
-   and implements:
+   with a subclass of `Provider` that sets `name`, `display_name` and `description`
+   (and `sample_data = True` only if it generates data rather than connecting to a
+   real provider), and implements:
    - `connect(setup_token)`: exchange a setup token for credentials
    - `fetch(start, end)`: return a `FetchResult`
 2. Before requesting any URL that comes from a setup token or from the provider's
@@ -232,3 +271,5 @@ The app applies new migrations on startup.
 6. Add tests with recorded responses, as in `packages/transactions-core/tests`.
 
 The provider then appears in the web app's **Add Connection** list and in the CLI.
+Sample-data providers are listed in the web app only in demo mode, and only
+they are.
