@@ -4,20 +4,19 @@ from fastapi import APIRouter, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
 
-from transactions_core import PROVIDERS
-
 from .. import queries
 from ..auth import CsrfProtected, CurrentUser
-from ..dependencies import DbSession
+from ..dependencies import AppSettings, DbSession
 from ..models import Connection
 from ..preferences import PREFERENCES
 from ..templating import is_htmx, render
+from .connect import available_providers
 
 router = APIRouter()
 
 
 @router.get("/settings", response_class=HTMLResponse)
-def settings_page(request: Request, user: CurrentUser, session: DbSession):
+def settings_page(request: Request, user: CurrentUser, session: DbSession, settings: AppSettings):
     return render(
         request,
         "settings.html",
@@ -25,7 +24,7 @@ def settings_page(request: Request, user: CurrentUser, session: DbSession):
             "user": user,
             "preferences": list(PREFERENCES.values()),
             "links": queries.link_summaries(session, user.id),
-            "providers": list(PROVIDERS.values()),
+            "providers": available_providers(settings),
         },
     )
 

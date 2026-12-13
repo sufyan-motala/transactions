@@ -1,0 +1,20 @@
+{# The sample-data provider's setup: nothing to set up, so a single button. A random seed gives each connection its own data. #}
+{% import "partials/components.html" as ui %}
+{% call ui.card("space-y-6") %}
+<div class="flex items-center justify-between gap-4">
+  <div class="text-white font-bold text-lg">Connect with {{ provider.display_name }}</div>
+  <a href="/settings" hx-get="/connect" hx-target="#connect-panel" class="text-xs text-gray-500 hover:text-white transition-colors">
+    Choose another provider
+  </a>
+</div>
+
+<p class="text-sm text-gray-300">
+  Adds a sample bank and credit card with generated transactions. No real bank is contacted.
+</p>
+
+<form action="/connect/{{ provider.name }}" method="post" class="space-y-5">
+  {% include "partials/csrf.html" %}
+  <input type="hidden" name="token" value="random" />
+  {{ ui.button("Add Sample Accounts") }}
+</form>
+{% endcall %}

@@ -35,6 +35,12 @@
   {# HTMX sends the CSRF token as a header on every request it makes. #}
   <body class="bg-black text-white min-h-screen font-sans" hx-headers='{{ {"X-CSRF-Token": csrf_token} | tojson }}'>
     <div class="min-h-screen flex flex-col relative">
+      {% if demo_mode %}
+      <div class="px-6 py-2 text-center text-xs text-gray-500 border-b border-white/10">
+        Demo with sample data. Resets after 24 hours.
+        <a href="https://github.com/sufyan-motala/transactions" target="_blank" rel="noopener noreferrer" class="text-gray-300 underline hover:text-white">View on GitHub</a>
+      </div>
+      {% endif %}
       {% block content %}{% endblock %}
     </div>
 

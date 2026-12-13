@@ -15,7 +15,7 @@
     <form action="/logout" method="post">
       {% include "partials/csrf.html" %}
       <button class="bg-white/5 hover:bg-white/10 text-gray-300 px-5 py-2.5 rounded-lg text-sm font-medium transition-colors border border-white/10">
-        Sign Out
+        {{ "Reset demo" if demo_mode else "Sign Out" }}
       </button>
     </form>
   </div>

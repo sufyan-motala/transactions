@@ -12,6 +12,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from transactions_core.security import Encryptor
 
+from . import demo
 from .auth import LoginRequired, LoginThrottle
 from .config import Settings
 from .db import create_db_engine, run_migrations
@@ -32,23 +33,24 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         run_migrations(engine)
-        async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT) as client:
+        transport = demo.NoNetworkTransport() if app_settings.demo_mode else None
+        async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT, transport=transport) as client:
             sync = SyncService(
                 engine, Encryptor.from_secret(app_settings.secret_key), client, app_settings.sync_cooldown
             )
             app.state.sync = sync
-            background = (
-                asyncio.create_task(run_background_sync(sync, app_settings.sync_interval))
-                if app_settings.sync_interval
-                else None
-            )
+            background: list[asyncio.Task[None]] = []
+            if app_settings.sync_interval:
+                background.append(asyncio.create_task(run_background_sync(sync, app_settings.sync_interval)))
+            if app_settings.demo_mode:
+                background.append(asyncio.create_task(demo.run_cleanup(app.state.demo)))
             try:
                 yield
             finally:
-                if background:
-                    background.cancel()
+                for task in background:
+                    task.cancel()
                     with suppress(asyncio.CancelledError):
-                        await background
+                        await task
         engine.dispose()
 
     # No public API, so no interactive API docs.
@@ -56,6 +58,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     app.state.settings = app_settings
     app.state.engine = engine
     app.state.templates = create_templates(app_settings.timezone)
+    app.state.templates.env.globals["demo_mode"] = app_settings.demo_mode
     app.state.login_throttle = LoginThrottle()
 
     app.add_middleware(
@@ -66,7 +69,10 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         https_only=app_settings.secure_cookies,
     )
     app.add_middleware(SecurityHeadersMiddleware, https=app_settings.secure_cookies)
-    app.add_exception_handler(LoginRequired, _redirect_to_login)
+    if app_settings.demo_mode:
+        demo.install(app)
+    else:
+        app.add_exception_handler(LoginRequired, _redirect_to_login)
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     _add_root_files(app)

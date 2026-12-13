@@ -127,7 +127,7 @@ class LoginThrottle:
         self.usernames = FailureWindow[str](per_username, window, clock, self.max_tracked, "username")
 
     def is_blocked(self, username: str, ip: str) -> bool:
-        client = _client_key(ip)
+        client = client_key(ip)
         return (
             self.pairs.is_blocked((username, client))
             or self.ips.is_blocked(client)
@@ -135,7 +135,7 @@ class LoginThrottle:
         )
 
     def record_failure(self, username: str, ip: str) -> None:
-        client = _client_key(ip)
+        client = client_key(ip)
         self.pairs.add((username, client))
         self.ips.add(client)
         self.usernames.add(username)
@@ -147,10 +147,10 @@ class LoginThrottle:
         valid account could clear their IP's count, and a user logging in would
         give an attacker spread over many IPs a fresh allowance.
         """
-        self.pairs.reset((username, _client_key(ip)))
+        self.pairs.reset((username, client_key(ip)))
 
 
-def _client_key(ip: str) -> str:
+def client_key(ip: str) -> str:
     """The IP itself, or its /64 network for IPv6."""
     try:
         address = ipaddress.ip_address(ip)
