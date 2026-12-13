@@ -7,7 +7,7 @@ from .errors import (
     UnknownProviderError,
 )
 from .models import Account, Connection, FetchIssue, FetchResult, Transaction
-from .providers import PROVIDERS, Credentials, Provider, SimpleFinProvider, get_provider_class
+from .providers import PROVIDERS, Credentials, DemoProvider, Provider, SimpleFinProvider, get_provider_class
 
 __all__ = [
     "PROVIDERS",
@@ -16,6 +16,7 @@ __all__ = [
     "BlockedAddressError",
     "Connection",
     "Credentials",
+    "DemoProvider",
     "FetchIssue",
     "FetchResult",
     "InvalidSetupTokenError",
