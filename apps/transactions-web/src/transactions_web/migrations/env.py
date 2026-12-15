@@ -24,8 +24,19 @@ def run_migrations(connection: Connection) -> None:
         connection.exec_driver_sql("PRAGMA foreign_keys = OFF")
         connection.commit()
     try:
-        context.configure(connection=connection, target_metadata=Base.metadata, render_as_batch=True)
+        # SQLite does have transactional DDL, but Alembic assumes it doesn't and would otherwise
+        # commit as it goes, leaving the database half-migrated when a migration fails.
+        context.configure(
+            connection=connection,
+            target_metadata=Base.metadata,
+            render_as_batch=True,
+            transactional_ddl=True,
+        )
         with context.begin_transaction():
+            if is_sqlite:
+                # pysqlite only opens a transaction before INSERT/UPDATE/DELETE, so without this the
+                # schema changes would be committed one by one and a failure could not undo them.
+                connection.exec_driver_sql("BEGIN")
             context.run_migrations()
             if is_sqlite and connection.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
                 raise RuntimeError("Migration left rows referencing missing parents; rolled back")
