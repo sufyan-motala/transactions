@@ -26,6 +26,20 @@ def dns(monkeypatch) -> dict[str, list[str]]:
     return records
 
 
+@pytest.fixture(autouse=True)
+def sleeps(monkeypatch) -> list[float]:
+    """Replaces retry waits, so tests never really sleep; records how long each would have been."""
+    from transactions_core.providers.simplefin import provider
+
+    waited: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waited.append(seconds)
+
+    monkeypatch.setattr(provider, "_sleep", sleep)
+    return waited
+
+
 @pytest.fixture
 def anyio_backend() -> str:
     return "asyncio"

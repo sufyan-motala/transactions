@@ -15,6 +15,7 @@ from transactions_core import (
     ProviderUnavailableError,
     SimpleFinProvider,
 )
+from transactions_core.providers.simplefin.provider import MAX_RETRY_AFTER, PARTIAL_FETCH_CODE, RETRY_DELAYS
 
 CLAIM_URL = "https://bridge.example/simplefin/claim/abc123"
 ACCESS_URL = "https://user:s3cret@bridge.example/simplefin"
@@ -224,6 +225,142 @@ async def test_fetch_defaults_end_to_now(provider, v2_account_set):
 
     end_date = int(route.calls.last.request.url.params["end-date"])
     assert abs(end_date - datetime.now(UTC).timestamp()) < 60
+
+
+@respx.mock
+async def test_fetch_retries_transient_failures_with_backoff(provider, v2_account_set, sleeps):
+    route = respx.get(ACCOUNTS_URL).mock(
+        side_effect=[httpx.ConnectError("boom"), httpx.Response(503), httpx.Response(200, json=v2_account_set)]
+    )
+
+    result = await provider.fetch(START, START + timedelta(days=1))
+
+    assert route.call_count == 3
+    assert sleeps == list(RETRY_DELAYS)
+    assert [a.id for a in result.accounts] == ["ACT-1"]
+
+
+@pytest.mark.parametrize(
+    "failure", [httpx.ReadTimeout("slow"), httpx.ConnectTimeout("slow"), httpx.Response(502), httpx.Response(500)]
+)
+@respx.mock
+async def test_fetch_gives_up_after_bounded_retries(provider, sleeps, failure):
+    route = respx.get(ACCOUNTS_URL).mock(side_effect=lambda request: _raise_or_return(failure))
+
+    with pytest.raises(ProviderUnavailableError) as exc_info:
+        await provider.fetch(START, START + timedelta(days=1))
+
+    assert route.call_count == len(RETRY_DELAYS) + 1
+    assert sleeps == list(RETRY_DELAYS)
+    assert "s3cret" not in str(exc_info.value)
+
+
+@respx.mock
+async def test_fetch_timeout_has_its_own_message(provider):
+    respx.get(ACCOUNTS_URL).mock(side_effect=httpx.ReadTimeout("slow"))
+
+    with pytest.raises(ProviderUnavailableError, match="took too long"):
+        await provider.fetch(START)
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (403, AuthenticationError),
+        (402, ProviderError),
+        (400, ProviderUnavailableError),
+        (429, ProviderUnavailableError),
+    ],
+)
+@respx.mock
+async def test_fetch_never_retries_auth_payment_client_or_rate_limit_errors(provider, sleeps, status, error):
+    route = respx.get(ACCOUNTS_URL).respond(status, headers={"Retry-After": "1"})
+
+    with pytest.raises(error):
+        await provider.fetch(START, START + timedelta(days=1))
+
+    assert route.call_count == 1
+    assert sleeps == []
+
+
+@respx.mock
+async def test_fetch_honours_retry_after_up_to_a_limit(provider, v2_account_set, sleeps):
+    respx.get(ACCOUNTS_URL).mock(
+        side_effect=[
+            httpx.Response(503, headers={"Retry-After": "20"}),
+            httpx.Response(503, headers={"Retry-After": "0"}),
+            httpx.Response(200, json=v2_account_set),
+        ]
+    )
+
+    await provider.fetch(START, START + timedelta(days=1))
+
+    assert sleeps == [20, RETRY_DELAYS[1]]
+
+
+@respx.mock
+async def test_fetch_does_not_wait_for_an_excessive_retry_after(provider, sleeps):
+    route = respx.get(ACCOUNTS_URL).respond(503, headers={"Retry-After": str(int(MAX_RETRY_AFTER) + 1)})
+
+    with pytest.raises(ProviderUnavailableError):
+        await provider.fetch(START, START + timedelta(days=1))
+
+    assert route.call_count == 1
+    assert sleeps == []
+
+
+@respx.mock
+async def test_fetch_ignores_a_malformed_retry_after(provider, v2_account_set, sleeps):
+    respx.get(ACCOUNTS_URL).mock(
+        side_effect=[httpx.Response(503, headers={"Retry-After": "soon"}), httpx.Response(200, json=v2_account_set)]
+    )
+
+    await provider.fetch(START, START + timedelta(days=1))
+
+    assert sleeps == [RETRY_DELAYS[0]]
+
+
+@respx.mock
+async def test_fetch_keeps_newer_windows_when_an_older_one_fails(provider, v2_account_set):
+    """Newest first: the recent data is kept, and the gap is reported instead of failing the whole sync."""
+    respx.get(ACCOUNTS_URL).mock(
+        side_effect=lambda request: (
+            httpx.Response(200, json=v2_account_set)
+            if request.url.params["end-date"] == str(_ts(START + timedelta(days=200)))
+            else httpx.Response(500)
+        )
+    )
+
+    result = await provider.fetch(START, START + timedelta(days=200))
+
+    assert [t.id for t in result.transactions] == ["TXN-1", "TXN-2"]
+    gap = [issue for issue in result.issues if issue.code == PARTIAL_FETCH_CODE]
+    assert len(gap) == 1
+    assert gap[0].connection_id is None and gap[0].account_id is None
+    assert "s3cret" not in gap[0].message
+
+
+@respx.mock
+async def test_fetch_fails_when_the_newest_window_fails(provider):
+    respx.get(ACCOUNTS_URL).respond(500)
+
+    with pytest.raises(ProviderUnavailableError):
+        await provider.fetch(START, START + timedelta(days=200))
+
+
+@respx.mock
+async def test_fetch_fails_when_an_older_window_is_rejected(provider, v2_account_set):
+    """Revoked access is not a partial result: the user must hear about it."""
+    respx.get(ACCOUNTS_URL).mock(side_effect=[httpx.Response(200, json=v2_account_set), httpx.Response(403)])
+
+    with pytest.raises(AuthenticationError):
+        await provider.fetch(START, START + timedelta(days=200))
+
+
+def _raise_or_return(outcome: httpx.Response | Exception) -> httpx.Response:
+    if isinstance(outcome, Exception):
+        raise outcome
+    return outcome
 
 
 def _ts(moment: datetime) -> int:

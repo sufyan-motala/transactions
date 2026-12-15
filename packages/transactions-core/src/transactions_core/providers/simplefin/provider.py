@@ -1,5 +1,6 @@
 """SimpleFIN client, implementing https://www.simplefin.org/protocol.html."""
 
+import asyncio
 import base64
 import binascii
 from datetime import UTC, datetime, timedelta
@@ -20,6 +21,15 @@ from .parsing import parse_account_set
 PROTOCOL_VERSION = "2"
 MAX_REQUEST_RANGE = timedelta(days=90)
 """Longest span SimpleFIN Bridge serves per request; it caps longer ones. Longer fetches are split."""
+RETRY_DELAYS = (2.0, 10.0)
+"""Seconds to wait before each retry of a request that failed transiently, so at most ``len + 1`` attempts."""
+MAX_RETRY_AFTER = 30.0
+"""Longest ``Retry-After`` honoured; a server asking for more is not retried, so a sync never stalls on it."""
+PARTIAL_FETCH_CODE = "client.incomplete_history"
+"""Issue code for older windows that could not be fetched while newer ones were."""
+
+_sleep = asyncio.sleep
+"""Indirection so tests can run retries without waiting."""
 
 
 class SimpleFinProvider(Provider):
@@ -71,13 +81,44 @@ class SimpleFinProvider(Provider):
         # Checked on every sync too: the host's DNS may have changed since connecting.
         await ensure_public_url(base_url)
 
-        results = [
-            await self._fetch_window(base_url, auth, window_start, window_end)
-            for window_start, window_end in _request_windows(start, end)
-        ]
-        return _merge(results)
+        results: list[FetchResult] = []
+        issues: list[FetchIssue] = []
+        for window_start, window_end in _request_windows(start, end):
+            try:
+                results.append(await self._fetch_window(base_url, auth, window_start, window_end))
+            except ProviderUnavailableError as e:
+                if not results:
+                    raise
+                # Windows run newest first, so what is already fetched is the most valuable part. Keep it, and
+                # report the gap; an issue naming no account also stops stored pending transactions being pruned.
+                issues.append(FetchIssue(code=PARTIAL_FETCH_CODE, message=f"Older transactions were not fetched: {e}"))
+                break
+        merged = _merge(results)
+        return FetchResult(
+            connections=merged.connections,
+            accounts=merged.accounts,
+            transactions=merged.transactions,
+            issues=[*merged.issues, *issues],
+        )
 
     async def _fetch_window(self, base_url: str, auth: httpx.BasicAuth, start: datetime, end: datetime) -> FetchResult:
+        """Request one window, retrying transient failures a bounded number of times.
+
+        Authentication, payment and rate-limit responses are never retried: repeating them can't succeed, and
+        rate-limited retries would only extend the limit.
+        """
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            try:
+                return await self._request_window(base_url, auth, start, end)
+            except _Transient as e:
+                if attempt == len(RETRY_DELAYS) or (e.retry_after or 0) > MAX_RETRY_AFTER:
+                    raise e.error from None
+                await _sleep(max(RETRY_DELAYS[attempt], e.retry_after or 0))
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _request_window(
+        self, base_url: str, auth: httpx.BasicAuth, start: datetime, end: datetime
+    ) -> FetchResult:
         params = {
             "start-date": _epoch(start),
             "end-date": _epoch(end),
@@ -86,8 +127,10 @@ class SimpleFinProvider(Provider):
         }
         try:
             response = await self.client.get(f"{base_url}/accounts", params=params, auth=auth)
+        except httpx.TimeoutException as e:
+            raise _Transient(ProviderUnavailableError("The SimpleFIN server took too long to respond.")) from e
         except httpx.HTTPError as e:
-            raise ProviderUnavailableError("Could not reach the SimpleFIN server.") from e
+            raise _Transient(ProviderUnavailableError("Could not reach the SimpleFIN server.")) from e
 
         if response.status_code == 403:
             raise AuthenticationError(
@@ -96,6 +139,13 @@ class SimpleFinProvider(Provider):
             )
         if response.status_code == 402:
             raise ProviderError("SimpleFIN requires payment. Check your subscription with your SimpleFIN provider.")
+        if response.status_code == 429:
+            raise ProviderUnavailableError("SimpleFIN is limiting requests. It will be retried at the next sync.")
+        if response.status_code >= 500:
+            raise _Transient(
+                ProviderUnavailableError(f"SimpleFIN returned HTTP {response.status_code}."),
+                retry_after=_retry_after(response),
+            )
         if response.is_error:
             raise ProviderUnavailableError(f"SimpleFIN returned HTTP {response.status_code}.")
 
@@ -104,6 +154,23 @@ class SimpleFinProvider(Provider):
         except ValueError as e:
             raise ProviderUnavailableError("SimpleFIN returned a response that is not valid JSON.") from e
         return parse_account_set(payload)
+
+
+class _Transient(Exception):
+    """A failure worth retrying; ``error`` is what to raise if the retries run out."""
+
+    def __init__(self, error: ProviderUnavailableError, retry_after: float | None = None):
+        super().__init__(str(error))
+        self.error = error
+        self.retry_after = retry_after
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    """The ``Retry-After`` header in seconds, if it is a plain number (HTTP dates are ignored)."""
+    try:
+        return max(0.0, float(response.headers["Retry-After"]))
+    except (KeyError, ValueError):
+        return None
 
 
 def _decode_setup_token(setup_token: str) -> str:
