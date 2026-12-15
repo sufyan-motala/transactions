@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from typing import Annotated
 
 from fastapi import Depends, Request
+from pydantic import Field
 from sqlalchemy.orm import Session
 
 from .config import Settings
@@ -26,3 +27,6 @@ def get_sync_service(request: Request) -> SyncService:
 DbSession = Annotated[Session, Depends(get_session)]
 AppSettings = Annotated[Settings, Depends(get_settings)]
 Sync = Annotated[SyncService, Depends(get_sync_service)]
+
+RowId = Annotated[int, Field(ge=1, le=2**63 - 1)]
+"""A database id from a URL. SQLite's integers are 64-bit, and a larger one makes the query raise."""

@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from .. import queries
 from ..auth import CsrfProtected, CurrentUser
-from ..dependencies import AppSettings, DbSession, Sync
+from ..dependencies import AppSettings, DbSession, RowId, Sync
 from ..models import User
 from ..months import month_bounds, month_label
 from ..templating import group_by_month, render
@@ -33,7 +33,7 @@ def dashboard(request: Request, user: CurrentUser, session: DbSession, settings:
 @router.get("/transactions", response_class=HTMLResponse)
 def more_transactions(
     request: Request,
-    before: int,
+    before: RowId,
     user: CurrentUser,
     session: DbSession,
     settings: AppSettings,
