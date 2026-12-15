@@ -109,7 +109,7 @@ def _seed_current(engine, user_id: int) -> None:
 
 def test_store_result_loads_only_the_fetched_transactions(engine, user_id, make_result, make_transaction):
     _seed(engine, user_id, 100)
-    fetched = [make_transaction(f"T{n}", NOW, amount="-2.00") for n in range(0, 100, 3)]
+    fetched = [make_transaction(f"T{n}", NOW, amount="-2.00") for n in range(0, 100, 6)]
     result = make_result(fetched)
 
     loaded: list[Transaction] = []
@@ -130,8 +130,9 @@ def test_store_result_loads_only_the_fetched_transactions(engine, user_id, make_
         amounts = {t.external_id: t.amount for t in session.scalars(select(Transaction))}
 
     assert len(loaded) == len(fetched)
-    assert all(amounts[f"T{n}"] == Decimal("-2.00") for n in range(0, 100, 3))
+    assert all(amounts[f"T{n}"] == Decimal("-2.00") for n in range(0, 100, 6))
     assert amounts["T1"] == Decimal("-1.50")
+    assert amounts["T3"] == Decimal("-1.50")  # same account, not fetched: left alone
 
 
 @pytest.mark.parametrize("extra", [0, 1])
