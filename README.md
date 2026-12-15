@@ -113,11 +113,14 @@ Provider servers must be reachable over HTTPS at a public internet address. A
 setup token or access URL pointing to a loopback, private (e.g. `192.168.x.x`),
 link-local or other non-public address is refused, including IPv6 addresses that
 embed one (IPv4-mapped, IPv4-compatible, 6to4, NAT64), which makes it harder to use
-a token to make the server request its own network. It isn't a complete defence:
-the host is resolved again when connecting, so a DNS server that answers
-differently the second time (DNS rebinding) can get past the check. If that
-matters for your deployment, also block outbound traffic to private networks at
-the network level.
+a token to make the server request its own network. The check is enforced when
+connecting: the host is resolved once, every address is checked, and the
+connection goes to one of those checked addresses (TLS still verifies the
+certificate for the original host name), so DNS rebinding can't swap in a private
+address. Environment proxy settings (`HTTP_PROXY` and friends) aren't used for
+provider requests, since a proxy would resolve the host itself. There is no
+setting to allow private addresses, so a SimpleFIN bridge on your own network
+isn't supported.
 
 ### Spending totals and preferences
 
@@ -280,7 +283,9 @@ The app applies new migrations on startup.
    server, call `transactions_core.network.ensure_public_url`. It rejects URLs
    that aren't HTTPS or whose host resolves to a loopback, private, link-local or
    otherwise non-public address, so a token can't plainly make the server request
-   its own network (DNS rebinding isn't covered; see above).
+   its own network. Build every `httpx.AsyncClient` used for provider requests on
+   `transactions_core.network.create_provider_transport()`, which connects only to
+   the addresses it checked, so DNS rebinding can't get past `ensure_public_url`.
 3. Follow the provider's specification fully. Map fields to the neutral models in
    `transactions_core.models`, and keep anything without an equivalent in `extra`.
 4. Register the class in `providers/registry.py`.

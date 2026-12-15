@@ -11,6 +11,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from transactions_core import PROVIDERS, FetchResult, ProviderError, Transaction, get_provider_class
+from transactions_core.network import create_provider_transport
 
 from . import config
 
@@ -31,7 +32,7 @@ def setup(
     """Connect to a provider, replacing any existing connection."""
 
     async def connect():
-        async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT, transport=create_provider_transport()) as client:
             return await get_provider_class(provider).connect(token, client)
 
     try:
@@ -117,7 +118,7 @@ def _fetch(days: int) -> FetchResult:
         _fail("Configuration error", e)
 
     async def fetch() -> FetchResult:
-        async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT, transport=create_provider_transport()) as client:
             provider = provider_class(provider_config.credentials, client)
             return await provider.fetch(datetime.now(UTC) - timedelta(days=days))
 
