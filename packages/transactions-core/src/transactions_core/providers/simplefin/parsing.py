@@ -18,6 +18,13 @@ INVALID_DATA_CODE = "client.invalid_data"
 _MALFORMED = (KeyError, TypeError, ValueError, ArithmeticError, OSError)
 """What parsing a record that violates the protocol can raise."""
 
+MAX_AMOUNT_EXPONENT = 24
+"""Amounts of 1e25 or more are rejected; no real balance is that large."""
+
+MIN_TIMESTAMP = -2208988800  # 1900-01-01
+MAX_TIMESTAMP = 32503680000  # 3000-01-01
+"""Timestamps outside 1900-3000 are rejected, keeping local-time conversion in range."""
+
 
 def parse_account_set(payload: Any) -> FetchResult:
     if not isinstance(payload, dict):
@@ -109,8 +116,10 @@ def _parse_connection(raw: dict[str, Any]) -> Connection:
     )
 
 
-def _parse_v1_organization(raw: dict[str, Any]) -> Connection:
+def _parse_v1_organization(raw: Any) -> Connection:
     """Build a connection from a v1 Organization, where only ``sfin-url`` is required."""
+    if not isinstance(raw, dict):
+        raise TypeError("org is not an object")
     org_id = _optional_str(raw.get("id")) or _optional_str(raw.get("domain")) or str(raw["sfin-url"])
     return Connection(
         id=org_id,
@@ -156,11 +165,18 @@ def _decimal(value: Any) -> Decimal:
     amount = Decimal(str(value))
     if not amount.is_finite():
         raise ValueError(f"Non-finite amount: {value!r}")
+    if amount.adjusted() > MAX_AMOUNT_EXPONENT:
+        # "1e999999999" is a valid Decimal that renders as a gigabyte of digits.
+        raise ValueError("Amount out of range")
     return amount
 
 
 def _timestamp(value: Any) -> datetime:
-    return datetime.fromtimestamp(int(value), UTC)
+    seconds = int(value)
+    if not MIN_TIMESTAMP <= seconds <= MAX_TIMESTAMP:
+        # Beyond this, converting to a local time zone can overflow when pages render.
+        raise ValueError("Timestamp out of range")
+    return datetime.fromtimestamp(seconds, UTC)
 
 
 def _optional[T](value: Any, parse: Callable[[Any], T]) -> T | None:
