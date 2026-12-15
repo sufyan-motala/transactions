@@ -24,4 +24,4 @@ def test_oversized_id_is_not_a_server_error(client, csrf, register, method, path
         if method == "post"
         else client.get(path)
     )
-    assert response.status_code in (404, 422)
+    assert response.status_code == 422
