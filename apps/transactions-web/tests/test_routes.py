@@ -227,7 +227,7 @@ def test_infinite_scroll_pages_through_transactions(
     assert payees == [f"Payee {i:03}" for i in range(count)]
     assert "/transactions?before=" not in second_page
     # The second page continues the same month without repeating its header.
-    assert "<h3" not in second_page
+    assert "<h2" not in second_page
 
 
 def test_infinite_scroll_accepts_links_without_the_cursor_time(
@@ -245,7 +245,7 @@ def test_infinite_scroll_accepts_links_without_the_cursor_time(
     second_page = client.get(next_page_url).text
 
     assert re.findall(r"Payee \d{3}", second_page) == [f"Payee {i:03}" for i in range(PAGE_SIZE, count)]
-    assert "<h3" not in second_page
+    assert "<h2" not in second_page
 
 
 def test_infinite_scroll_continues_after_sync_removes_the_last_loaded_row(
@@ -271,7 +271,7 @@ def test_infinite_scroll_continues_after_sync_removes_the_last_loaded_row(
     second_page = client.get(next_page_url).text
 
     assert re.findall(r"Payee \d{3}", second_page) == [f"Payee {i:03}" for i in range(PAGE_SIZE, count)]
-    assert "<h3" not in second_page
+    assert "<h2" not in second_page
 
 
 def test_users_only_see_their_own_data(client, csrf, register, fake_provider, make_result, make_transaction):

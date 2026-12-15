@@ -14,13 +14,13 @@
 </style>
 <script src="/static/months.js" defer></script>
 
-<header class="sticky top-0 z-50 bg-black/80 backdrop-blur-md border-b border-white/10 px-6 py-5 flex justify-between items-center w-full">
-  <div>
+<header class="sticky top-0 z-50 bg-black/80 backdrop-blur-md border-b border-white/10 px-4 sm:px-6 py-5 flex justify-between items-center w-full">
+  <div class="min-w-0">
     <h1 class="text-3xl font-bold tracking-tight text-white">Transactions</h1>
     {% include "partials/sync_status.html" %}
   </div>
 
-  <div class="flex items-center gap-3">
+  <div class="flex items-center gap-1 sm:gap-3 shrink-0">
     {% if sync_status.has_links %}
     <button
       id="sync-btn"
@@ -29,14 +29,14 @@
       hx-indicator="this"
       hx-disabled-elt="this"
       aria-label="Sync now"
-      class="text-gray-400 hover:text-white transition-colors p-2 rounded-full hover:bg-white/10 relative"
+      class="text-gray-400 hover:text-white transition-colors min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-full hover:bg-white/10 relative focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
     >
       {{ ui.refresh("icon-normal w-[22px] h-[22px]") }}
       {{ ui.spinner("icon-spinner w-[22px] h-[22px]") }}
     </button>
     {% endif %}
 
-    <a href="/settings" aria-label="Settings" class="text-gray-400 hover:text-white transition-colors p-2 rounded-full hover:bg-white/10">
+    <a href="/settings" aria-label="Settings" class="text-gray-400 hover:text-white transition-colors min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-full hover:bg-white/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-white">
       {{ ui.cog("w-[22px] h-[22px]") }}
     </a>
   </div>
