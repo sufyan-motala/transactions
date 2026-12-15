@@ -12,6 +12,8 @@ from .network import IPNetwork, parse_trusted_proxies
 
 APP_NAME = "transactions-web"
 MIN_SECRET_KEY_LENGTH = 32
+PLACEHOLDER_SECRET_KEYS = frozenset({"replace_with_at_least_32_random_characters"})
+"""Example values from the README. They are public and long enough, so they must be refused."""
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +51,7 @@ class Settings:
                 "DEMO_MODE is on and SECRET_KEY is not set, so a random key is used. "
                 "Every visitor's demo session resets when the app restarts."
             )
-        if len(secret_key) < MIN_SECRET_KEY_LENGTH:
+        if len(secret_key) < MIN_SECRET_KEY_LENGTH or secret_key in PLACEHOLDER_SECRET_KEYS:
             raise ConfigError(
                 f"SECRET_KEY must be set to at least {MIN_SECRET_KEY_LENGTH} random characters, "
                 "e.g. the output of `openssl rand -hex 32`."

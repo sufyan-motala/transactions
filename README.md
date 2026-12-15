@@ -58,7 +58,7 @@ automatically when the container starts.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SECRET_KEY` | *(required)* | At least 32 random characters. |
+| `SECRET_KEY` | *(required)* | At least 32 random characters. The example value from this README is refused. |
 | `TZ` | `UTC` | [Time zone](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) used to display dates and group transactions by month. |
 | `SYNC_INTERVAL_MINUTES` | `360` | How often connections are synced in the background. `0` disables background sync. |
 | `SYNC_COOLDOWN_MINUTES` | `15` | Minimum time between syncs of a connection, including manual syncs. Protects provider rate limits. |

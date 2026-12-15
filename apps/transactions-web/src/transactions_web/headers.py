@@ -14,6 +14,8 @@ SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "same-origin",
+    # The app uses none of these; keep a compromised CDN script from asking for them.
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
     "Content-Security-Policy": "; ".join(
         (
             # No inline scripts or handlers: only this site's files and the exact

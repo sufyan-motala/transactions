@@ -4,10 +4,12 @@ import re
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 import transactions_web
 from transactions_web.app import create_app
+from transactions_web.config import ConfigError, Settings
 from transactions_web.headers import CDN_SCRIPTS, SECURITY_HEADERS
 
 
@@ -95,3 +97,18 @@ def test_rendered_pages_have_no_inline_scripts(client, register):
     for url in ("/", "/settings"):
         for tag in _script_tags(client.get(url).text):
             assert "src=" in tag, url
+
+
+def test_permissions_policy_disables_unused_browser_features(client):
+    policy = client.get("/login").headers["Permissions-Policy"]
+
+    for feature in ("camera", "microphone", "geolocation", "payment"):
+        assert f"{feature}=()" in policy
+
+
+def test_documented_placeholder_secret_key_is_rejected(monkeypatch):
+    # The README's example .env value must not work if copied unchanged: it is public.
+    monkeypatch.setenv("SECRET_KEY", "replace_with_at_least_32_random_characters")
+
+    with pytest.raises(ConfigError, match="SECRET_KEY"):
+        Settings.from_env()
