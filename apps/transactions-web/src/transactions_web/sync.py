@@ -8,6 +8,7 @@ are deleted, since they have either posted under a new id or been dropped.
 import asyncio
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
@@ -33,6 +34,11 @@ BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 LOOKUP_BATCH = 500
 """Transaction ids per lookup query, well under SQLite's limit on bound parameters."""
 UNEXPECTED_ERROR = "An unexpected error occurred while syncing."
+FETCH_TIMEOUT = timedelta(minutes=5)
+"""Longest a provider may take to fetch one link, retries included, so a hung provider can't hold the link's lock."""
+TIMEOUT_ERROR = "The provider took too long to respond. It will be tried again at the next sync."
+MAX_ISSUE_LENGTH = 300
+"""Provider-reported issues are untrusted; longer ones are cut short before being stored."""
 
 
 class SyncService:
@@ -103,10 +109,16 @@ class SyncService:
 
             result: FetchResult | None = None
             error: str | None = None
+            secrets: list[str] = []
             try:
-                result = await self._fetch(provider_name, encrypted_credentials, start, now)
+                credentials = json.loads(self._encryptor.decrypt(encrypted_credentials))
+                secrets = _secrets(credentials)
+                async with asyncio.timeout(FETCH_TIMEOUT.total_seconds()):
+                    result = await get_provider_class(provider_name)(credentials, self._client).fetch(start, now)
+            except TimeoutError:
+                error = TIMEOUT_ERROR
             except ProviderError as e:
-                error = str(e)
+                error = redact(str(e), secrets)
             except DecryptionError:
                 error = "Stored credentials could not be decrypted; SECRET_KEY may have changed. Reconnect."
             except Exception:
@@ -125,7 +137,9 @@ class SyncService:
                     else:
                         link.last_synced_at = now
                         link.last_sync_error = None
-                        link.sync_issues = [issue.message for issue in result.issues]
+                        link.sync_issues = [
+                            redact(issue.message, secrets)[:MAX_ISSUE_LENGTH] for issue in result.issues
+                        ]
                         session.commit()
                 if error is not None and (link := session.get(Link, link_id)):
                     link.last_sync_error = error
@@ -160,13 +174,6 @@ class SyncService:
                 logger.error("Could not save sync of link %s", link_id, exc_info=result)
         return any(result is True for result in results)
 
-    async def _fetch(
-        self, provider_name: str, encrypted_credentials: str, start: datetime, end: datetime
-    ) -> FetchResult:
-        credentials = json.loads(self._encryptor.decrypt(encrypted_credentials))
-        provider = get_provider_class(provider_name)(credentials, self._client)
-        return await provider.fetch(start, end)
-
 
 async def run_background_sync(service: SyncService, interval: timedelta) -> None:
     """Periodically sync links that are due. Runs until cancelled."""
@@ -176,6 +183,36 @@ async def run_background_sync(service: SyncService, interval: timedelta) -> None
         except Exception:
             logger.exception("Background sync failed")
         await asyncio.sleep(BACKGROUND_CHECK_PERIOD.total_seconds())
+
+
+def _secrets(credentials: object) -> list[str]:
+    """Every string worth masking in the stored credentials: each value, and the parts of URLs holding secrets."""
+    values = credentials.values() if isinstance(credentials, dict) else []
+    secrets: set[str] = set()
+    for value in values:
+        if not isinstance(value, str) or not value:
+            continue
+        secrets.add(value)
+        try:
+            url = httpx.URL(value)
+        except httpx.InvalidURL:
+            continue
+        secrets.update(part for part in (url.username, url.password) if part)
+    return sorted(secrets, key=len, reverse=True)
+
+
+_URL_USERINFO = re.compile(r"(?<=//)[^/\s@]+@")
+
+
+def redact(message: str, secrets: Sequence[str]) -> str:
+    """Mask credentials in text shown to the user.
+
+    Provider messages are meant to be free of credentials, but they can include text from a remote server, or an
+    exception that echoes a URL. Masks the stored secrets (longest first) and the user info of any URL.
+    """
+    for secret in secrets:
+        message = message.replace(secret, "***")
+    return _URL_USERINFO.sub("***@", message)
 
 
 def store_result(session: Session, link: Link, result: FetchResult, now: datetime) -> None:
