@@ -75,6 +75,15 @@ def register(
     username: Annotated[str, Form()],
     password: Annotated[str, Form()],
 ):
+    throttle: auth.RegisterThrottle = request.app.state.register_throttle
+    if not throttle.begin_attempt(client_ip(request, request.app.state.settings.trusted_proxies)):
+        minutes = int(throttle.window.total_seconds() // 60)
+        return render(
+            request,
+            "register.html",
+            {"error": f"Too many registration attempts. Try again in {minutes} minutes.", "username": username.strip()},
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        )
     username = username.strip()
     error = None
     if not username:

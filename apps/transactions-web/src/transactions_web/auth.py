@@ -208,6 +208,40 @@ class LoginThrottle:
             self.pairs.reset((username, client_key(ip)))
 
 
+class RegisterThrottle:
+    """Limits how many registrations one client can attempt in a window.
+
+    Every attempt counts, whether it creates an account or is rejected (taken
+    name, weak password), so a client can neither fill the database with
+    accounts nor probe which usernames exist. ``begin_attempt`` checks and
+    records in one step under a lock, so concurrent requests can't exceed the
+    limit. Clients are keyed with ``client_key`` like logins (IPv6 per /64).
+    Kept in memory, which is enough for the single process the app runs as.
+    """
+
+    max_tracked = 10_000
+    """Clients remembered at once, so a flood can't exhaust memory."""
+
+    def __init__(
+        self,
+        limit: int = 10,
+        window: timedelta = timedelta(hours=1),
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.window = window
+        self._lock = threading.Lock()
+        self.clients = FailureWindow[str](limit, window, clock, self.max_tracked, "registration IP")
+
+    def begin_attempt(self, ip: str) -> bool:
+        """Counts a registration attempt and returns True, or returns False if the client is over the limit."""
+        client = client_key(ip)
+        with self._lock:
+            if self.clients.is_blocked(client):
+                return False
+            self.clients.add(client)
+            return True
+
+
 def client_key(ip: str) -> str:
     """The IP itself, or its /64 network for IPv6."""
     try:
