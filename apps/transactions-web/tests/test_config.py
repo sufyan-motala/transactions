@@ -120,3 +120,19 @@ def test_empty_values_fall_back_to_defaults(monkeypatch):
     assert settings.sync_interval == timedelta(minutes=360)
     assert settings.secure_cookies is False
     assert settings.database_url.startswith("sqlite:///")
+
+
+def test_trusted_proxies(monkeypatch):
+    monkeypatch.setenv("TRUSTED_PROXIES", "192.0.2.0/24")
+    assert [str(p) for p in Settings.from_env().trusted_proxies] == ["192.0.2.0/24"]
+
+    monkeypatch.setenv("TRUSTED_PROXIES", "garbage")
+    with pytest.raises(ConfigError, match="TRUSTED_PROXIES"):
+        Settings.from_env()
+
+
+def test_demo_mode_makes_a_random_secret_key_when_none_is_set(monkeypatch):
+    monkeypatch.setenv("DEMO_MODE", "true")
+    monkeypatch.delenv("SECRET_KEY")
+
+    assert len(Settings.from_env().secret_key) >= 32
