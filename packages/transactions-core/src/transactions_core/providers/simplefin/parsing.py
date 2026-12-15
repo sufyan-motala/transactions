@@ -46,6 +46,8 @@ def parse_account_set(payload: Any) -> FetchResult:
     for raw_account in _records(payload, "accounts", "the accounts", issues):
         try:
             if "conn_id" in raw_account:
+                if raw_account["conn_id"] is None:
+                    raise TypeError("conn_id is null")
                 connection_id = str(raw_account["conn_id"])
             else:
                 connection = _parse_v1_organization(raw_account["org"])
