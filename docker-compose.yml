@@ -9,6 +9,14 @@ services:
     volumes:
       # Persist the database in a named volume
       - transaction_data:/data
+    # Hardening: the app writes only to /data (and /tmp) and needs no privileges.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     # SECRET_KEY and any optional settings (see README)
     env_file:
       - .env
