@@ -138,6 +138,10 @@ def create_provider_transport(inner: httpcore.AsyncNetworkBackend | None = None)
     environment, which is required: a proxy would resolve the host itself.
     """
     transport = httpx.AsyncHTTPTransport()
+    pool = getattr(transport, "_pool", None)
+    if not isinstance(pool, httpcore.AsyncConnectionPool) or not hasattr(pool, "_network_backend"):
+        # Fail closed: an httpx/httpcore upgrade that moves this must not silently drop the pin.
+        raise RuntimeError("Cannot install the public-only network backend: unsupported httpx/httpcore version.")
     # httpcore hands this backend to each connection it opens; httpx offers no public way to set it.
     transport._pool._network_backend = PublicOnlyBackend(inner)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
     return transport

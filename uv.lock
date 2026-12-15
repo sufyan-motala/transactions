@@ -1261,12 +1261,14 @@ version = "0.1.0"
 source = { editable = "packages/transactions-core" }
 dependencies = [
     { name = "cryptography" },
+    { name = "httpcore" },
     { name = "httpx" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=42.0.0" },
+    { name = "httpcore", specifier = ">=1.0" },
     { name = "httpx", specifier = ">=0.27.0" },
 ]
 

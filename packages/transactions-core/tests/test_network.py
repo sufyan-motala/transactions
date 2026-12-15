@@ -205,3 +205,9 @@ async def test_provider_transport_connects_to_the_resolved_address(dns):
             await client.get("https://bridge.example:8443/x")
 
     assert inner.connects == [("1.1.1.1", 8443)]
+
+
+def test_default_transport_installs_the_public_only_backend():
+    transport = create_provider_transport()
+
+    assert isinstance(transport._pool._network_backend, PublicOnlyBackend)  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
