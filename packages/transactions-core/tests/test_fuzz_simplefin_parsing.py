@@ -177,6 +177,16 @@ def test_edge_timestamps_parse_to_utc(stamp, expected):
     assert [t.posted_at for t in result.transactions] == [expected]
 
 
+@pytest.mark.parametrize("org", ["bank", 5, None, [], ["sfin-url"]])
+def test_non_object_v1_org_skips_only_that_account(org):
+    legacy = _account(id="BAD", org=org)
+    del legacy["conn_id"]
+    good = _account(id="GOOD")
+    result = parse_account_set({"accounts": [legacy, good], "connections": []})
+    assert [a.id for a in result.accounts] == ["GOOD"]
+    assert [i.code for i in result.issues] == [INVALID_DATA_CODE]
+
+
 def test_zero_posted_means_pending():
     [transaction] = parse_account_set(_payload([_account(transactions=[_transaction(posted=0)])])).transactions
     assert transaction.pending and transaction.posted_at is None
