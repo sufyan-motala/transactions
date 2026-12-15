@@ -59,8 +59,8 @@ def flash_error(request: Request, message: str) -> None:
 def format_money(amount: Decimal, currency: str) -> str:
     sign = "-" if amount < 0 else ""
     if symbol := CURRENCY_SYMBOLS.get(currency):
-        return f"{sign}{symbol}{abs(amount):,.2f}"
-    return f"{sign}{abs(amount):,.2f} {currency}"
+        return f"{sign}{symbol}{amount.copy_abs():,.2f}"
+    return f"{sign}{amount.copy_abs():,.2f} {currency}"
 
 
 def format_totals(totals: Totals) -> str:
