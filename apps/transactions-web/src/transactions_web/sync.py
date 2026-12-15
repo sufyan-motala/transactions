@@ -30,6 +30,8 @@ OVERLAP = timedelta(days=14)
 """How far before the last successful sync to re-fetch, to pick up late-posting and amended transactions."""
 BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 """How often the background task looks for links that are due a sync."""
+LOOKUP_BATCH = 500
+"""Transaction ids per lookup query, well under SQLite's limit on bound parameters."""
 UNEXPECTED_ERROR = "An unexpected error occurred while syncing."
 
 
@@ -249,10 +251,15 @@ def _upsert_transactions(
 ) -> dict[int, set[str]]:
     """Returns the external ids fetched, keyed by account row id."""
     account_ids = [account.id for account in accounts.values()]
-    existing = {
-        (row.account_id, row.external_id): row
-        for row in session.scalars(select(Transaction).where(Transaction.account_id.in_(account_ids)))
-    }
+    # Only the rows being refreshed are loaded, not the account's whole history.
+    fetched_ids = list({transaction.id for transaction in fetched})
+    existing: dict[tuple[int, str], Transaction] = {}
+    for start in range(0, len(fetched_ids), LOOKUP_BATCH):
+        batch = fetched_ids[start : start + LOOKUP_BATCH]
+        for row in session.scalars(
+            select(Transaction).where(Transaction.account_id.in_(account_ids), Transaction.external_id.in_(batch))
+        ):
+            existing[(row.account_id, row.external_id)] = row
     seen: dict[int, set[str]] = {account_id: set() for account_id in account_ids}
 
     for transaction in fetched:
