@@ -34,7 +34,7 @@
       </div>
       <div class="flex flex-col gap-1 min-w-0">
         <div class="flex items-center flex-wrap gap-x-2 gap-y-1">
-          <span class="text-lg font-bold tracking-tight break-all {{ 'text-green-400' if txn.amount > 0 else 'text-white' }}">
+          <span class="text-lg font-bold tracking-tight break-words {{ 'text-green-400' if txn.amount > 0 else 'text-white' }}">
             {% if txn.amount > 0 %}<span class="sr-only">Received </span>{% elif txn.amount < 0 %}<span class="sr-only">Spent </span>{% endif %}
             {{ txn.amount | abs | money(row.account.currency) }}
           </span>
@@ -42,7 +42,7 @@
           <span class="text-[10px] uppercase tracking-wider font-bold text-amber-400 bg-amber-400/10 border border-amber-400/20 rounded px-1.5 py-0.5">Pending<span class="sr-only"> transaction</span></span>
           {% endif %}
         </div>
-        <div class="text-sm font-medium text-gray-300 line-clamp-2 break-words">{{ txn.display_name }}</div>
+        <div class="text-sm font-medium text-gray-300 truncate">{{ txn.display_name }}</div>
         <div class="text-xs text-gray-400 font-medium truncate" title="{{ row.account.name }} · {{ row.connection.name }}">{{ row.account.name }} · {{ row.connection.name }}</div>
       </div>
     </div>

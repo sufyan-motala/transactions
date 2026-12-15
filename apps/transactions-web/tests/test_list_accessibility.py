@@ -48,7 +48,7 @@ def test_amounts_state_direction_and_pending_for_screen_readers(page):
 def test_decorative_icons_are_hidden_and_long_text_is_contained(page):
     assert 'shrink-0 border border-white/5" aria-hidden="true"' in page
     assert 'title="Chequing · Big Bank"' in page
-    assert "line-clamp-2 break-words" in page
+    assert "line-clamp" not in page and "break-all" not in page
     assert "truncate" in page
 
 
@@ -87,3 +87,18 @@ def test_more_partial_keeps_structure_and_announces_loading(
     assert second.count("<time datetime=") == 5
     assert 'aria-label="December 2026 transactions"' in second
     assert "Loading more transactions" not in second
+
+
+def test_time_element_uses_local_day_across_utc_boundary(
+    client, csrf, register, fake_provider, make_result, make_transaction
+):
+    """02:00Z on Dec 1 is still Nov 30 in the test timezone (America/Toronto)."""
+    register()
+    fake_provider.result = make_result(
+        [make_transaction("TZ", datetime(2026, 12, 1, 2, tzinfo=UTC), "-1.00", payee="Late")]
+    )
+    client.post("/connect/fake", data={"token": "token", "csrf_token": csrf()})
+    page = client.get("/").text
+    assert re.findall(r'<time datetime="([\d-]+)"', page) == ["2026-11-30"]
+    assert '<li data-month-row="November 2026"' in page
+    assert 'data-month-row="December 2026"' not in page
