@@ -83,6 +83,41 @@ def test_transaction_page_pages_through_all_rows(engine, user_id):
     assert seen == [f"T{n}" for n in range(queries.PAGE_SIZE * 2 + 5)]
 
 
+def test_later_pages_use_the_date_index_without_sorting(engine, user_id):
+    """An OR of two comparisons made SQLite union two index scans and sort them (155ms at 50k rows)."""
+    _seed(engine, user_id, 30)
+    statements: list[tuple[str, tuple]] = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append((statement, parameters))
+
+    with Session(engine) as session:
+        queries.transaction_page(session, session.scalars(select(User)).one(), queries.Cursor(NOW, 10))
+    event.remove(engine, "before_cursor_execute", capture)
+
+    [(statement, parameters)] = [s for s in statements if "FROM transactions" in s[0]]
+    with engine.connect() as connection:
+        plan = " | ".join(row[3] for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters))
+    assert "TEMP B-TREE" not in plan, plan
+    # The planner only picks the bad plan on large tables, so also pin the statement's shape.
+    assert " OR " not in statement, statement
+
+
+def test_paging_breaks_ties_in_occurred_at_by_id(engine, user_id):
+    _seed(engine, user_id, queries.PAGE_SIZE + 10)
+    with Session(engine) as session:
+        for transaction in session.scalars(select(Transaction)):
+            transaction.occurred_at = NOW
+        session.commit()
+        user = session.scalars(select(User)).one()
+        first = queries.transaction_page(session, user)
+        second = queries.transaction_page(session, user, first.next_cursor)
+    ids = [row.transaction.id for row in first.rows + second.rows]
+    assert ids == sorted(ids, reverse=True)
+    assert len(set(ids)) == queries.PAGE_SIZE + 10
+
+
 def test_dashboard_totals_the_current_month_once(client, register, monkeypatch, engine):
     register()
     with Session(engine) as session:

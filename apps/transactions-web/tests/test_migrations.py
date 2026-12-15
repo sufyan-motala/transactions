@@ -1,3 +1,5 @@
+from alembic.autogenerate import compare_metadata
+from alembic.migration import MigrationContext
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -50,4 +52,14 @@ def test_upgrading_adds_session_version_to_existing_users(tmp_path):
     with Session(engine) as session:
         user = session.get_one(models.User, 1)
         assert (user.username, user.session_version) == ("a", 0)
+    engine.dispose()
+
+
+def test_migrations_produce_the_schema_the_models_declare(tmp_path):
+    """Fails when a model change (e.g. a new index) has no migration."""
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'schema.db'}")
+    run_migrations(engine)
+    with engine.connect() as connection:
+        diff = compare_metadata(MigrationContext.configure(connection), models.Base.metadata)
+    assert diff == []
     engine.dispose()

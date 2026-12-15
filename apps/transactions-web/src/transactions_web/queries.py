@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Float, Select, and_, cast, or_, select
+from sqlalchemy import Float, Select, cast, select, tuple_
 from sqlalchemy.orm import Session
 
 from transactions_core import PROVIDERS
@@ -90,12 +90,7 @@ def transaction_page(session: Session, user: User, before: Cursor | None = None)
     if not user.show_money_in:
         statement = statement.where(_not_money_in)
     if before is not None:
-        statement = statement.where(
-            or_(
-                Transaction.occurred_at < before.occurred_at,
-                and_(Transaction.occurred_at == before.occurred_at, Transaction.id < before.id),
-            )
-        )
+        statement = statement.where(tuple_(Transaction.occurred_at, Transaction.id) < (before.occurred_at, before.id))
 
     rows = [TransactionRow(*row) for row in session.execute(statement)]
     has_more = len(rows) > PAGE_SIZE
