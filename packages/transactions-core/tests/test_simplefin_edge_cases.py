@@ -324,3 +324,31 @@ async def test_fetch_transport_error_does_not_leak_credentials(client):
             await provider.fetch(START)
     assert "s3cret" not in str(excinfo.value)
     assert "s3cret" not in repr(excinfo.value.__cause__)
+
+
+async def test_claim_transport_error_is_unavailable(client):
+    with respx.mock() as router:
+        router.post("https://bridge.example/claim").mock(side_effect=httpx.ConnectError("down"))
+        with pytest.raises(ProviderUnavailableError, match="claim"):
+            await SimpleFinProvider.connect(_token("https://bridge.example/claim"), client)
+
+
+@pytest.mark.parametrize("status", [404, 500, 503])
+async def test_claim_server_errors_are_unavailable_and_report_status(status, client):
+    with respx.mock() as router:
+        router.post("https://bridge.example/claim").respond(status)
+        with pytest.raises(ProviderUnavailableError, match=str(status)):
+            await SimpleFinProvider.connect(_token("https://bridge.example/claim"), client)
+
+
+async def test_claim_403_means_token_already_claimed(client):
+    with respx.mock() as router:
+        router.post("https://bridge.example/claim").respond(403)
+        with pytest.raises(InvalidSetupTokenError, match="already claimed"):
+            await SimpleFinProvider.connect(_token("https://bridge.example/claim"), client)
+
+
+async def test_unparseable_stored_access_url_is_authentication_error(client):
+    with pytest.raises(AuthenticationError) as excinfo:
+        await SimpleFinProvider({"access_url": "https://u:p@[::1/x"}, client).fetch(START)
+    assert "u:p" not in str(excinfo.value)
