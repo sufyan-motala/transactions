@@ -128,11 +128,11 @@ def test_non_object_records_are_skipped_with_issues(junk):
     assert len(result.issues) == 3
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: a null conn_id becomes the connection id 'None', matching no connection")
 def test_account_with_null_conn_id_is_not_attached_to_a_phantom_connection():
     result = parse_account_set({"accounts": [_account(conn_id=None)]})
 
-    assert all(a.connection_id != "None" for a in result.accounts)
+    assert result.accounts == []
+    assert [i.code for i in result.issues] == [INVALID_DATA_CODE]
 
 
 def test_v1_organization_falls_back_to_sfin_url_for_identity():
