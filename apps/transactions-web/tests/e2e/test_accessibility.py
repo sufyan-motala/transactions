@@ -83,6 +83,15 @@ def _without_dimmed_contrast(page: Page, violations: list[dict[str, Any]]) -> li
 def assert_accessible(page: Page, name: str) -> None:
     """Runs axe on the current page and fails on serious or critical WCAG A/AA violations."""
     page.wait_for_load_state("networkidle")
+    # Contrast is measured on what is painted, so wait out hover states, htmx swaps and
+    # finite CSS transitions (a swapped-in form fades in) rather than scanning mid-fade;
+    # endless ones such as spinners never settle.
+    page.mouse.move(0, 0)
+    page.wait_for_function(
+        "() => !document.querySelector('.htmx-request, .htmx-settling, .htmx-swapping, .htmx-added')"
+        " && document.getAnimations().every(animation =>"
+        "   animation.playState !== 'running' || animation.effect?.getTiming().iterations === Infinity)"
+    )
     results = AXE.run(page, options={"runOnly": {"type": "tag", "values": WCAG_TAGS}, "resultTypes": ["violations"]})
     violations = _without_dimmed_contrast(page, results.response["violations"])
     if violations:
