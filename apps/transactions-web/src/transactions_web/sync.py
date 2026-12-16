@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from transactions_core import FetchResult, ProviderError, get_provider_class
 from transactions_core import models as core
+from transactions_core.providers.simplefin.provider import PARTIAL_FETCH_CODE
 from transactions_core.security import DecryptionError, Encryptor
 
 from .db import utcnow
@@ -39,6 +40,8 @@ FETCH_TIMEOUT = timedelta(minutes=5)
 TIMEOUT_ERROR = "The provider took too long to respond. It will be tried again at the next sync."
 MAX_ISSUE_LENGTH = 300
 """Provider-reported issues are untrusted; longer ones are cut short before being stored."""
+MAX_ERROR_LENGTH = 500
+"""Provider error text is untrusted too; longer ones are cut short before being stored in ``last_sync_error``."""
 
 
 class SyncService:
@@ -118,7 +121,7 @@ class SyncService:
             except TimeoutError:
                 error = TIMEOUT_ERROR
             except ProviderError as e:
-                error = redact(str(e), secrets)
+                error = redact(str(e), secrets)[:MAX_ERROR_LENGTH]
             except DecryptionError:
                 error = "Stored credentials could not be decrypted; SECRET_KEY may have changed. Reconnect."
             except Exception:
@@ -135,7 +138,10 @@ class SyncService:
                         session.rollback()
                         error = UNEXPECTED_ERROR
                     else:
-                        link.last_synced_at = now
+                        # An older window that failed is only refetched if the next sync starts before it, so
+                        # leave the watermark where it was until a sync gets the full history.
+                        if not any(issue.code == PARTIAL_FETCH_CODE for issue in result.issues):
+                            link.last_synced_at = now
                         link.last_sync_error = None
                         link.sync_issues = [
                             redact(issue.message, secrets)[:MAX_ISSUE_LENGTH] for issue in result.issues

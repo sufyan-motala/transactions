@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from transactions_core import AuthenticationError, FetchIssue, FetchResult, ProviderUnavailableError
+from transactions_core.providers.simplefin.provider import PARTIAL_FETCH_CODE
 from transactions_web import sync as sync_module
 from transactions_web.models import Account, Connection, Link, Transaction
 from transactions_web.sync import INITIAL_HISTORY, OVERLAP
@@ -595,3 +596,56 @@ def _snapshot(engine):
                 for t in session.scalars(select(Transaction).order_by(Transaction.id))
             ],
         )
+
+
+async def test_partial_history_does_not_advance_last_synced_at(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    gap = FetchIssue(PARTIAL_FETCH_CODE, "Older transactions were not fetched: boom")
+    fake_provider.result = make_result([make_transaction("T1", NOW - timedelta(days=1))], [gap])
+
+    await sync_service.connect(user_id, "fake", "token")
+
+    link = _link(engine)
+    assert link.last_synced_at is None  # The first sync's failed older window is retried in full.
+    assert link.sync_issues == [gap.message]
+    assert set(_transactions(engine)) == {"T1"}
+
+    later = NOW + timedelta(hours=1)
+    frozen_now.value = later
+    fake_provider.result = make_result([make_transaction("T1", NOW - timedelta(days=1))])
+    await sync_service.sync_link(link.id)
+
+    assert fake_provider.fetch_starts[-1] == later - INITIAL_HISTORY
+    link = _link(engine)
+    assert link.last_synced_at == later
+    assert link.sync_issues == []
+
+
+async def test_partial_history_keeps_existing_watermark(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result
+):
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+    frozen_now.value = NOW + timedelta(hours=1)
+    fake_provider.result = make_result([], [FetchIssue(PARTIAL_FETCH_CODE, "gap")])
+    await sync_service.sync_link(link_id)
+    assert _link(engine).last_synced_at == NOW
+
+    frozen_now.value = NOW + timedelta(hours=2)
+    fake_provider.result = make_result([])
+    await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts[-1] == NOW - OVERLAP
+    assert _link(engine).last_synced_at == NOW + timedelta(hours=2)
+
+
+async def test_long_provider_error_is_capped(sync_service, engine, user_id, fake_provider, frozen_now):
+    await sync_service.connect(user_id, "fake", "token")
+    frozen_now.value = NOW + timedelta(hours=1)
+    fake_provider.result = ProviderUnavailableError("down " + "x" * 5000)
+
+    await sync_service.sync_link(_link(engine).id)
+
+    error = _link(engine).last_sync_error
+    assert error is not None and error.startswith("down ")
+    assert len(error) == sync_module.MAX_ERROR_LENGTH
