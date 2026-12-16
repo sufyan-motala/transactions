@@ -21,13 +21,19 @@ dev = [
     "httpx2>=2.18.1",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
+    "pytest-playwright>=0.7.0",
     "respx>=0.23.1",
     "ruff>=0.17.3",
 ]
 
 [tool.pytest.ini_options]
-addopts = ["--import-mode=importlib"]
+# Browser (e2e) and live-network tests are opt-in: `uv run pytest -m e2e`, `uv run pytest -m live`.
+addopts = ["--import-mode=importlib", "-m", "not e2e and not live"]
 testpaths = ["packages", "apps"]
+markers = [
+    "e2e: drives a real browser against a running server (needs `uv run playwright install chromium`)",
+    "live: calls a real provider over the network (SimpleFIN's public demo)",
+]
 
 [tool.ruff]
 line-length = 120

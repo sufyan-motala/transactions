@@ -42,9 +42,37 @@ jobs:
       - name: Test
         run: uv run pytest
 
+  e2e:
+    name: Browser tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2 (no major tags since v8)
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Install Chromium
+        run: uv run playwright install --with-deps chromium
+
+      - name: Browser tests
+        run: uv run pytest -m e2e --tracing retain-on-failure --output test-results
+
+      - name: Upload traces
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-traces
+          path: test-results
+
   publish:
     name: Build and Push Docker Image
-    needs: test
+    needs: [test, e2e]
     permissions:
       contents: read
     if: github.event_name != 'pull_request'
