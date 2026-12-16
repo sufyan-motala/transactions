@@ -1,0 +1,37 @@
+name: Live provider tests
+
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-provider-tests
+  cancel-in-progress: false
+
+jobs:
+  live:
+    name: SimpleFIN demo contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2 (no major tags since v8)
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Live tests
+        env:
+          SIMPLEFIN_DEMO_ACCESS_URL: ${{ secrets.SIMPLEFIN_DEMO_ACCESS_URL }}
+        run: uv run pytest -m live -rs
