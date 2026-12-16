@@ -309,6 +309,22 @@ uv run pyright               # type-check
 uv run pytest                # test
 ```
 
+Two opt-in test suites are left out of `uv run pytest`:
+
+- **Browser tests** drive the web app in Chromium. Install it once with
+  `uv run playwright install chromium`, then run `uv run pytest -m e2e`. CI runs
+  them on every push and pull request.
+- **Live tests** check the SimpleFIN provider against SimpleFIN Bridge's public
+  demo: `uv run pytest -m live`. Most of them need `SIMPLEFIN_DEMO_ACCESS_URL`
+  and are skipped without it. To get one, copy the demo setup token from the
+  [developer guide](https://beta-bridge.simplefin.org/info/developers) and claim
+  it as shown there (`curl -X POST` to the Base64-decoded token); a token can be
+  claimed only once, but the access URL it returns can be reused. Keep it out of
+  logs and commits, since it contains a password. The
+  [live workflow](.github/workflows/live.yml) runs them nightly and on demand,
+  reading the access URL from the repository secret of the same name. The suite
+  makes one accounts request per run; SimpleFIN Bridge allows about 24 a day.
+
 ### Changing the database schema
 
 Edit the models in `apps/transactions-web/src/transactions_web/models.py`, then
