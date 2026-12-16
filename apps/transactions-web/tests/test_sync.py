@@ -6,8 +6,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from transactions_core import AuthenticationError, FetchIssue, FetchResult, ProviderUnavailableError
-from transactions_core.providers.simplefin.provider import PARTIAL_FETCH_CODE
+from transactions_core import PARTIAL_FETCH_CODE, AuthenticationError, FetchIssue, FetchResult, ProviderUnavailableError
 from transactions_web import sync as sync_module
 from transactions_web.models import Account, Connection, Link, Transaction
 from transactions_web.sync import INITIAL_HISTORY, OVERLAP
@@ -607,7 +606,7 @@ async def test_partial_history_does_not_advance_last_synced_at(
     await sync_service.connect(user_id, "fake", "token")
 
     link = _link(engine)
-    assert link.last_synced_at is None  # The first sync's failed older window is retried in full.
+    assert link.last_synced_at is None  # Retried in full next time.
     assert link.sync_issues == [gap.message]
     assert set(_transactions(engine)) == {"T1"}
 
@@ -649,3 +648,17 @@ async def test_long_provider_error_is_capped(sync_service, engine, user_id, fake
     error = _link(engine).last_sync_error
     assert error is not None and error.startswith("down ")
     assert len(error) == sync_module.MAX_ERROR_LENGTH
+
+
+async def test_catch_up_after_repeated_partial_fetches_is_bounded(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result
+):
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+    fake_provider.result = make_result([], [FetchIssue(PARTIAL_FETCH_CODE, "gap")])
+
+    frozen_now.value = NOW + timedelta(days=400)
+    fake_provider.result = make_result([])
+    await sync_service.sync_link(link_id)
+
+    assert fake_provider.fetch_starts[-1] == frozen_now.value - sync_module.MAX_CATCH_UP

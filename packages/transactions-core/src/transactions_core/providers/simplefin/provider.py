@@ -13,7 +13,7 @@ from ...errors import (
     ProviderError,
     ProviderUnavailableError,
 )
-from ...models import Account, Connection, FetchIssue, FetchResult, Transaction
+from ...models import PARTIAL_FETCH_CODE, Account, Connection, FetchIssue, FetchResult, Transaction
 from ...network import ensure_public_url
 from ..base import Credentials, Provider
 from .parsing import parse_account_set
@@ -25,8 +25,6 @@ RETRY_DELAYS = (2.0, 10.0)
 """Seconds to wait before each retry of a request that failed transiently, so at most ``len + 1`` attempts."""
 MAX_RETRY_AFTER = 30.0
 """Longest ``Retry-After`` honoured; a server asking for more is not retried, so a sync never stalls on it."""
-PARTIAL_FETCH_CODE = "client.incomplete_history"
-"""Issue code for older windows that could not be fetched while newer ones were."""
 
 _sleep = asyncio.sleep
 """Indirection so tests can run retries without waiting."""

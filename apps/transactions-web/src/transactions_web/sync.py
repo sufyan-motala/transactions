@@ -17,9 +17,8 @@ import httpx
 from sqlalchemy import Engine, delete, or_, select
 from sqlalchemy.orm import Session
 
-from transactions_core import FetchResult, ProviderError, get_provider_class
+from transactions_core import PARTIAL_FETCH_CODE, FetchResult, ProviderError, get_provider_class
 from transactions_core import models as core
-from transactions_core.providers.simplefin.provider import PARTIAL_FETCH_CODE
 from transactions_core.security import DecryptionError, Encryptor
 
 from .db import utcnow
@@ -30,6 +29,8 @@ logger = logging.getLogger(__name__)
 INITIAL_HISTORY = timedelta(days=90)
 OVERLAP = timedelta(days=14)
 """How far before the last successful sync to re-fetch, to pick up late-posting and amended transactions."""
+MAX_CATCH_UP = INITIAL_HISTORY * 3
+"""Furthest back a sync reaches while an older window keeps failing, so each retry adds bounded requests."""
 BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 """How often the background task looks for links that are due a sync."""
 LOOKUP_BATCH = 500
@@ -106,7 +107,11 @@ class SyncService:
 
                 # Committed before fetching, so the attempt counts towards the cooldown even if storing fails.
                 link.last_sync_attempt_at = now
-                start = link.last_synced_at - OVERLAP if link.last_synced_at else now - INITIAL_HISTORY
+                start = (
+                    max(link.last_synced_at - OVERLAP, now - MAX_CATCH_UP)
+                    if link.last_synced_at
+                    else now - INITIAL_HISTORY
+                )
                 provider_name, encrypted_credentials = link.provider, link.encrypted_credentials
                 session.commit()
 
