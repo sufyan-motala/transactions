@@ -53,7 +53,14 @@ services:
       # No background sync: sandboxes only live 24 hours, and the Sync button
       # still refreshes one on demand.
       SYNC_INTERVAL_MINUTES: "0"
+    # Hardening: the app writes only to /data and /tmp and needs no privileges.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     tmpfs:
+      - /tmp
       # The image keeps its data in /data, owned by its app user (uid 1000).
       - /data:uid=1000,gid=1000,mode=0700,size=256m
 
