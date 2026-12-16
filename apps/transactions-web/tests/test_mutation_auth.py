@@ -35,6 +35,18 @@ def test_login_throttle_blocks_after_extra_recorded_failures():
     assert throttle.begin_attempt("alice", "203.0.113.9") is None
 
 
+def test_failure_window_forgets_old_failures_while_newer_ones_are_live():
+    now = [NOW]
+    window = auth.FailureWindow[str](limit=5, window=timedelta(minutes=15), clock=lambda: now[0], max_tracked=10)
+    window.add("key")
+    now[0] = NOW + timedelta(minutes=10)
+    window.add("key")
+
+    now[0] = NOW + timedelta(minutes=16)
+
+    assert window.count("key") == 1
+
+
 def _request(session_data: dict[str, Any]) -> Request:
     return cast(Request, SimpleNamespace(session=session_data))
 

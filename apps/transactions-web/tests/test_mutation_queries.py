@@ -215,6 +215,7 @@ def test_spending_range_includes_its_start_and_excludes_its_end(session):
     _add(session, account, "before", "-1", start - timedelta(microseconds=1))
     _add(session, account, "at-start", "-2", start)
     _add(session, account, "at-end", "-4", end)
+    _add(session, account, "after", "-8", end + timedelta(days=1))
     session.commit()
 
     totals = queries.spent_by_month(session, user.id, start, end, TORONTO)
