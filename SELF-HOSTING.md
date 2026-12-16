@@ -138,10 +138,12 @@ What the code does and doesn't do:
   not be stricter than this.
 
 Set these, replacing the address with your proxy's as seen by the app. Inside
-the container the app sees the peer address on the Docker network, typically the
-bridge gateway when the proxy runs on the host and connects to a published port,
-not `127.0.0.1`. Read the exact address from the `X-Forwarded-For` warning in the
-app's log (it names the peer), and put that in `TRUSTED_PROXIES`:
+the container the app sees the peer address on the Docker network: the bridge
+gateway (`172.17.0.1` on the default bridge, `172.x.0.1` on a Compose network)
+when the proxy runs on the host and connects to a published port, never
+`127.0.0.1`. Read the exact address from the `X-Forwarded-For` warning in the
+app's log (it names the peer; logged at most once an hour), and put that in
+`TRUSTED_PROXIES`. The example below is for a proxy container with a fixed address:
 
 ```ini
 SECURE_COOKIES=true
@@ -153,10 +155,14 @@ TRUSTED_PROXIES=172.18.0.2
 Proxy on the host, app published on `127.0.0.1:8000` (see [Ports](#ports)). The
 proxy connects to the published port, so the container sees the Docker bridge IP
 (commonly `172.17.0.1`), **not** `127.0.0.1`. Start with it empty, send one
-request, and copy the peer address from the `X-Forwarded-For` warning in the log:
+request, and copy the peer address from the `X-Forwarded-For` warning in the log
+(until set, all visitors share one IP for the login throttle, so do this briefly).
+The gateway is the host's address, so any process on the host can forge
+`X-Forwarded-For` once trusted:
 
 ```ini
-TRUSTED_PROXIES=172.17.0.1   # use the address from your warning
+# the address from your warning:
+TRUSTED_PROXIES=172.17.0.1
 ```
 
 `http2 on;` below needs nginx 1.25.1 or newer; on older versions write
@@ -191,7 +197,9 @@ transactions.example.com {
 Caddy sets `X-Forwarded-For` itself. If Caddy itself is behind another proxy,
 Caddy only keeps that proxy's header when told to trust it (`trusted_proxies` in
 Caddy's `servers` options); otherwise it replaces the header with its own
-peer, which is fine for the app as long as `TRUSTED_PROXIES` names Caddy.
+peer, which is fine for the app as long as `TRUSTED_PROXIES` names Caddy. A Caddy
+on the host reaches the container the same way as nginx does, so use the bridge
+IP from the warning (see [nginx](#nginx)).
 
 ### Proxy in Docker on the same network
 
