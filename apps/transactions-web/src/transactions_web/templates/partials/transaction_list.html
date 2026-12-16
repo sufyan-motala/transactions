@@ -7,47 +7,51 @@
 
 {% for month, rows in months %}
   {% if not (loop.first and month == previous_month) %}
-  <h3 class="sticky top-[73px] z-10 bg-black/95 border-b border-white/5 mb-2 mt-6 backdrop-blur">
+  <h2 class="sticky top-[73px] z-10 bg-black/95 border-b border-white/5 mb-2 mt-6 backdrop-blur">
     <button
       type="button"
       data-month-toggle="{{ month }}"
       aria-expanded="true"
-      class="w-full flex items-baseline justify-between gap-4 px-1 py-3 text-left hover:bg-white/[0.02] transition-colors"
+      class="w-full min-h-[44px] flex items-baseline justify-between gap-2 sm:gap-4 px-1 py-3 text-left hover:bg-white/[0.02] transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-white"
     >
-      <span class="flex items-center gap-2 pl-4 text-xs font-bold text-gray-500 uppercase tracking-widest">
-        {{ ui.chevron_down("month-chevron w-3.5 h-3.5 self-center transition-transform") }}
+      <span class="flex items-center gap-2 pl-2 sm:pl-4 text-xs font-bold text-gray-400 uppercase tracking-widest">
+        {{ ui.chevron_down("month-chevron w-3.5 h-3.5 self-center shrink-0 transition-transform") }}
         <span data-month-name>{{ month }}</span>
       </span>
-      <span class="text-xs font-medium text-gray-400 pr-4 text-right">{{ month_totals.get(month, {}) | money_totals }} spent</span>
+      <span class="text-xs font-medium text-gray-400 pr-2 sm:pr-4 text-right">{{ month_totals.get(month, {}) | money_totals }} spent</span>
     </button>
-  </h3>
+  </h2>
   {% endif %}
 
+  {# A list per month per page; `contents` keeps the rows laid out exactly as before. #}
+  <ul role="list" aria-label="{{ month }} transactions" class="contents list-none m-0 p-0">
   {% for row in rows %}
   {% set txn = row.transaction %}
-  <div data-month-row="{{ month }}" class="flex items-center justify-between p-5 border-b border-white/5 hover:bg-white/[0.02] transition-colors">
-    <div class="flex items-center gap-5 min-w-0">
-      <div class="w-12 h-12 rounded-full bg-white/5 flex items-center justify-center shrink-0 border border-white/5">
+  <li data-month-row="{{ month }}" class="flex items-center justify-between gap-3 p-3 sm:p-5 border-b border-white/5 hover:bg-white/[0.02] transition-colors">
+    <div class="flex items-center gap-3 sm:gap-5 min-w-0">
+      <div class="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-white/5 flex items-center justify-center shrink-0 border border-white/5" aria-hidden="true">
         {{ ui.bank("text-gray-400 w-6 h-6") }}
       </div>
       <div class="flex flex-col gap-1 min-w-0">
-        <div class="flex items-center gap-2">
-          <span class="text-lg font-bold tracking-tight {{ 'text-green-400' if txn.amount > 0 else 'text-white' }}">
+        <div class="flex items-center flex-wrap gap-x-2 gap-y-1">
+          <span class="text-lg font-bold tracking-tight break-words {{ 'text-green-400' if txn.amount > 0 else 'text-white' }}">
+            {% if txn.amount > 0 %}<span class="sr-only">Received </span>{% elif txn.amount < 0 %}<span class="sr-only">Spent </span>{% endif %}
             {{ txn.amount | abs | money(row.account.currency) }}
           </span>
           {% if txn.pending %}
-          <span class="text-[10px] uppercase tracking-wider font-bold text-amber-400 bg-amber-400/10 border border-amber-400/20 rounded px-1.5 py-0.5">Pending</span>
+          <span class="text-[10px] uppercase tracking-wider font-bold text-amber-400 bg-amber-400/10 border border-amber-400/20 rounded px-1.5 py-0.5">Pending<span class="sr-only"> transaction</span></span>
           {% endif %}
         </div>
         <div class="text-sm font-medium text-gray-300 truncate">{{ txn.display_name }}</div>
-        <div class="text-xs text-gray-500 font-medium truncate">{{ row.account.name }} · {{ row.connection.name }}</div>
+        <div class="text-xs text-gray-400 font-medium truncate" title="{{ row.account.name }} · {{ row.connection.name }}">{{ row.account.name }} · {{ row.connection.name }}</div>
       </div>
     </div>
-    <div class="text-xs font-medium text-gray-600 self-start mt-1.5 uppercase tracking-wide shrink-0 pl-4">
+    <time datetime="{{ txn.occurred_at | iso_day }}" class="text-xs font-medium text-gray-400 self-start mt-1.5 uppercase tracking-wide shrink-0 pl-2 sm:pl-4 text-right">
       {{ txn.occurred_at | day }}
-    </div>
-  </div>
+    </time>
+  </li>
   {% endfor %}
+  </ul>
 {% else %}
   {% if is_first_page %}
   <div class="flex flex-col items-center justify-center py-32 px-6 text-center">
@@ -55,11 +59,11 @@
       {{ ui.bank("text-gray-600 w-10 h-10") }}
     </div>
     {% if has_links %}
-    <h3 class="text-xl font-bold text-white mb-2">No transactions to show</h3>
-    <p class="text-sm text-gray-500">New transactions appear after each sync. Connections and accounts hidden in <a href="/settings" class="underline hover:text-white">Settings</a> are not shown.</p>
+    <h2 class="text-xl font-bold text-white mb-2">No transactions to show</h2>
+    <p class="text-sm text-gray-400">New transactions appear after each sync. Connections and accounts hidden in <a href="/settings" class="underline hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-white">Settings</a> are not shown.</p>
     {% else %}
-    <h3 class="text-xl font-bold text-white mb-6">No connections</h3>
-    <a href="/settings" class="bg-white hover:bg-gray-200 text-black px-8 py-3 rounded-xl font-bold transition-colors">Add Connection</a>
+    <h2 class="text-xl font-bold text-white mb-6">No connections</h2>
+    <a href="/settings" class="bg-white hover:bg-gray-200 text-black px-8 py-3 rounded-xl font-bold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white">Add Connection</a>
     {% endif %}
   </div>
   {% endif %}
@@ -67,7 +71,8 @@
 
 {% if next_cursor %}
 {# `intersect` rather than `revealed`: it also fires when collapsing a month brings the loader into view without scrolling. #}
-<div hx-get="/transactions?before={{ next_cursor.id }}&amp;at={{ next_cursor.occurred_at.isoformat() | urlencode }}" hx-trigger="intersect once" hx-swap="outerHTML" class="py-6 flex justify-center text-gray-500">
+<div hx-get="/transactions?before={{ next_cursor.id }}&amp;at={{ next_cursor.occurred_at.isoformat() | urlencode }}" hx-trigger="intersect once" hx-swap="outerHTML" class="py-6 flex justify-center text-gray-400" role="status">
+  <span class="sr-only">Loading more transactions</span>
   {{ ui.spinner("w-5 h-5") }}
 </div>
 {% endif %}

@@ -27,6 +27,7 @@ def create_templates(timezone: ZoneInfo) -> Jinja2Templates:
         money=format_money,
         money_totals=format_totals,
         day=partial(_format_local, timezone=timezone, pattern="%a, %b %d"),
+        iso_day=partial(_format_local, timezone=timezone, pattern="%Y-%m-%d"),
         timestamp=partial(_format_local, timezone=timezone, pattern="%b %d, %I:%M %p"),
     )
     return templates
