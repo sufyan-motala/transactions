@@ -1,7 +1,9 @@
 """Browser tests: a real uvicorn server per session, driven by Playwright.
 
 Run with ``uv run pytest -m e2e`` after ``uv run playwright install chromium``.
-Every test registers its own user, so tests share one server without sharing data.
+Every test registers its own user (or, in demo mode, gets its own sandbox), so tests
+share one server per mode without sharing data. All requests come from 127.0.0.1, so
+the per-IP registration, login and sandbox limits are reset before each test.
 """
 
 import socket
@@ -16,10 +18,13 @@ from zoneinfo import ZoneInfo
 
 import pytest
 import uvicorn
+from fastapi import FastAPI
 from playwright.sync_api import ConsoleMessage, Page
 
 from transactions_web.app import create_app
+from transactions_web.auth import LoginThrottle, RegisterThrottle
 from transactions_web.config import Settings
+from transactions_web.demo import GlobalRateLimit, Sandboxes, SandboxRateLimit
 
 SECRET_KEY = "e2e-secret-key-that-is-long-enough-for-tests"
 PASSWORD = "correct horse battery staple"
@@ -41,11 +46,13 @@ def _free_port() -> int:
 class LiveServer:
     url: str
     settings: Settings
+    app: FastAPI
 
 
 def _serve(settings: Settings) -> Iterator[LiveServer]:
     port = _free_port()
-    config = uvicorn.Config(create_app(settings), host="127.0.0.1", port=port, log_level="warning", proxy_headers=False)
+    app = create_app(settings)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", proxy_headers=False)
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -55,7 +62,7 @@ def _serve(settings: Settings) -> Iterator[LiveServer]:
             raise RuntimeError("e2e server did not start")
         time.sleep(0.05)
     try:
-        yield LiveServer(url=f"http://127.0.0.1:{port}", settings=settings)
+        yield LiveServer(url=f"http://127.0.0.1:{port}", settings=settings, app=app)
     finally:
         server.should_exit = True
         thread.join(timeout=10)
@@ -75,7 +82,7 @@ def _settings(path: Path, *, demo_mode: bool = False) -> Settings:
 
 @pytest.fixture(scope="session")
 def live_server(tmp_path_factory) -> Iterator[LiveServer]:
-    """The normal (multi-user) app. Demo Bank is connectable here and never touches the network."""
+    """The normal (multi-user) app. Only SimpleFIN is connectable here; Demo Bank needs ``demo_server``."""
     yield from _serve(_settings(tmp_path_factory.mktemp("live")))
 
 
@@ -83,6 +90,22 @@ def live_server(tmp_path_factory) -> Iterator[LiveServer]:
 def demo_server(tmp_path_factory) -> Iterator[LiveServer]:
     """The app with ``DEMO_MODE`` on: visitors get a sandbox without signing in."""
     yield from _serve(_settings(tmp_path_factory.mktemp("demo"), demo_mode=True))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rate_limits(request: pytest.FixtureRequest) -> None:
+    """Resets the per-IP limits of whichever servers the test uses (without starting the others)."""
+    for name in ("live_server", "demo_server"):
+        if name not in request.fixturenames:
+            continue
+        app = request.getfixturevalue(name).app
+        app.state.register_throttle = RegisterThrottle()
+        app.state.login_throttle = LoginThrottle()
+        sandboxes: Sandboxes | None = getattr(app.state, "demo", None)
+        if sandboxes is not None:
+            old, old_global = sandboxes.rate_limit, sandboxes.global_rate_limit
+            sandboxes.rate_limit = SandboxRateLimit(old.limit, old.window, old.clock)
+            sandboxes.global_rate_limit = GlobalRateLimit(old_global.limit, old_global.window, old_global.clock)
 
 
 @pytest.fixture(autouse=True)
