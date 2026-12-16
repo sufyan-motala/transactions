@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from .. import queries
 from ..auth import CsrfProtected, CurrentUser
-from ..dependencies import AppSettings, DbSession
+from ..dependencies import AppSettings, DbSession, RowId
 from ..models import Connection
 from ..preferences import PREFERENCES
 from ..templating import is_htmx, render
@@ -30,7 +30,7 @@ def settings_page(request: Request, user: CurrentUser, session: DbSession, setti
 
 
 @router.post("/links/{link_id}/delete", dependencies=[CsrfProtected])
-def disconnect(link_id: int, user: CurrentUser, session: DbSession):
+def disconnect(link_id: RowId, user: CurrentUser, session: DbSession):
     link = _owned(queries.owned_link(session, user.id, link_id))
     # Connections, accounts and transactions are removed by ON DELETE CASCADE.
     session.delete(link)
@@ -52,7 +52,7 @@ def set_preference(
 
 @router.post("/links/{link_id}/visibility", dependencies=[CsrfProtected])
 def set_link_visibility(
-    request: Request, link_id: int, hidden: Annotated[bool, Form()], user: CurrentUser, session: DbSession
+    request: Request, link_id: RowId, hidden: Annotated[bool, Form()], user: CurrentUser, session: DbSession
 ):
     link = _owned(queries.owned_link(session, user.id, link_id))
     link.hidden = hidden
@@ -61,7 +61,7 @@ def set_link_visibility(
 
 @router.post("/connections/{connection_id}/visibility", dependencies=[CsrfProtected])
 def set_connection_visibility(
-    request: Request, connection_id: int, hidden: Annotated[bool, Form()], user: CurrentUser, session: DbSession
+    request: Request, connection_id: RowId, hidden: Annotated[bool, Form()], user: CurrentUser, session: DbSession
 ):
     connection = _owned(queries.owned_connection(session, user.id, connection_id))
     connection.hidden = hidden
@@ -70,7 +70,7 @@ def set_connection_visibility(
 
 @router.post("/accounts/{account_id}/visibility", dependencies=[CsrfProtected])
 def set_account_visibility(
-    request: Request, account_id: int, hidden: Annotated[bool, Form()], user: CurrentUser, session: DbSession
+    request: Request, account_id: RowId, hidden: Annotated[bool, Form()], user: CurrentUser, session: DbSession
 ):
     account = _owned(queries.owned_account(session, user.id, account_id))
     account.hidden = hidden
@@ -85,7 +85,7 @@ def _owned[T](item: T | None) -> T:
     return item
 
 
-def _visibility_saved(request: Request, session: Session, user_id: int, link_id: int) -> Response:
+def _visibility_saved(request: Request, session: Session, user_id: int, link_id: RowId) -> Response:
     """Commit, then re-render the link's card, since its children's toggles may have changed too."""
     session.commit()
     if not is_htmx(request):
