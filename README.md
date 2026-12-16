@@ -54,6 +54,9 @@ for SimpleFIN, that means pasting a setup token.
 Data is stored in the `transaction_data` volume. Database migrations run
 automatically when the container starts.
 
+For reverse proxies, Cloudflare Tunnel, upgrades and troubleshooting, see
+[SELF-HOSTING.md](SELF-HOSTING.md). Backups: [Backup and restore](#backup-and-restore).
+
 ### Configuration
 
 | Variable | Default | Description |
@@ -86,8 +89,9 @@ username from one client IP, 50 from one client IP across all usernames, and
 else out of their account; that takes failures from at least 20 different IPs.
 An attempt counts as a failure while its password is checked, so parallel
 guesses can't get past the limits. IPv6 clients are counted per /64 network. Behind a reverse proxy, set
-`TRUSTED_PROXIES` to the proxy's address (in Docker, usually its network, e.g.
-`172.18.0.0/16`; check with `docker network inspect`). Without it every client
+`TRUSTED_PROXIES` to the proxy's own address, not a whole Docker network
+(another container on it could forge visitor IPs); see
+[SELF-HOSTING.md](SELF-HOSTING.md#reverse-proxy). Without it every client
 shares the proxy's IP, so 50 failed logins from anyone block logins for
 everyone for 15 minutes. When a request carries `X-Forwarded-For` or
 `Forwarded` from an address not in `TRUSTED_PROXIES`, the app logs a warning
