@@ -110,7 +110,6 @@ def test_v1_account_without_org_is_skipped():
     assert [i.code for i in result.issues] == [INVALID_DATA_CODE]
 
 
-@pytest.mark.xfail(strict=True, reason="BUG: a null v1 `org` raises AttributeError, failing the whole fetch")
 def test_v1_account_with_null_org_is_skipped_not_fatal():
     raw = _account() | {"org": None}
     del raw["conn_id"]

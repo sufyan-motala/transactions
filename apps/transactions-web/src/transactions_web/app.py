@@ -16,7 +16,7 @@ from . import demo
 from .auth import LoginRequired, LoginThrottle, RegisterThrottle
 from .config import Settings
 from .db import create_db_engine, run_migrations
-from .headers import SecurityHeadersMiddleware
+from .headers import OriginCheckMiddleware, SecurityHeadersMiddleware
 from .routes import auth, connect, dashboard, health, settings
 from .sync import SyncService, run_background_sync
 from .templating import create_templates, is_htmx
@@ -64,6 +64,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
     app.state.login_throttle = LoginThrottle()
     app.state.register_throttle = RegisterThrottle()
 
+    app.add_middleware(OriginCheckMiddleware)
     app.add_middleware(
         SessionMiddleware,
         secret_key=app_settings.secret_key,
