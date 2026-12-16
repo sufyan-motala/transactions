@@ -31,10 +31,11 @@ docker compose up -d
 `SECRET_KEY` is required: the app refuses to start without at least 32
 characters (`config.py`: `MIN_SECRET_KEY_LENGTH`, `Settings.from_env`). Then open
 `http://localhost:8000`, register, and add a connection under
-**Settings → Add Connection**. Registration is open to anyone who can reach the
-app (`AGENTS.md`, "Decisions already made"), so don't expose the first-run page
-to the internet before you've created your account; consider a reverse proxy
-with authentication or a private network.
+**Settings → Add Connection**. Registration stays open to anyone who can reach the
+app, even after you've created your account (`AGENTS.md`, "Decisions already
+made"), so anyone who can reach it can make an account of their own. Keep it on
+a private network or behind a reverse proxy with authentication unless you
+want that.
 
 ### Ports
 
@@ -132,6 +133,11 @@ What the code does and doesn't do:
   compose file says why: another container could forge visitor IPs).
   Find the address with `docker network inspect <network>`; give the proxy a
   fixed address or its network may reassign it after a restart.
+- **Pass the original `Host` header through.** State-changing requests (login,
+  forms) are refused with `403 Cross-site request refused.` when their `Origin`
+  doesn't match the `Host` the app receives (`headers.py: OriginCheckMiddleware`).
+  This is the default for Caddy, Traefik and Cloudflare Tunnel; with nginx set
+  `proxy_set_header Host $host;`.
 - The app sets its own security headers (`headers.py`): CSP, `X-Frame-Options:
   DENY`, `nosniff`, `Referrer-Policy: same-origin`, and `Cache-Control: no-store`
   on HTML. Don't strip them. The CSP only allows scripts from the app itself
@@ -307,6 +313,7 @@ For a local try-out, see the comments at the top of that file.
 | `ConfigError`: `<VAR> must be a whole number / true or false / an IANA time zone / comma-separated IP addresses…` | A malformed value (`config.py`). `SECURE_COOKIES=on` is rejected; use `true`. |
 | `unable to open database file` / permission denied on `/data` | Volume or bind mount not writable by uid 1000. `chown 1000` the directory. |
 | Login does nothing / immediately logged out over HTTPS or HTTP | `SECURE_COOKIES=true` while visiting over plain HTTP, or an HTTP proxy hop. Use HTTPS, or set it to `false` for local HTTP only. |
+| Login or other forms fail with `403 Cross-site request refused.` behind a proxy | The proxy rewrites `Host`, so it no longer matches the browser's `Origin` (`headers.py: OriginCheckMiddleware`). Pass the original `Host` (nginx: `proxy_set_header Host $host;`). |
 | "Too many failed attempts" for everybody; log warning about `X-Forwarded-For … not in TRUSTED_PROXIES` | Proxy not trusted, so all users share its IP. Set `TRUSTED_PROXIES` to the proxy address shown in the warning. Throttle resets on restart or after 15 min. |
 | Settings shows "Stored credentials could not be decrypted; SECRET_KEY may have changed. Reconnect." | The key differs from the one used when connecting. Restore the old `SECRET_KEY`, or reconnect each provider. |
 | Setup token refused: not HTTPS / non-public address | Provider server addresses must be HTTPS and resolve to public IPs (`transactions_core/network.py: ensure_public_url`). Providers on your LAN are not supported. |
