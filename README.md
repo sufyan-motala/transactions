@@ -58,15 +58,26 @@ automatically when the container starts.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SECRET_KEY` | *(required)* | At least 32 random characters. |
+| `SECRET_KEY` | *(required)* | At least 32 random characters. The example value from this README is refused. |
 | `TZ` | `UTC` | [Time zone](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) used to display dates and group transactions by month. |
 | `SYNC_INTERVAL_MINUTES` | `360` | How often connections are synced in the background. `0` disables background sync. |
 | `SYNC_COOLDOWN_MINUTES` | `15` | Minimum time between syncs of a connection, including manual syncs. Protects provider rate limits. |
-| `SECURE_COOKIES` | `false` | Set to `true` when serving over HTTPS (e.g. behind a reverse proxy) so the session cookie is never sent over plain HTTP. Also sends HSTS, so browsers keep using HTTPS for a year. |
+| `SECURE_COOKIES` | `false` | **Set to `true` whenever you serve over HTTPS** (e.g. behind a reverse proxy) so the session cookie is never sent over plain HTTP. Also sends HSTS, so browsers keep using HTTPS for a year. It stays off by default because the Docker Compose setup above publishes plain HTTP (`http://<host>:8000`), where browsers drop secure cookies and nobody could sign in. |
 | `TRUSTED_PROXIES` | *(empty)* | Comma-separated IP addresses or CIDR ranges of reverse proxies in front of the app, e.g. `192.0.2.0/24`. The client's IP is read from `X-Forwarded-For` only when the connection comes from one of these; otherwise the connection's own address is used and the header is ignored. Leave empty unless the app is only reachable through the proxy. |
 | `PORT` | `8000` | Port the server listens on inside the container. `docker-compose.yml` publishes port `8000`, so if you change this, change its `ports` mapping to match. |
 | `DEMO_MODE` | `false` | Run as a public demo with sample data; see [Demo](#-demo). Never enable it for your own data. |
 | `DATABASE_URL` | SQLite file `transactions.db` in `$XDG_DATA_HOME/transactions-web` | SQLAlchemy URL, to store data elsewhere. The image sets `XDG_DATA_HOME=/data`, so in Docker the database is `/data/transactions-web/transactions.db` in the `transaction_data` volume. |
+
+Every response carries security headers, including error pages. The
+Content-Security-Policy restricts everything to the app's own files, apart from the
+pinned Tailwind and HTMX scripts from their CDNs and inline styles (Tailwind
+generates them at runtime). State-changing requests (POST and the like) are also
+refused with `403` when the browser says they came from another site
+(`Sec-Fetch-Site`), or when their `Origin` isn't the `Host` they were sent to, on
+top of the CSRF token. Requests without those headers, such as from `curl`, are
+still checked by the token alone. A reverse proxy must pass the original `Host`
+header through (the default for nginx `proxy_set_header Host $host`, Caddy and
+Cloudflare Tunnel; Traefik does so too); if it rewrites `Host`, sign-in and other forms fail with 403.
 
 Registration attempts are limited to 10 per hour per client IP (accepted or
 rejected alike), using the same client IP handling as logins. Failed logins are throttled for 15 minutes, counted three ways: 10 for one
