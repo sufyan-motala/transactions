@@ -75,7 +75,9 @@ reads `X-Forwarded-For` itself, only from `TRUSTED_PROXIES`
 All are read in `apps/transactions-web/src/transactions_web/config.py`
 (`Settings.from_env`) unless noted. Invalid values stop the app at startup with a
 `ConfigError` naming the variable. An **empty** value counts as unset for every
-variable below (`_int_env`, `_bool_env`, `_timezone_env` test `if not value`).
+variable below except `PORT` and `HOST` (`_int_env`, `_bool_env`, `_timezone_env`
+test `if not value`). An empty `PORT` makes the container's `--port ""` fail and
+the dev server's `int("")` fail; an empty `HOST` is passed to uvicorn as is.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -132,10 +134,11 @@ What the code does and doesn't do:
   fixed address or its network may reassign it after a restart.
 - The app sets its own security headers (`headers.py`): CSP, `X-Frame-Options:
   DENY`, `nosniff`, `Referrer-Policy: same-origin`, and `Cache-Control: no-store`
-  on HTML. Don't strip them. The CSP only allows scripts from the app itself,
-  `https://cdn.tailwindcss.com` and `https://unpkg.com`; **the browser, not the
-  server, loads these**, so a Content-Security-Policy you add at the proxy must
-  not be stricter than this.
+  on HTML. Don't strip them. The CSP only allows scripts from the app itself
+  and two exact CDN file URLs (`CDN_SCRIPTS` in `headers.py`: the Tailwind
+  script on `cdn.tailwindcss.com` and htmx on `unpkg.com`), not those whole
+  hosts; **the browser, not the server, loads these**, so a
+  Content-Security-Policy you add at the proxy must not be stricter than this.
 
 Set these, replacing the address with your proxy's as seen by the app. Inside
 the container the app sees the peer address on the Docker network: the bridge
@@ -305,9 +308,9 @@ command to run, and the app has no downgrade path. Practical consequences:
   dangling references (`migrations/env.py`).
 - To go back to an older image, restore the pre-upgrade backup; the older app does
   not know newer schema revisions.
-- Read the README's upgrade notes. For this version: set `TRUSTED_PROXIES` first
-  if you use a reverse proxy, and note that upgrading signs everyone out once
-  (README, "Configuration").
+- Read the README's upgrade notes before upgrading, for example: set
+  `TRUSTED_PROXIES` first if you use a reverse proxy, and note that an upgrade
+  can sign everyone out once (README, "Configuration").
 - Earlier versions that stored `app.db` are not migrated: this version creates a
   new `transactions.db`, and you re-add your accounts and connections (README,
   "Upgrading from an earlier version").
