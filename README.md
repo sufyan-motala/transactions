@@ -68,7 +68,8 @@ automatically when the container starts.
 | `DEMO_MODE` | `false` | Run as a public demo with sample data; see [Demo](#-demo). Never enable it for your own data. |
 | `DATABASE_URL` | SQLite file `transactions.db` in `$XDG_DATA_HOME/transactions-web` | SQLAlchemy URL, to store data elsewhere. The image sets `XDG_DATA_HOME=/data`, so in Docker the database is `/data/transactions-web/transactions.db` in the `transaction_data` volume. |
 
-Failed logins are throttled for 15 minutes, counted three ways: 10 for one
+Registration attempts are limited to 10 per hour per client IP (accepted or
+rejected alike), using the same client IP handling as logins. Failed logins are throttled for 15 minutes, counted three ways: 10 for one
 username from one client IP, 50 from one client IP across all usernames, and
 200 for one username from all IPs. A single client therefore can't lock anyone
 else out of their account; that takes failures from at least 20 different IPs.
