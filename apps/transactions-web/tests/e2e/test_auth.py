@@ -1,79 +1,12 @@
-"""Signing up, in and out through the browser, and what a signed-out visitor can reach.
-
-The shared ``live_server`` allows only 10 registrations per client IP an hour,
-and every test here registers from 127.0.0.1, so this module overrides it with a
-server of its own whose register throttle is reset before each test.
-"""
+"""Signing up, in and out through the browser, and what a signed-out visitor can reach."""
 
 import re
-import socket
-import threading
-import time
 import uuid
-from collections.abc import Iterator
-from dataclasses import dataclass
-from datetime import timedelta
-from pathlib import Path
-from zoneinfo import ZoneInfo
 
 import pytest
-import uvicorn
-from fastapi import FastAPI
 from playwright.sync_api import Browser, Page, expect
 
-from transactions_web.app import create_app
-from transactions_web.auth import RegisterThrottle
-from transactions_web.config import Settings
-
 PASSWORD = "correct horse battery staple"
-
-
-@dataclass
-class _Server:
-    url: str
-    app: FastAPI
-
-
-def _serve(path: Path, *, demo_mode: bool) -> Iterator[_Server]:
-    """A server of this module's own (see the module docstring); mirrors the conftest's."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    settings = Settings(
-        secret_key="e2e-module-secret-key-that-is-long-enough",
-        database_url=f"sqlite:///{path / 'e2e.db'}",
-        timezone=ZoneInfo("America/Toronto"),
-        sync_interval=None,
-        sync_cooldown=timedelta(0),
-        secure_cookies=False,
-        demo_mode=demo_mode,
-    )
-    app = create_app(settings)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 15
-    while not server.started:
-        if time.monotonic() > deadline or not thread.is_alive():
-            raise RuntimeError("e2e server did not start")
-        time.sleep(0.05)
-    try:
-        yield _Server(url=f"http://127.0.0.1:{port}", app=app)
-    finally:
-        server.should_exit = True
-        thread.join(timeout=10)
-
-
-@pytest.fixture(scope="module")
-def live_server(tmp_path_factory) -> Iterator[_Server]:
-    """Overrides the shared server: it allows only 10 registrations per IP an hour in all."""
-    yield from _serve(tmp_path_factory.mktemp("live"), demo_mode=False)
-
-
-@pytest.fixture(autouse=True)
-def _fresh_register_throttle(live_server: _Server) -> None:
-    # Every test registers its own users, all from 127.0.0.1.
-    live_server.app.state.register_throttle = RegisterThrottle()
 
 
 def _sign_in(page: Page, url: str, username: str, password: str = PASSWORD) -> None:
