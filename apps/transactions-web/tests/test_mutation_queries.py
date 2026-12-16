@@ -7,7 +7,7 @@ and query as the middle one, whose ids have neighbours on both sides.
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from transactions_web import queries
 from transactions_web.models import Account, Connection, Link, Transaction, User
+from transactions_web.queries import PAGE_SIZE
 
 WHEN = datetime(2026, 10, 15, 12, 0, tzinfo=UTC)
 TORONTO = ZoneInfo("America/Toronto")
@@ -148,3 +149,115 @@ def test_owned_lookups_return_exactly_the_requested_own_record(session, owners, 
                 assert found is not None and found.id == record.id
             else:
                 assert found is None, f"user {middle.user.id} could read {kind} {record.id} of user {owner.user.id}"
+
+
+def _single_account(session) -> tuple[User, Account]:
+    user = User(username="solo", password_hash="unused")
+    session.add(user)
+    session.flush()
+    link = Link(user_id=user.id, provider="fake", encrypted_credentials="x")
+    session.add(link)
+    session.flush()
+    connection = Connection(link_id=link.id, external_id="c", name="c")
+    session.add(connection)
+    session.flush()
+    account = Account(
+        connection_id=connection.id, external_id="a", name="a", currency="CAD", balance=Decimal(0), balance_date=WHEN
+    )
+    session.add(account)
+    session.flush()
+    return user, account
+
+
+def _add(session, account: Account, label: str, amount: str, when: datetime = WHEN) -> None:
+    session.add(
+        Transaction(
+            account_id=account.id,
+            external_id=label,
+            amount=Decimal(amount),
+            description=label,
+            pending=False,
+            posted_at=when,
+            occurred_at=when,
+        )
+    )
+
+
+def test_spending_counts_amounts_below_zero_only(session):
+    """Fractional amounts sit between the integers a mutated comparison might use instead of zero."""
+    user, account = _single_account(session)
+    for label, amount in [("out", "-0.50"), ("in", "0.50"), ("zero", "0")]:
+        _add(session, account, label, amount)
+    session.commit()
+
+    totals = queries.spent_by_month(
+        session, user.id, datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 11, 1, tzinfo=UTC), TORONTO
+    )
+
+    assert totals == {"October 2026": {"CAD": Decimal("0.50")}}
+
+
+def test_zero_alone_is_not_spending(session):
+    user, account = _single_account(session)
+    _add(session, account, "zero", "0")
+    session.commit()
+
+    totals = queries.spent_by_month(
+        session, user.id, datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 11, 1, tzinfo=UTC), TORONTO
+    )
+
+    assert totals == {}
+
+
+def test_spending_range_includes_its_start_and_excludes_its_end(session):
+    user, account = _single_account(session)
+    start, end = datetime(2026, 10, 10, tzinfo=UTC), datetime(2026, 10, 20, tzinfo=UTC)
+    _add(session, account, "before", "-1", start - timedelta(microseconds=1))
+    _add(session, account, "at-start", "-2", start)
+    _add(session, account, "at-end", "-4", end)
+    session.commit()
+
+    totals = queries.spent_by_month(session, user.id, start, end, TORONTO)
+
+    assert totals == {"October 2026": {"CAD": Decimal("2")}}
+
+
+def test_hiding_money_in_keeps_zero_and_fractional_money_out(session):
+    user, account = _single_account(session)
+    for label, amount in [("out", "-0.50"), ("in", "0.50"), ("zero", "0")]:
+        _add(session, account, label, amount)
+    user.show_money_in = False
+    session.commit()
+
+    page = queries.transaction_page(session, user)
+
+    assert sorted(row.transaction.external_id for row in page.rows) == ["out", "zero"]
+
+
+@pytest.mark.parametrize(("count", "has_next"), [(PAGE_SIZE, False), (PAGE_SIZE + 1, True)])
+def test_a_next_page_exists_only_when_there_are_more_rows(session, count, has_next):
+    user, account = _single_account(session)
+    for number in range(count):
+        _add(session, account, f"t{number}", "-1", WHEN - timedelta(minutes=number))
+    session.commit()
+
+    page = queries.transaction_page(session, user)
+
+    assert len(page.rows) == PAGE_SIZE
+    assert (page.next_cursor is not None) is has_next
+
+
+def test_link_summary_names_a_registered_provider_by_its_display_name(session, owners, fake_provider):
+    [summary, _] = queries.link_summaries(session, owners[0].user.id)
+
+    assert summary.provider_name == "Fake Bank"
+
+
+def test_link_summary_falls_back_to_the_stored_name_of_an_unknown_provider(session, owners):
+    link = owners[0].links[0]
+    link.provider = "retired"
+    session.commit()
+
+    [summary] = queries.link_summaries(session, owners[0].user.id, link.id)
+
+    assert summary.provider_name == "retired"

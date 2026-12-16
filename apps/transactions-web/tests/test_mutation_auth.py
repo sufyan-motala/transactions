@@ -63,3 +63,25 @@ def test_a_session_with_the_current_version_is_signed_in(engine, user):
 
     with Session(engine) as session:
         assert auth.get_current_user(_request(data), session).id == user.id
+
+
+def test_default_login_limits():
+    throttle = auth.LoginThrottle()
+
+    assert (throttle.pairs.limit, throttle.ips.limit, throttle.usernames.limit) == (10, 50, 200)
+    assert throttle.window == timedelta(minutes=15)
+    assert throttle.pairs.max_tracked == 10_000
+
+
+def test_default_registration_limits():
+    throttle = auth.RegisterThrottle()
+
+    assert throttle.clients.limit == 10
+    assert throttle.window == timedelta(hours=1)
+    assert throttle.clients.max_tracked == 10_000
+
+
+def test_ipv6_clients_are_grouped_by_exactly_a_64():
+    assert auth.client_key("2001:db8::1") == "2001:db8::/64"
+    assert auth.client_key("2001:db8::1") == auth.client_key("2001:db8::ffff:ffff:ffff:ffff")
+    assert auth.client_key("2001:db8::1") != auth.client_key("2001:db8:0:1::1")
