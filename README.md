@@ -412,6 +412,16 @@ upgrade instead.
    token to `/connect/<name>`. For a widget-based provider such as Plaid, the
    form runs the widget and posts the token it returns.
 6. Add tests with recorded responses, as in `packages/transactions-core/tests`.
+7. Add a `ProviderAdapter` for it to `ADAPTERS` in
+   `packages/transactions-core/tests/test_provider_contract.py`: a setup token, a
+   fetch window and recorded responses (none for a sample-data provider). The
+   conformance suite in `tests/provider_contract.py` runs against every
+   registered provider and fails for one without an adapter. It checks the class
+   attributes, that `connect` refuses bad tokens without leaking them, that
+   fetched records reference each other and use `Decimal` and UTC datetimes,
+   that the window is respected, that ids are stable across fetches, that
+   provider-specific fields reach `extra`, that partial failures become issues,
+   and that sample-data providers make no requests.
 
 The provider then appears in the web app's **Add Connection** list and in the CLI.
 Sample-data providers are listed in the web app only in demo mode, and only
