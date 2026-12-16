@@ -54,8 +54,8 @@ for SimpleFIN, that means pasting a setup token.
 Data is stored in the `transaction_data` volume. Database migrations run
 automatically when the container starts.
 
-For reverse proxies, Cloudflare Tunnel, backups and restore, upgrades and
-troubleshooting, see [SELF-HOSTING.md](SELF-HOSTING.md).
+For reverse proxies, Cloudflare Tunnel, upgrades and troubleshooting, see
+[SELF-HOSTING.md](SELF-HOSTING.md). Backups: [Backup and restore](#backup-and-restore).
 
 ### Configuration
 

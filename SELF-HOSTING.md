@@ -156,8 +156,8 @@ TRUSTED_PROXIES=172.18.0.2
 ### nginx
 
 Proxy on the host, app published on `127.0.0.1:8000` (see [Ports](#ports)). The
-proxy connects to the published port, so the container sees the Docker bridge IP
-(commonly `172.17.0.1`), **not** `127.0.0.1`. Start with it empty, send one
+proxy connects to the published port, so the container sees the Docker network gateway
+(`172.x.0.1` with the shipped Compose file), **not** `127.0.0.1`. Start with it empty, send one
 request, and copy the peer address from the `X-Forwarded-For` warning in the log
 (until set, all visitors share one IP for the login throttle, so do this briefly).
 The gateway is the host's address, so any process on the host can forge
@@ -165,7 +165,7 @@ The gateway is the host's address, so any process on the host can forge
 
 ```ini
 # the address from your warning:
-TRUSTED_PROXIES=172.17.0.1
+TRUSTED_PROXIES=172.18.0.1
 ```
 
 `http2 on;` below needs nginx 1.25.1 or newer; on older versions write
@@ -233,61 +233,10 @@ protect the app with Cloudflare Access if it's only for you.
 
 ## Backups and restore
 
-### What to back up
-
-Two things, and both are needed to restore a working instance:
-
-1. **The database**: `/data/transactions-web/transactions.db` in the volume
-   (accounts, transactions, user password hashes, **encrypted** provider
-   credentials).
-2. **`SECRET_KEY`**: your `.env`. The credentials in the database are encrypted
-   with a key derived from it (`security.py: Encryptor.from_secret`, HKDF-SHA256 +
-   Fernet). **If it is lost, the stored credentials cannot be recovered**; there
-   is no other key copy. You can still restore the data, but you must reconnect
-   every provider. Store the key separately from the database backup (a backup
-   holding both defeats the encryption).
-
-`SECRET_KEY` must be restored exactly; a trailing newline or quotes can change
-it. Also keep SimpleFIN setup tokens' limits in mind: a token is one-time, so
-reconnecting means generating a new one at your provider.
-
-### Taking a backup
-
-The database runs in WAL mode (`db.py: _configure_sqlite`), so the data can sit in
-`transactions.db-wal` as well. Copying only `transactions.db` from a running app
-can miss recent writes or be inconsistent. Use SQLite's online backup, which
-needs no Docker-wrapped `sqlite3` binary (the image is slim and has Python):
-
-```bash
-docker compose exec web python -c "
-import sqlite3
-src = sqlite3.connect('/data/transactions-web/transactions.db')
-dst = sqlite3.connect('/data/transactions-web/backup.db')
-src.backup(dst); dst.close(); src.close()"
-docker compose cp web:/data/transactions-web/backup.db ./transactions-$(date +%F).db
-docker compose exec web rm /data/transactions-web/backup.db
-```
-
-Alternatively `docker compose stop web`, copy the whole `transactions-web`
-directory out of the volume (including any `-wal` / `-shm` files), and start it again.
-
-### Restore
-
-```bash
-docker compose down
-# put the backup in the volume; the file must be owned by uid 1000
-docker run --rm -v transactions_transaction_data:/data -v "$PWD":/backup alpine \
-  sh -c 'mkdir -p /data/transactions-web && rm -f /data/transactions-web/transactions.db-* \
-         && cp /backup/transactions-YYYY-MM-DD.db /data/transactions-web/transactions.db \
-         && chown -R 1000 /data/transactions-web'
-# restore the original SECRET_KEY in .env, then
-docker compose up -d
-```
-
-The volume name is prefixed with the Compose project name (the directory name by
-default); check with `docker volume ls`. Delete stale `-wal`/`-shm` files as
-above or they may be replayed over the restored file. Migrations run on start, so
-a backup from an older version is upgraded automatically.
+See [Backup and restore](README.md#backup-and-restore) in the README: back up
+the database with SQLite's online backup (not a plain copy, it runs in WAL mode)
+and keep `SECRET_KEY` separately; without it, every provider must be reconnected
+(SimpleFIN setup tokens are one-time, so that means a new token per connection).
 
 ## Upgrades
 
