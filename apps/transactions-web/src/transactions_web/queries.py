@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Float, Select, and_, cast, or_, select
+from sqlalchemy import Float, Select, cast, select, tuple_
 from sqlalchemy.orm import Session
 
 from transactions_core import PROVIDERS
@@ -81,7 +81,7 @@ class SyncStatus:
 def transaction_page(session: Session, user: User, before: Cursor | None = None) -> TransactionPage:
     """The user's visible transactions, filtered by their preferences, newest first after ``before``."""
     statement = (
-        _visible_transactions(select(Transaction, Account, Connection), user.id)
+        _visible_transactions(select(Transaction, Account, Connection), user.id, walk_by_date=True)
         .order_by(Transaction.occurred_at.desc(), Transaction.id.desc())
         .limit(PAGE_SIZE + 1)
     )
@@ -90,12 +90,7 @@ def transaction_page(session: Session, user: User, before: Cursor | None = None)
     if not user.show_money_in:
         statement = statement.where(_not_money_in)
     if before is not None:
-        statement = statement.where(
-            or_(
-                Transaction.occurred_at < before.occurred_at,
-                and_(Transaction.occurred_at == before.occurred_at, Transaction.id < before.id),
-            )
-        )
+        statement = statement.where(tuple_(Transaction.occurred_at, Transaction.id) < (before.occurred_at, before.id))
 
     rows = [TransactionRow(*row) for row in session.execute(statement)]
     has_more = len(rows) > PAGE_SIZE
@@ -127,10 +122,17 @@ def spent_by_month(
     return {month: dict(by_currency) for month, by_currency in totals.items()}
 
 
-def _visible_transactions[*Ts](statement: Select[*Ts], user_id: int) -> Select[*Ts]:
-    """Restrict a select over transactions to the user's visible accounts."""
+def _visible_transactions[*Ts](statement: Select[*Ts], user_id: int, walk_by_date: bool = False) -> Select[*Ts]:
+    """Restrict a select over transactions to the user's visible accounts.
+
+    ``walk_by_date`` is for a newest-first, limited query: it keeps SQLite from looking
+    transactions up by account, which would sort all of the user's history before the limit
+    applies. Walking the date index instead stops after one page. Adding zero keeps the
+    account index out of the join without changing which rows match.
+    """
+    account_id = Transaction.account_id + 0 if walk_by_date else Transaction.account_id
     return (
-        statement.join(Account, Transaction.account_id == Account.id)
+        statement.join(Account, account_id == Account.id)
         .join(Connection, Account.connection_id == Connection.id)
         .join(Link, Connection.link_id == Link.id)
         .where(Link.user_id == user_id, *_visible)

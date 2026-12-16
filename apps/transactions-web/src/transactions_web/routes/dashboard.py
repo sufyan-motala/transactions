@@ -19,13 +19,14 @@ router = APIRouter()
 
 @router.get("/", response_class=HTMLResponse)
 def dashboard(request: Request, user: CurrentUser, session: DbSession, settings: AppSettings):
+    transaction_list = _transaction_list(session, user, settings.timezone)
     return render(
         request,
         "dashboard.html",
         {
             "sync_status": queries.sync_status(session, user.id),
-            **_month_summary(session, user.id, settings.timezone),
-            **_transaction_list(session, user, settings.timezone),
+            **_month_summary(session, user.id, settings.timezone, transaction_list["month_totals"]),
+            **transaction_list,
         },
     )
 
@@ -66,6 +67,7 @@ async def sync(request: Request, user: CurrentUser, session: DbSession, settings
     else:
         cooldown_minutes = int(settings.sync_cooldown.total_seconds() // 60)
         notices, notice_tone = [f"Already synced in the last {cooldown_minutes} minutes."], "info"
+    transaction_list = _transaction_list(session, user, settings.timezone)
     return render(
         request,
         "partials/sync_result.html",
@@ -73,16 +75,24 @@ async def sync(request: Request, user: CurrentUser, session: DbSession, settings
             "sync_status": sync_status,
             "notices": notices,
             "notice_tone": notice_tone,
-            **_month_summary(session, user.id, settings.timezone),
-            **_transaction_list(session, user, settings.timezone),
+            **_month_summary(session, user.id, settings.timezone, transaction_list["month_totals"]),
+            **transaction_list,
         },
     )
 
 
-def _month_summary(session: Session, user_id: int, timezone: ZoneInfo) -> dict[str, Any]:
-    """Context for ``partials/month_summary.html``: spending so far this month."""
+def _month_summary(
+    session: Session, user_id: int, timezone: ZoneInfo, known_totals: dict[str, queries.Totals] | None = None
+) -> dict[str, Any]:
+    """Context for ``partials/month_summary.html``: spending so far this month.
+
+    ``known_totals`` are whole-month totals already computed for the page, which spare a second
+    pass over this month's transactions when they include it.
+    """
     now = datetime.now(UTC)
     current_month = month_label(now, timezone)
+    if known_totals is not None and current_month in known_totals:
+        return {"current_month": current_month, "current_month_spent": known_totals[current_month]}
     spent = queries.spent_by_month(session, user_id, *month_bounds(now, timezone), timezone)
     return {"current_month": current_month, "current_month_spent": spent.get(current_month, {})}
 
