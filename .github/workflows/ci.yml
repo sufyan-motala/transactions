@@ -59,8 +59,15 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
-      - name: Install Chromium
-        run: uv run playwright install --with-deps chromium
+      # Tests use only the headless shell, which needs far fewer system packages than full Chromium.
+      - name: Cache Playwright browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+
+      - name: Install Chromium headless shell
+        run: uv run playwright install --with-deps --only-shell chromium
 
       - name: Browser tests
         run: uv run pytest -m e2e --tracing retain-on-failure --output test-results
