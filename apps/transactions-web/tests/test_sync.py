@@ -168,6 +168,28 @@ async def test_records_unexpected_errors_without_details(sync_service, engine, u
     assert _link(engine).last_sync_error == "An unexpected error occurred while syncing."
 
 
+async def test_undecryptable_credentials_are_recorded_and_keep_data(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("T1", NOW)])
+    await sync_service.connect(user_id, "fake", "token")
+    with Session(engine) as session:
+        session.scalars(select(Link)).one().encrypted_credentials = "not a valid token"
+        session.commit()
+    fetches = len(fake_provider.fetch_starts)
+
+    frozen_now.value = NOW + timedelta(hours=1)
+    assert await sync_service.sync_link(_link(engine).id) is True
+
+    link = _link(engine)
+    assert link.last_sync_error == "Stored credentials could not be decrypted; SECRET_KEY may have changed. Reconnect."
+    assert "not a valid token" not in link.last_sync_error
+    assert link.last_sync_attempt_at == NOW + timedelta(hours=1)
+    assert link.last_synced_at == NOW
+    assert set(_transactions(engine)) == {"T1"}
+    assert len(fake_provider.fetch_starts) == fetches
+
+
 async def test_sync_user_respects_cooldown(sync_service, user_id, fake_provider, frozen_now):
     await sync_service.connect(user_id, "fake", "token")
 
