@@ -69,12 +69,12 @@
 {% endmacro %}
 
 {% macro section_heading(text) %}
-<h2 class="text-xs text-gray-500 uppercase tracking-widest font-bold mb-4 px-1">{{ text }}</h2>
+<h2 class="text-xs text-gray-400 uppercase tracking-widest font-bold mb-4 px-1">{{ text }}</h2>
 {% endmacro %}
 
 {% macro input(name, label, type="text", placeholder="", value="", autocomplete="off") %}
 <div>
-  <label for="{{ name }}" class="block text-xs font-bold text-gray-500 uppercase tracking-widest mb-2">{{ label }}</label>
+  <label for="{{ name }}" class="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">{{ label }}</label>
   <input
     id="{{ name }}"
     name="{{ name }}"

@@ -6,7 +6,7 @@
   <div class="flex items-center justify-between gap-4 py-4 first:pt-0 last:pb-0">
     <div class="min-w-0">
       <div class="text-white font-medium">{{ preference.label }}</div>
-      <div class="text-xs text-gray-500 mt-1">{{ preference.description }}</div>
+      <div class="text-xs text-gray-400 mt-1">{{ preference.description }}</div>
     </div>
     {{ ui.switch(
       "/preferences/" ~ preference.field, "enabled", "false" if enabled else "true", enabled,

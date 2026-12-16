@@ -18,6 +18,7 @@ transactions-web = { workspace = true }
 
 [dependency-groups]
 dev = [
+    "axe-playwright-python>=0.1.10",
     "httpx2>=2.18.1",
     "pyright>=1.1.414",
     "pytest>=9.2.0",
