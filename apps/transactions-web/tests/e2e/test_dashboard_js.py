@@ -1,9 +1,7 @@
 """The dashboard's client-side behaviour: static/app.js and static/months.js in a real browser.
 
 Users and data are written straight into the live server's database, so every test knows
-exactly which months, rows and page boundaries it gets. Demo Bank is only connectable in
-demo mode, and both demo sandboxes and registrations are rate limited per IP (10 an hour),
-which a suite sharing one server would soon exhaust; successful sign-ins are not limited.
+exactly which months, rows and page boundaries it gets (demo mode's sample data is random).
 """
 
 import uuid
@@ -368,8 +366,7 @@ def test_dashboard_has_no_horizontal_overflow_on_a_phone(page: Page, seeded: See
         width,
     )
     assert wide == []
-    # The long unbroken name is cut off rather than widening its row. (From the top: a stuck
-    # heading is partly under the header, see the xfail below.)
+    # The long unbroken name is cut off rather than widening its row.
     page.evaluate("window.scrollTo(0, 0)")
     _toggle(page, NOVEMBER).click()
     long_row = page.locator("li[data-month-row]", has_text="Supercalifragilistic")
@@ -378,14 +375,6 @@ def test_dashboard_has_no_horizontal_overflow_on_a_phone(page: Page, seeded: See
     assert box is not None and box["x"] >= 0 and box["x"] + box["width"] <= width
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "App bug: the dashboard header is 99px tall at every width (title plus sync status), but the sticky month "
-        "headings in partials/transaction_list.html stick at top-[73px], so a stuck heading slides 26px under the "
-        "header: its top is hidden and a tap on its centre hits the header instead of the collapse toggle."
-    ),
-)
 @pytest.mark.parametrize("width", [375, 1280])
 def test_stuck_month_heading_is_not_covered_by_the_header(page: Page, seeded: Seeded, width: int) -> None:
     page.set_viewport_size({"width": width, "height": 740})
