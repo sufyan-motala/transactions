@@ -159,8 +159,22 @@ def _load_everything(page: Page) -> None:
     """Scrolls the infinite-scroll loader into view, page by page, until every row is loaded."""
     rows = page.locator("li[data-month-row]")
     for loaded in range(2 * PAGE_SIZE, TOTAL_ROWS + PAGE_SIZE, PAGE_SIZE):
-        # The loader may already be on screen and replaced by now (e.g. under a collapsed month).
-        page.evaluate("selector => document.querySelector(selector)?.scrollIntoView()", LOADER)
+        # Scrolling once can miss: the loader may already be on screen when the previous page
+        # lands, and an element that never leaves the viewport is never "revealed" again. So
+        # keep nudging the current loader into view until the next page has arrived.
+        page.wait_for_function(
+            """([loader, rows, count]) => {
+                if (document.querySelectorAll(rows).length >= count) return true;
+                const element = document.querySelector(loader);
+                if (element && !element.classList.contains("htmx-request")) {
+                    window.scrollTo(0, 0);
+                    element.scrollIntoView();
+                }
+                return false;
+            }""",
+            arg=[LOADER, "li[data-month-row]", min(loaded, TOTAL_ROWS)],
+            polling=250,
+        )
         expect(rows).to_have_count(min(loaded, TOTAL_ROWS))
     expect(page.locator(LOADER)).to_have_count(0)
 
