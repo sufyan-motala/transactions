@@ -48,13 +48,6 @@ def test_st_johns_2009_fall_back_repeats_local_midnight():
     assert datetime(2009, 11, 1, 3, 10, tzinfo=UTC).astimezone(ST_JOHNS).date().isoformat() == "2009-10-31"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Bug (historical zones only): when clocks fall back across local midnight on the 1st (St John's, "
-    "2009-11-01 00:01 -02:30 -> 23:01 -03:30), month_bounds puts November's start at the first midnight (02:30 UTC), "
-    "but month_label calls the repeated hour (02:31-03:30 UTC) October. spent_by_month queries by bounds and keys by "
-    "label, and group_by_month emits November, October, November headers for consecutive rows.",
-)
 def test_every_instant_inside_a_months_bounds_carries_that_months_label():
     start, end = month_bounds(datetime(2009, 11, 15, tzinfo=UTC), ST_JOHNS)
     assert start == datetime(2009, 11, 1, 2, 30, tzinfo=UTC)
@@ -62,4 +55,9 @@ def test_every_instant_inside_a_months_bounds_carries_that_months_label():
     moment = start
     while moment < start + timedelta(hours=2):
         assert month_label(moment, ST_JOHNS) == "November 2009", moment
+        assert month_bounds(moment, ST_JOHNS) == (start, end), moment
         moment += timedelta(minutes=10)
+
+    before = start - timedelta(minutes=1)
+    assert month_label(before, ST_JOHNS) == "October 2009"
+    assert month_bounds(before, ST_JOHNS)[1] == start
