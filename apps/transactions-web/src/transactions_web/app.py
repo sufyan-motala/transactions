@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
+from transactions_core.network import create_provider_transport
 from transactions_core.security import Encryptor
 
 from . import demo
@@ -35,7 +36,7 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         run_migrations(engine)
         if app_settings.demo_mode:
             demo.check_database(app)
-        transport = demo.NoNetworkTransport() if app_settings.demo_mode else None
+        transport = demo.NoNetworkTransport() if app_settings.demo_mode else create_provider_transport()
         async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT, transport=transport) as client:
             sync = SyncService(
                 engine, Encryptor.from_secret(app_settings.secret_key), client, app_settings.sync_cooldown
