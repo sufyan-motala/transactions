@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from transactions_core import AuthenticationError, FetchIssue, FetchResult
+from transactions_core import PARTIAL_FETCH_CODE, AuthenticationError, FetchIssue, FetchResult, ProviderUnavailableError
 from transactions_web import sync as sync_module
 from transactions_web.models import Account, Connection, Link, Transaction
 from transactions_web.sync import INITIAL_HISTORY, OVERLAP
@@ -380,3 +380,295 @@ async def test_concurrent_syncs_of_a_link_still_take_turns(sync_service, engine,
     assert not overlapped
     assert len(fake_provider.fetch_starts) == 4
     assert sync_service._locks == {}
+
+
+def _two_account_result(make_transaction, issues=None):
+    result = make_result_with_second_account(make_transaction)
+    return FetchResult(result.connections, result.accounts, result.transactions, issues or [])
+
+
+def make_result_with_second_account(make_transaction) -> FetchResult:
+    from transactions_core import Account, Connection
+    from transactions_core import Transaction as CoreTransaction
+
+    connection = Connection(id="CON-1", name="Big Bank")
+    accounts = [
+        Account(
+            id=account_id,
+            connection_id="CON-1",
+            name=account_id,
+            currency="CAD",
+            balance=Decimal("1"),
+            balance_date=NOW,
+        )
+        for account_id in ("ACT-1", "ACT-2")
+    ]
+    transactions: list[CoreTransaction] = [
+        make_transaction("T1", NOW),
+        CoreTransaction(
+            id="T2",
+            connection_id="CON-1",
+            account_id="ACT-2",
+            amount=Decimal("-5"),
+            description="Other account",
+            posted_at=NOW,
+        ),
+    ]
+    return FetchResult([connection], accounts, transactions, [])
+
+
+async def test_one_failing_account_is_reported_while_the_others_are_stored(
+    sync_service, engine, user_id, fake_provider, make_transaction
+):
+    fake_provider.result = _two_account_result(
+        make_transaction, [FetchIssue("con.auth", "Reauthenticate ACT-2", "CON-1", "ACT-2")]
+    )
+
+    await sync_service.connect(user_id, "fake", "token")
+
+    link = _link(engine)
+    assert set(_transactions(engine)) == {"T1", "T2"}
+    assert link.last_sync_error is None
+    assert link.last_synced_at == NOW
+    assert link.sync_issues == ["Reauthenticate ACT-2"]
+
+
+async def test_a_failing_link_does_not_stop_the_others(
+    sync_service, engine, user_id, fake_provider, frozen_now, monkeypatch, make_result, make_transaction
+):
+    await sync_service.connect(user_id, "fake", "good")
+    await sync_service.connect(user_id, "fake", "failing")
+
+    async def fetch(self, start, end=None):
+        if self.credentials["token"] == "failing":
+            raise ProviderUnavailableError("Could not reach the server.")
+        return make_result([make_transaction("NEW", NOW)])
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    frozen_now.value = NOW + timedelta(hours=1)
+    await sync_service.sync_due(timedelta(minutes=30))
+
+    with Session(engine) as session:
+        errors = sorted(link.last_sync_error or "" for link in session.scalars(select(Link)))
+    assert errors == ["", "Could not reach the server."]
+    assert "NEW" in _transactions(engine)
+
+
+async def test_a_hung_provider_times_out_and_keeps_data(
+    sync_service, engine, user_id, fake_provider, frozen_now, monkeypatch, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("T1", NOW)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    async def hang(self, start, end=None):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(fake_provider, "fetch", hang)
+    monkeypatch.setattr(sync_module, "FETCH_TIMEOUT", timedelta(0))
+    frozen_now.value = NOW + timedelta(hours=1)
+
+    assert await sync_service.sync_link(_link(engine).id) is True
+
+    link = _link(engine)
+    assert link.last_sync_error == sync_module.TIMEOUT_ERROR
+    assert link.last_sync_attempt_at == NOW + timedelta(hours=1)
+    assert link.last_synced_at == NOW
+    assert set(_transactions(engine)) == {"T1"}
+    assert sync_service._locks == {}  # The link's lock was released.
+
+
+async def test_provider_errors_and_issues_never_show_credentials(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result
+):
+    secret_url = "https://alice:hunter2pw@bridge.example/simplefin"
+
+    await sync_service.connect(user_id, "fake", "tok-en-secret-value")
+
+    frozen_now.value = NOW + timedelta(hours=1)
+    fake_provider.result = ProviderUnavailableError(f"GET {secret_url} failed; token tok-en-secret-value rejected")
+    await sync_service.sync_link(_link(engine).id)
+    error = _link(engine).last_sync_error
+    assert error is not None
+    for leaked in ("hunter2pw", "alice", "tok-en-secret-value"):
+        assert leaked not in error
+
+    frozen_now.value = NOW + timedelta(hours=2)
+    fake_provider.result = make_result(
+        [], [FetchIssue("gen.", f"Bank said: {secret_url} tok-en-secret-value " + "x" * 1000)]
+    )
+    await sync_service.sync_link(_link(engine).id)
+    (issue,) = _link(engine).sync_issues
+    assert "hunter2pw" not in issue and "alice" not in issue and "tok-en-secret-value" not in issue
+    assert len(issue) <= sync_module.MAX_ISSUE_LENGTH
+
+
+def test_redact_masks_stored_secrets_and_url_user_info():
+    secrets = sync_module._secrets({"access_url": "https://u:p4ss@host.example/x", "n": 1})
+    text = "bad https://u:p4ss@host.example/x and other https://someone:else@elsewhere.example"
+    redacted = sync_module.redact(text, secrets)
+    assert "p4ss" not in redacted and "someone" not in redacted
+    assert "elsewhere.example" in redacted
+
+
+async def test_failure_midway_through_storing_rolls_everything_back(
+    sync_service, engine, user_id, fake_provider, frozen_now, monkeypatch, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("T1", NOW, amount="-1.00")])
+    await sync_service.connect(user_id, "fake", "token")
+    before = _snapshot(engine)
+
+    real = sync_module._upsert_transactions
+
+    def write_then_fail(session, accounts, fetched, now):
+        real(session, accounts, fetched, now)  # Accounts, connections and transactions are all written...
+        session.flush()
+        raise RuntimeError("disk full")  # ...and then the write dies.
+
+    monkeypatch.setattr(sync_module, "_upsert_transactions", write_then_fail)
+    frozen_now.value = NOW + timedelta(hours=1)
+    fake_provider.result = _two_account_result(make_transaction)
+    fake_provider.result.transactions[0] = make_transaction("T1", NOW, amount="-99.00")
+
+    await sync_service.sync_link(_link(engine).id)
+
+    assert _snapshot(engine) == before
+    link = _link(engine)
+    assert link.last_sync_error == sync_module.UNEXPECTED_ERROR
+    assert link.last_synced_at == NOW
+
+
+async def test_failure_while_deleting_vanished_pending_keeps_the_upserts_out(
+    sync_service, engine, user_id, fake_provider, frozen_now, monkeypatch, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("P1", None), make_transaction("T1", NOW, amount="-1.00")])
+    await sync_service.connect(user_id, "fake", "token")
+    before = _snapshot(engine)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(sync_module, "_delete_vanished_pending", fail)
+    frozen_now.value = NOW + timedelta(hours=1)
+    fake_provider.result = make_result([make_transaction("T1", NOW, amount="-50.00")])
+
+    await sync_service.sync_link(_link(engine).id)
+
+    assert _snapshot(engine) == before
+
+
+async def test_an_interrupted_sync_leaves_previous_data_intact(
+    sync_service, engine, user_id, fake_provider, frozen_now, monkeypatch, make_result, make_transaction
+):
+    """Even a BaseException (e.g. shutdown) mid-write must not commit half a sync."""
+    fake_provider.result = make_result([make_transaction("T1", NOW, amount="-1.00")])
+    await sync_service.connect(user_id, "fake", "token")
+    before = _snapshot(engine)
+
+    class Interrupted(BaseException):
+        pass
+
+    real = sync_module._upsert_transactions
+
+    def write_then_interrupt(session, accounts, fetched, now):
+        real(session, accounts, fetched, now)
+        session.flush()
+        raise Interrupted
+
+    monkeypatch.setattr(sync_module, "_upsert_transactions", write_then_interrupt)
+    frozen_now.value = NOW + timedelta(hours=1)
+    fake_provider.result = make_result([make_transaction("T1", NOW, amount="-50.00"), make_transaction("T2", NOW)])
+
+    with pytest.raises(Interrupted):
+        await sync_service.sync_link(_link(engine).id)
+
+    assert _snapshot(engine) == before
+    assert sync_service._locks == {}
+
+
+def _snapshot(engine):
+    with Session(engine) as session:
+        return (
+            [(c.external_id, c.name) for c in session.scalars(select(Connection).order_by(Connection.id))],
+            [(a.external_id, a.name, a.balance) for a in session.scalars(select(Account).order_by(Account.id))],
+            [
+                (t.external_id, t.amount, t.pending, t.description)
+                for t in session.scalars(select(Transaction).order_by(Transaction.id))
+            ],
+        )
+
+
+async def test_partial_history_does_not_advance_last_synced_at(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    gap = FetchIssue(PARTIAL_FETCH_CODE, "Older transactions were not fetched: boom")
+    fake_provider.result = make_result([make_transaction("T1", NOW - timedelta(days=1))], [gap])
+
+    await sync_service.connect(user_id, "fake", "token")
+
+    link = _link(engine)
+    assert link.last_synced_at is None  # Retried in full next time.
+    assert link.sync_issues == [gap.message]
+    assert set(_transactions(engine)) == {"T1"}
+
+    later = NOW + timedelta(hours=1)
+    frozen_now.value = later
+    fake_provider.result = make_result([make_transaction("T1", NOW - timedelta(days=1))])
+    await sync_service.sync_link(link.id)
+
+    assert fake_provider.fetch_starts[-1] == later - INITIAL_HISTORY
+    link = _link(engine)
+    assert link.last_synced_at == later
+    assert link.sync_issues == []
+
+
+async def test_partial_history_keeps_existing_watermark(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result
+):
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+    frozen_now.value = NOW + timedelta(hours=1)
+    fake_provider.result = make_result([], [FetchIssue(PARTIAL_FETCH_CODE, "gap")])
+    await sync_service.sync_link(link_id)
+    assert _link(engine).last_synced_at == NOW
+
+    frozen_now.value = NOW + timedelta(hours=2)
+    fake_provider.result = make_result([])
+    await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts[-1] == NOW - OVERLAP
+    assert _link(engine).last_synced_at == NOW + timedelta(hours=2)
+
+
+async def test_long_provider_error_is_capped(sync_service, engine, user_id, fake_provider, frozen_now):
+    await sync_service.connect(user_id, "fake", "token")
+    frozen_now.value = NOW + timedelta(hours=1)
+    fake_provider.result = ProviderUnavailableError("down " + "x" * 5000)
+
+    await sync_service.sync_link(_link(engine).id)
+
+    error = _link(engine).last_sync_error
+    assert error is not None and error.startswith("down ")
+    assert len(error) == sync_module.MAX_ERROR_LENGTH
+
+
+async def test_catch_up_after_repeated_partial_fetches_is_bounded(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result
+):
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+    fake_provider.result = make_result([], [FetchIssue(PARTIAL_FETCH_CODE, "gap")])
+
+    frozen_now.value = NOW + timedelta(hours=1)
+    await sync_service.sync_link(link_id)
+    assert _link(engine).last_synced_at == NOW
+
+    # The old window keeps failing; once the start is clamped the watermark advances instead of freezing.
+    frozen_now.value = NOW + timedelta(days=400)
+    await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts[-1] == frozen_now.value - sync_module.MAX_CATCH_UP
+    assert _link(engine).last_synced_at == frozen_now.value
+
+    later = frozen_now.value + timedelta(hours=1)
+    frozen_now.value = later
+    await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts[-1] == later - timedelta(hours=1) - OVERLAP
+    assert _link(engine).last_synced_at == later - timedelta(hours=1)

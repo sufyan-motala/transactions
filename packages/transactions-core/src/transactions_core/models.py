@@ -11,6 +11,9 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
+PARTIAL_FETCH_CODE = "client.incomplete_history"
+"""Issue code for older history that could not be fetched while newer history was."""
+
 
 @dataclass(frozen=True)
 class Connection:

@@ -129,6 +129,18 @@ may cover them.
 If a sync fails, the previous data stays visible and the problem is shown on the
 **Settings** page.
 
+A sync is stored in a single database transaction, so a sync that fails or is
+interrupted part-way leaves the previous accounts and transactions untouched. A
+problem with one account or bank is shown on **Settings** while the rest is
+still stored. Fetching a link is limited to 5 minutes. Requests that fail
+transiently (timeouts, connection errors, HTTP 5xx) are retried twice, after 2
+and 10 seconds, or after the server's `Retry-After` if that is 30 seconds or
+less. Rejected credentials, payment required and rate-limit (HTTP 429) responses
+are never retried; the next attempt is the next sync, after the cooldown. If
+only older windows of a catch-up sync fail, the newer data is kept, the gap is
+reported, and later syncs retry it until it is more than 270 days old. Messages shown on Settings have stored credentials, and the user
+info of any URL, masked.
+
 Provider servers must be reachable over HTTPS at a public internet address. A
 setup token or access URL pointing to a loopback, private (e.g. `192.168.x.x`),
 link-local or other non-public address is refused, including IPv6 addresses that
