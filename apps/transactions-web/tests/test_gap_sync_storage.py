@@ -232,12 +232,6 @@ def _sqlite_variable_limit() -> int:
 @pytest.mark.skipif(
     _sqlite_variable_limit() > 100_000, reason="this SQLite build allows too many variables to test cheaply"
 )
-@pytest.mark.xfail(
-    strict=True,
-    reason="Bug: _delete_vanished_pending binds every fetched transaction id in one NOT IN (...), so an account with "
-    "more ids in one sync window than SQLite's variable limit (32766 by default) fails with 'too many SQL variables' "
-    "on every sync. Lookups are batched by LOOKUP_BATCH; this delete is not.",
-)
 async def test_an_account_with_more_transactions_than_sqlites_variable_limit_still_syncs(
     sync_service, engine, user_id, fake_provider
 ):
@@ -250,3 +244,38 @@ async def test_an_account_with_more_transactions_than_sqlites_variable_limit_sti
 
     assert _link(engine).last_sync_error is None
     assert _count(engine, Transaction) == count
+
+
+def _pending(transaction_id: str, account_id: str = "ACT-1") -> CoreTransaction:
+    return CoreTransaction(
+        id=transaction_id,
+        connection_id="CON-1",
+        account_id=account_id,
+        amount=Decimal("-1.00"),
+        description=transaction_id,
+        posted_at=None,
+        pending=True,
+    )
+
+
+async def test_store_result_removes_vanished_pending_transactions_in_batches(
+    sync_service, engine, user_id, fake_provider
+):
+    """More vanished pending ids than one delete batch are all removed; nothing else is."""
+    vanished = [_pending(f"V{i}") for i in range(sync_module.LOOKUP_BATCH * 2 + 1)]
+    kept = [_transaction("T1"), _pending("P1"), _pending("P2", account_id="ACT-2")]
+    connections = [Connection(id="CON-1", name="Bank")]
+    fake_provider.result = FetchResult(connections, [_account(), _account("ACT-2")], kept + vanished, [])
+    await sync_service.connect(user_id, "fake", "token")
+    assert _count(engine, Transaction) == len(kept) + len(vanished)
+
+    # ACT-2 is absent from the new result, so its pending transaction stays.
+    with Session(engine) as session:
+        link = session.scalars(select(Link)).one()
+        sync_module.store_result(
+            session, link, FetchResult(connections, [_account()], [_transaction("T1"), _pending("P1")], []), NOW
+        )
+        session.commit()
+
+    with Session(engine) as session:
+        assert set(session.scalars(select(Transaction.external_id))) == {"T1", "P1", "P2"}

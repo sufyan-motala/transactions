@@ -334,10 +334,16 @@ def _upsert_transactions(
 
 
 def _delete_vanished_pending(session: Session, account: Account, seen_external_ids: set[str]) -> None:
-    session.execute(
-        delete(Transaction).where(
-            Transaction.account_id == account.id,
-            Transaction.pending.is_(True),
-            Transaction.external_id.not_in(seen_external_ids),
-        )
+    # The fetched ids can outnumber SQLite's bound-variable limit, so rather than one
+    # NOT IN (...) over them, find the stored pending ids that vanished and delete in batches.
+    pending_ids = session.scalars(
+        select(Transaction.external_id).where(Transaction.account_id == account.id, Transaction.pending.is_(True))
     )
+    vanished = [external_id for external_id in pending_ids if external_id not in seen_external_ids]
+    for start in range(0, len(vanished), LOOKUP_BATCH):
+        session.execute(
+            delete(Transaction).where(
+                Transaction.account_id == account.id,
+                Transaction.external_id.in_(vanished[start : start + LOOKUP_BATCH]),
+            )
+        )
