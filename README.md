@@ -325,6 +325,19 @@ Two opt-in test suites are left out of `uv run pytest`:
   reading the access URL from the repository secret of the same name. The suite
   makes one accounts request per run; SimpleFIN Bridge allows about 24 a day.
 
+CI also builds the Docker image and smoke-tests the running container before
+anything is published: the health check, the non-root user, migrations, data
+surviving a restart, demo mode, and page loads in Chromium. To run the same
+checks locally (needs Docker and the Chromium install above):
+
+```bash
+docker build -t transactions-web:smoke .
+scripts/smoke-image.sh transactions-web:smoke
+```
+
+It uses port 8000 and a `transactions-smoke` container and volume, which it
+removes afterwards.
+
 ### Changing the database schema
 
 Edit the models in `apps/transactions-web/src/transactions_web/models.py`, then
