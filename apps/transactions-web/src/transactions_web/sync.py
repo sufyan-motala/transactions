@@ -107,11 +107,11 @@ class SyncService:
 
                 # Committed before fetching, so the attempt counts towards the cooldown even if storing fails.
                 link.last_sync_attempt_at = now
-                start = (
-                    max(link.last_synced_at - OVERLAP, now - MAX_CATCH_UP)
-                    if link.last_synced_at
-                    else now - INITIAL_HISTORY
-                )
+                if link.last_synced_at:
+                    start = max(link.last_synced_at - OVERLAP, now - MAX_CATCH_UP)
+                    clamped = start > link.last_synced_at - OVERLAP
+                else:
+                    start, clamped = now - INITIAL_HISTORY, False
                 provider_name, encrypted_credentials = link.provider, link.encrypted_credentials
                 session.commit()
 
@@ -144,8 +144,9 @@ class SyncService:
                         error = UNEXPECTED_ERROR
                     else:
                         # An older window that failed is only refetched if the next sync starts before it, so
-                        # leave the watermark where it was until a sync gets the full history.
-                        if not any(issue.code == PARTIAL_FETCH_CODE for issue in result.issues):
+                        # leave the watermark where it was until a sync gets the full history. Once the start is
+                        # clamped, anything older is out of reach anyway, so advance rather than retry forever.
+                        if clamped or not any(issue.code == PARTIAL_FETCH_CODE for issue in result.issues):
                             link.last_synced_at = now
                         link.last_sync_error = None
                         link.sync_issues = [

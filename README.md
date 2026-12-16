@@ -137,8 +137,8 @@ transiently (timeouts, connection errors, HTTP 5xx) are retried twice, after 2
 and 10 seconds, or after the server's `Retry-After` if that is 30 seconds or
 less. Rejected credentials, payment required and rate-limit (HTTP 429) responses
 are never retried; the next attempt is the next sync, after the cooldown. If
-only older windows of a long first sync fail, the newer data is kept and the gap
-is reported. Messages shown on Settings have stored credentials, and the user
+only older windows of a catch-up sync fail, the newer data is kept, the gap is
+reported, and later syncs retry it until it is more than 270 days old. Messages shown on Settings have stored credentials, and the user
 info of any URL, masked.
 
 Provider servers must be reachable over HTTPS at a public internet address. A

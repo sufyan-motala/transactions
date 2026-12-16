@@ -657,8 +657,18 @@ async def test_catch_up_after_repeated_partial_fetches_is_bounded(
     link_id = _link(engine).id
     fake_provider.result = make_result([], [FetchIssue(PARTIAL_FETCH_CODE, "gap")])
 
-    frozen_now.value = NOW + timedelta(days=400)
-    fake_provider.result = make_result([])
+    frozen_now.value = NOW + timedelta(hours=1)
     await sync_service.sync_link(link_id)
+    assert _link(engine).last_synced_at == NOW
 
+    # The old window keeps failing; once the start is clamped the watermark advances instead of freezing.
+    frozen_now.value = NOW + timedelta(days=400)
+    await sync_service.sync_link(link_id)
     assert fake_provider.fetch_starts[-1] == frozen_now.value - sync_module.MAX_CATCH_UP
+    assert _link(engine).last_synced_at == frozen_now.value
+
+    later = frozen_now.value + timedelta(hours=1)
+    frozen_now.value = later
+    await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts[-1] == later - timedelta(hours=1) - OVERLAP
+    assert _link(engine).last_synced_at == later - timedelta(hours=1)
