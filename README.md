@@ -20,7 +20,9 @@ Supported providers:
 | --- | --- |
 | `packages/transactions-core` | Provider-neutral models, the provider interface and registry, and provider implementations |
 | `apps/transactions-web` | The web app: accounts, background sync and the transaction feed |
-| `apps/transactions-cli` | A command-line client for quick checks and scripting |
+| `apps/transactions-cli` | A command-line client (installed as the `finance` command) for quick checks and scripting |
+| `Dockerfile`, `docker-compose.yml`, `docker-compose.demo.yml` | The web app's image, the compose file for running it, and the compose file for hosting the public [demo](#-demo) |
+| `apps/transactions-web/src/transactions_web/migrations` | Alembic schema migrations, applied when the web app starts |
 
 ## 🚀 Run with Docker Compose
 
@@ -62,9 +64,9 @@ automatically when the container starts.
 | `SYNC_COOLDOWN_MINUTES` | `15` | Minimum time between syncs of a connection, including manual syncs. Protects provider rate limits. |
 | `SECURE_COOKIES` | `false` | Set to `true` when serving over HTTPS (e.g. behind a reverse proxy) so the session cookie is never sent over plain HTTP. Also sends HSTS, so browsers keep using HTTPS for a year. |
 | `TRUSTED_PROXIES` | *(empty)* | Comma-separated IP addresses or CIDR ranges of reverse proxies in front of the app, e.g. `192.0.2.0/24`. The client's IP is read from `X-Forwarded-For` only when the connection comes from one of these; otherwise the connection's own address is used and the header is ignored. Leave empty unless the app is only reachable through the proxy. |
-| `PORT` | `8000` | Port the server listens on inside the container. |
+| `PORT` | `8000` | Port the server listens on inside the container. `docker-compose.yml` publishes port `8000`, so if you change this, change its `ports` mapping to match. |
 | `DEMO_MODE` | `false` | Run as a public demo with sample data; see [Demo](#-demo). Never enable it for your own data. |
-| `DATABASE_URL` | SQLite in `$XDG_DATA_HOME/transactions-web` | SQLAlchemy URL, to store data elsewhere. |
+| `DATABASE_URL` | SQLite file `transactions.db` in `$XDG_DATA_HOME/transactions-web` | SQLAlchemy URL, to store data elsewhere. The image sets `XDG_DATA_HOME=/data`, so in Docker the database is `/data/transactions-web/transactions.db` in the `transaction_data` volume. |
 
 Failed logins are throttled for 15 minutes, counted three ways: 10 for one
 username from one client IP, 50 from one client IP across all usernames, and
@@ -97,8 +99,10 @@ background sync, which would be duplicated by additional workers.
 ### How syncing works
 
 Pages always load from the local database. Each connection is synced in the
-background every `SYNC_INTERVAL_MINUTES`, or when you press the refresh button,
-at most once per `SYNC_COOLDOWN_MINUTES`.
+background every `SYNC_INTERVAL_MINUTES` (due connections are looked for every
+5 minutes, and the interval is never shorter than `SYNC_COOLDOWN_MINUTES`), or
+when you press the refresh button, at most once per `SYNC_COOLDOWN_MINUTES`. A
+failed attempt counts towards the cooldown too.
 
 The first sync fetches 90 days of history. Later syncs re-fetch from two weeks
 before the last successful sync, so late-posting and amended transactions are
@@ -204,6 +208,10 @@ demo, also add Cloudflare rate limiting rules in front of it.
 The CLI talks to the provider directly and keeps nothing but the credentials,
 which are encrypted with a key stored in your system keyring.
 
+The package is `transactions-cli`; the command it installs is `finance`, run
+from the repository with `uv run finance` (there is no `transactions-cli`
+command).
+
 ```bash
 uv run finance setup --token <SETUP_TOKEN>   # connect (replaces any existing connection)
 uv run finance accounts                      # balances
@@ -212,25 +220,36 @@ uv run finance view --days 30                # recent transactions, newest first
 
 | Command | Options |
 | --- | --- |
-| `setup [PROVIDER]` | `--token`, `-t` *(required)*: one-time setup token. `PROVIDER` defaults to `simplefin`; `demo` gives sample data, and its token is any word: the same word gives the same data. |
+| `setup [PROVIDER]` | `--token`, `-t` *(required)*: one-time setup token. `PROVIDER` defaults to `simplefin`; `demo` gives sample data, and its token is any word: the same word gives the same data, except that an empty token or `random` gives random data each time. |
 | `accounts` | `--json`: print JSON instead of a table. |
 | `view` | `--days`, `-d` (default `30`): days of history. `--json`: print JSON instead of a table. |
 
-JSON output keeps amounts exact as strings and dates in ISO 8601. Warnings from
-the provider are printed to stderr, so JSON can be piped straight into `jq`.
+JSON output keeps amounts exact as strings and dates in ISO 8601. `accounts --json`
+prints an object with `connections`, `accounts` and `issues`; `view --json` prints
+one with `transactions` and `issues`. Warnings from the provider are printed to
+stderr, so JSON can be piped straight into `jq`.
+
+Exit codes: `0` on success; `1` when the command fails (nothing configured,
+unreadable config or key, unknown provider, or a provider error), with the reason
+on stderr; `2` for invalid usage, such as a missing `--token` or a negative
+`--days`. `accounts` and `view` fetch live from the provider each time, so they
+need network access, except with the `demo` provider.
 
 ### Machines without a keyring
 
 On servers and in cron jobs, where there is no system keyring, provide the
-encryption key through an environment variable instead:
+encryption key through an environment variable instead (at least 32 characters;
+it takes precedence over the keyring):
 
 ```bash
 export TRANSACTIONS_CLI_KEY=$(openssl rand -hex 32)   # store this securely; it must stay the same
 uv run finance setup --token <SETUP_TOKEN>
 ```
 
-The configuration is stored in `$XDG_CONFIG_HOME/transactions-cli/config.json`
-(default `~/.config/...`), readable only by you.
+Keep it set for every later command too, or the stored credentials can't be
+decrypted. The configuration (the provider name and the encrypted credentials) is
+stored in `$XDG_CONFIG_HOME/transactions-cli/config.json` (default
+`~/.config/transactions-cli/config.json`), readable only by you.
 
 ---
 
@@ -242,6 +261,8 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then:
 uv sync                                   # install all packages and dev tools
 SECRET_KEY=$(openssl rand -hex 32) uv run web   # http://127.0.0.1:8000, reloads on changes
 ```
+
+`uv run web` listens on `HOST` (default `127.0.0.1`) and `PORT` (default `8000`).
 
 Locally the database is stored in your user data directory
 (`~/.local/share/transactions-web` by default).
@@ -323,10 +344,13 @@ upgrade instead.
    with a subclass of `Provider` that sets `name`, `display_name` and `description`
    (and `sample_data = True` only if it generates data rather than connecting to a
    real provider), and implements:
-   - `connect(setup_token)`: exchange a setup token for credentials
-   - `fetch(start, end)`: return a `FetchResult`
+   - `async classmethod connect(setup_token, client)`: exchange a setup token for
+     credentials, using the caller's `httpx.AsyncClient`
+   - `async fetch(start, end=None)`: return a `FetchResult` for `[start, end)`;
+     `end` defaults to now. Raise a `ProviderError` subclass only when nothing
+     usable could be fetched, and report partial failures as `FetchResult.issues`
 2. Before requesting any URL that comes from a setup token or from the provider's
-   server, call `transactions_core.network.ensure_public_url`. It rejects URLs
+   server, await `transactions_core.network.ensure_public_url`. It rejects URLs
    that aren't HTTPS or whose host resolves to a loopback, private, link-local or
    otherwise non-public address, so a token can't plainly make the server request
    its own network (DNS rebinding isn't covered; see above).
