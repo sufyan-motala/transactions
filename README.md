@@ -268,6 +268,55 @@ uv run alembic -c apps/transactions-web/alembic.ini revision --autogenerate -m "
 
 The app applies new migrations on startup.
 
+### Backup and restore
+
+Everything the web app stores is in one SQLite database plus your `SECRET_KEY`.
+Back up both. In Docker the database is `/data/transactions-web/transactions.db`
+in the `transaction_data` volume (the image sets `XDG_DATA_HOME=/data`); outside
+Docker it is `transactions.db` in `$XDG_DATA_HOME/transactions-web`, or wherever
+`DATABASE_URL` points.
+
+The database runs in WAL mode with foreign keys enforced, and uses the
+defaults for `synchronous` (`FULL`) and `busy_timeout` (5 seconds, from Python's
+`sqlite3`). In WAL mode, recent commits live in `transactions.db-wal` until a
+checkpoint, so **never copy a running app's `transactions.db` with plain `cp`,
+`docker cp` or a volume snapshot**: you get a file that is missing recent
+writes, or a torn one. Take an online backup instead, which is consistent while
+the app keeps running:
+
+```bash
+docker compose exec web python -c "import sqlite3; s = sqlite3.connect('/data/transactions-web/transactions.db'); d = sqlite3.connect('/data/transactions-web/backup.db'); s.backup(d); d.close()"
+docker compose cp web:/data/transactions-web/backup.db ./transactions-backup.db
+docker compose exec web rm /data/transactions-web/backup.db
+```
+
+(`sqlite3 transactions.db ".backup backup.db"` or `VACUUM INTO 'backup.db'` do
+the same where the `sqlite3` tool is available. Replace `web` with your compose
+service name.) If you must copy files, stop the app first (`docker compose stop`)
+and copy `transactions.db` together with any `-wal` and `-shm` files beside it.
+
+**The secret key is part of the backup.** Provider credentials are encrypted
+in the database with a key derived from `SECRET_KEY`, and sessions are signed
+with it. A database backup without the same `SECRET_KEY` restores your
+transactions but not your connections: every one has to be added again. Store
+`.env` (or at least `SECRET_KEY`) in a password manager, separate from the
+database backup, since together they expose your bank credentials.
+
+To restore:
+
+1. Stop the app: `docker compose stop`.
+2. Put the same `SECRET_KEY` in `.env`.
+3. Replace the database with the backup, and delete any stale
+   `transactions.db-wal` and `transactions.db-shm` beside it. For example, with
+   a temporary container: `docker compose run --rm --no-deps -v "$PWD:/backup" --entrypoint sh web -c "rm -f /data/transactions-web/transactions.db-*; cp /backup/transactions-backup.db /data/transactions-web/transactions.db"`.
+4. Start the app: `docker compose up -d`. Migrations run on startup, so a backup
+   from an older version is upgraded; a backup from a newer version is not
+   supported.
+
+A migration that fails is rolled back as a whole, so the database stays at its
+previous schema. Downgrading is not supported: restore a backup taken before the
+upgrade instead.
+
 ### Adding a provider
 
 1. Create a module under `packages/transactions-core/src/transactions_core/providers/`
