@@ -13,7 +13,8 @@ from transactions_web.models import User
 from transactions_web.queries import PAGE_SIZE
 from transactions_web.sync import SyncService
 
-NOW = datetime.now(UTC)
+NOW = datetime(2026, 10, 15, 16, 0, tzinfo=UTC)
+"""Mid-month, so a page of transactions minutes apart never spans two months."""
 
 
 def _find(pattern: str, text: str) -> str:

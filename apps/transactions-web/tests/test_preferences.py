@@ -1,10 +1,26 @@
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
+from typing import Self
 
 import pytest
 
+from transactions_web.routes import dashboard as dashboard_routes
+
 HTMX = {"HX-Request": "true"}
-NOW = datetime.now(UTC)
+NOW = datetime(2026, 10, 15, 16, 0, tzinfo=UTC)
+"""Mid-month, so the transactions an hour or two earlier fall in the current month."""
+
+
+@pytest.fixture(autouse=True)
+def frozen_dashboard_clock(monkeypatch):
+    """Pins the dashboard's "now" to ``NOW``, so the current month can't roll over mid-test."""
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(NOW.timestamp(), tz)
+
+    monkeypatch.setattr(dashboard_routes, "datetime", FrozenDatetime)
 
 
 @pytest.fixture

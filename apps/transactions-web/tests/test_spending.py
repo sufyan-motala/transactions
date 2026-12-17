@@ -1,6 +1,7 @@
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from decimal import Decimal
+from typing import Self
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -10,12 +11,25 @@ from sqlalchemy.orm import Session
 from transactions_core import Account, Connection, FetchResult, Transaction
 from transactions_web.models import Account as AccountRow
 from transactions_web.months import month_bounds, month_label
+from transactions_web.routes import dashboard as dashboard_routes
 from transactions_web.templating import format_totals
 
 TORONTO = ZoneInfo("America/Toronto")  # The test settings' time zone.
 NOW = datetime.now(UTC)
 THIS_MONTH_START, _ = month_bounds(NOW, TORONTO)
 LAST_MONTH = THIS_MONTH_START - timedelta(days=10)
+
+
+@pytest.fixture(autouse=True)
+def frozen_dashboard_clock(monkeypatch):
+    """Pins the dashboard's "now" to ``NOW``, so the current month can't roll over mid-test."""
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(NOW.timestamp(), tz)
+
+    monkeypatch.setattr(dashboard_routes, "datetime", FrozenDatetime)
 
 
 def _account(account_id: str, currency: str) -> Account:
