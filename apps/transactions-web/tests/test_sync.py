@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -8,6 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from transactions_core import PARTIAL_FETCH_CODE, AuthenticationError, FetchIssue, FetchResult, ProviderUnavailableError
+from transactions_core.security import Encryptor
 from transactions_web import sync as sync_module
 from transactions_web.models import Account, Connection, Link, Transaction
 from transactions_web.sync import INITIAL_HISTORY, OVERLAP
@@ -237,6 +240,49 @@ async def test_undecryptable_credentials_are_recorded_and_keep_data(
     assert link.last_synced_at == NOW
     assert set(_transactions(engine)) == {"T1"}
     assert len(fake_provider.fetch_starts) == fetches
+
+
+@pytest.mark.parametrize("sync_all", ["sync_user", "sync_due"])
+async def test_credentials_from_another_key_fail_alone_and_leak_nothing(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction, caplog, sync_all
+):
+    fake_provider.result = make_result([make_transaction("T1", NOW)])
+    await sync_service.connect(user_id, "fake", "token")
+    healthy_id = _link(engine).id
+    # As if SECRET_KEY changed after this link was connected.
+    secret = "https://user:rotated-password@bank.example/simplefin"
+    with Session(engine) as session:
+        stale = Link(
+            user_id=user_id,
+            provider="fake",
+            encrypted_credentials=Encryptor.from_secret("a-different-secret-key-also-long").encrypt(
+                json.dumps({"token": secret})
+            ),
+        )
+        session.add(stale)
+        session.commit()
+        stale_id = stale.id
+    fetches = len(fake_provider.fetch_starts)
+
+    later = NOW + timedelta(hours=1)
+    frozen_now.value = later
+    fake_provider.result = make_result([make_transaction("T1", NOW), make_transaction("T2", later)])
+    with caplog.at_level(logging.DEBUG):
+        if sync_all == "sync_user":
+            assert await sync_service.sync_user(user_id) is True
+        else:
+            await sync_service.sync_due(timedelta(minutes=30))
+
+    with Session(engine) as session:
+        healthy, stale = session.get_one(Link, healthy_id), session.get_one(Link, stale_id)
+    assert (healthy.last_synced_at, healthy.last_sync_error) == (later, None)
+    assert set(_transactions(engine)) == {"T1", "T2"}
+    assert len(fake_provider.fetch_starts) == fetches + 1
+    assert stale.last_sync_error == "Stored credentials could not be decrypted; SECRET_KEY may have changed. Reconnect."
+    assert stale.last_sync_attempt_at == later
+    assert stale.last_synced_at is None
+    assert "rotated-password" not in caplog.text
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 async def test_sync_user_respects_cooldown(sync_service, user_id, fake_provider, frozen_now):
