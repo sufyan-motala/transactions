@@ -4,6 +4,7 @@ Users and data are written straight into the live server's database, so every te
 exactly which months, rows and page boundaries it gets (demo mode's sample data is random).
 """
 
+import re
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,7 +27,7 @@ OCTOBER = "October 2026"
 NOVEMBER_ROWS = 30
 OCTOBER_ROWS = 100
 TOTAL_ROWS = NOVEMBER_ROWS + OCTOBER_ROWS
-LOADER = "[hx-trigger='intersect once']"
+LOADER = "[hx-get^='/transactions?before=']"
 LONG_NAME = "Very long merchant name " * 8 + "SupercalifragilisticexpialidociousUnbrokenWordWithoutAnySpacesAtAll"
 
 assert TOTAL_ROWS > 2 * PAGE_SIZE, "the data must span at least three pages"
@@ -272,6 +273,42 @@ def test_collapsing_months_brings_the_loader_into_view(page: Page, seeded: Seede
     expect(page.locator(LOADER)).to_have_count(0)
     _assert_all_hidden(page, OCTOBER)
     _assert_all_hidden(page, NOVEMBER)
+
+
+@pytest.mark.parametrize("failure", ["server error", "network error"])
+def test_loader_retries_after_a_failed_page(
+    page: Page, seeded: Seeded, browser_errors: list[str], failure: str
+) -> None:
+    """A failed next-page request must not leave the loader spinning for good: scrolling to it retries."""
+    failed: list[str] = []
+
+    def fail_once(route) -> None:
+        if failed:
+            route.continue_()
+            return
+        failed.append(route.request.url)
+        if failure == "server error":
+            route.fulfill(status=500, body="boom")
+        else:
+            route.abort()
+
+    page.route("**/transactions?before=*", fail_once)
+    event = "requestfinished" if failure == "server error" else "requestfailed"
+    with page.expect_event(event, lambda request: "/transactions?before=" in request.url):
+        page.locator(LOADER).scroll_into_view_if_needed()
+    expect(page.locator(LOADER)).not_to_have_class(re.compile(r"\bhtmx-request\b"))
+    rows = page.locator("li[data-month-row]")
+    expect(rows).to_have_count(PAGE_SIZE)
+
+    # Scroll away and back, as a user would.
+    page.evaluate("window.scrollTo(0, 0)")
+    expect(page.locator(LOADER)).not_to_be_in_viewport()
+    page.locator(LOADER).scroll_into_view_if_needed()
+    expect(rows).to_have_count(2 * PAGE_SIZE)
+    assert len(failed) == 1
+    # The failure itself is logged by the browser and htmx; that is expected here.
+    assert browser_errors
+    browser_errors.clear()
 
 
 # ---------- Toasts ----------
