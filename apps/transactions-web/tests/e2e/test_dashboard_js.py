@@ -176,7 +176,9 @@ def _load_everything(page: Page) -> None:
             arg=[LOADER, "li[data-month-row]", min(loaded, TOTAL_ROWS)],
             polling=250,
         )
-        expect(rows).to_have_count(min(loaded, TOTAL_ROWS))
+    # Not counted page by page: a loader that lands on screen (e.g. under a collapsed month)
+    # fetches the next page by itself, so more than one page can arrive between polls.
+    expect(rows).to_have_count(TOTAL_ROWS)
     expect(page.locator(LOADER)).to_have_count(0)
 
 
