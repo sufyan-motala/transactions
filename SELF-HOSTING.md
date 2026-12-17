@@ -239,10 +239,23 @@ protect the app with Cloudflare Access if it's only for you.
 
 ## Backups and restore
 
-See [Backup and restore](README.md#backup-and-restore) in the README: back up
-the database with SQLite's online backup (not a plain copy, it runs in WAL mode)
-and keep `SECRET_KEY` separately; without it, every provider must be reconnected
-(SimpleFIN setup tokens are one-time, so that means a new token per connection).
+Take an online backup with the bundled command while the app runs (it uses
+SQLite's online backup API, so it is safe in WAL mode, unlike a plain copy), then
+copy it out of the container:
+
+```bash
+docker compose exec web transactions-web-backup /data/transactions-web/backup.db
+docker compose cp web:/data/transactions-web/backup.db ./transactions-backup.db
+docker compose exec web rm /data/transactions-web/backup.db
+```
+
+It finds the database from `DATABASE_URL` like the app, checks the copy with
+`PRAGMA integrity_check`, never overwrites an existing file without `--force`,
+and exits non-zero on any failure. See
+[Backup and restore](README.md#backup-and-restore) in the README for details
+and how to restore. Keep `SECRET_KEY` separately; without it, every provider
+must be reconnected (SimpleFIN setup tokens are one-time, so that means a new
+token per connection).
 
 ## Upgrades
 
