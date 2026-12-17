@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -123,6 +124,54 @@ async def test_deletes_pending_transactions_that_vanish(
     await sync_service.sync_link(_link(engine).id)
 
     assert set(_transactions(engine)) == {"POSTED"}
+
+
+async def test_refetches_back_to_the_oldest_pending_transaction(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    # Providers return only transactions dated inside the requested window, so a pending one dated before the
+    # usual re-sync start must still be asked about, or it would be deleted as vanished while still pending.
+    before_window = NOW - OVERLAP - timedelta(days=5)
+    old_posted = replace(make_transaction("OLD-PENDING-POSTED", before_window), pending=True)
+    old_transacted = make_transaction("OLD-PENDING-TRANSACTED", None, transacted_at=before_window - timedelta(days=1))
+    in_window = replace(make_transaction("NEW-PENDING", NOW - timedelta(days=2)), pending=True)
+    fake_provider.result = make_result([old_posted, old_transacted, in_window])
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(days=1)
+    fake_provider.result = make_result([old_posted, old_transacted])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert fake_provider.fetch_starts[-1] == before_window - timedelta(days=1)
+    assert set(_transactions(engine)) == {"OLD-PENDING-POSTED", "OLD-PENDING-TRANSACTED"}
+
+
+async def test_pending_transactions_widen_the_window_at_most_to_the_initial_history(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    # Connected before the pending row was this old: the first sync can't fetch past INITIAL_HISTORY.
+    ancient = NOW - INITIAL_HISTORY + timedelta(days=1)
+    fake_provider.result = make_result([replace(make_transaction("ANCIENT-PENDING", ancient), pending=True)])
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(days=30)
+    fake_provider.result = make_result([])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert fake_provider.fetch_starts[-1] == frozen_now.value - INITIAL_HISTORY
+    assert _transactions(engine) == {}
+
+
+async def test_posted_transactions_do_not_widen_the_window(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("OLD-POSTED", NOW - timedelta(days=60))])
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(days=1)
+    await sync_service.sync_link(_link(engine).id)
+
+    assert fake_provider.fetch_starts[-1] == NOW - OVERLAP
 
 
 async def test_keeps_pending_transactions_when_account_reports_an_issue(
