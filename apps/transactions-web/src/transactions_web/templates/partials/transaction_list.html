@@ -72,7 +72,8 @@
 {% if next_cursor %}
 {# `intersect` rather than `revealed`: it also fires when collapsing a month brings the loader into view without scrolling.
    Not `once`: a failed request leaves the loader in place, and it must load again when scrolled back into view.
-   A successful load replaces it, so it never fetches a page twice. #}
+   No page is fetched twice: htmx queues a re-trigger while a request is in flight and drops it once a
+   successful load has replaced the loader. #}
 <div hx-get="/transactions?before={{ next_cursor.id }}&amp;at={{ next_cursor.occurred_at.isoformat() | urlencode }}" hx-trigger="intersect" hx-swap="outerHTML" class="py-6 flex justify-center text-gray-400" role="status">
   <span class="sr-only">Loading more transactions</span>
   {{ ui.spinner("w-5 h-5") }}
