@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
 import httpx
-from sqlalchemy import Engine, delete, or_, select
+from sqlalchemy import Engine, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from transactions_core import PARTIAL_FETCH_CODE, FetchResult, ProviderError, get_provider_class
@@ -110,6 +110,11 @@ class SyncService:
                 if link.last_synced_at:
                     start = max(link.last_synced_at - OVERLAP, now - MAX_CATCH_UP)
                     clamped = start > link.last_synced_at - OVERLAP
+                    # Providers return only transactions dated inside the window, and a stored pending one the
+                    # fetch didn't ask about would be deleted as vanished, so reach back to the oldest of them. Only as
+                    # far as a first sync goes: older ones are stale, and a wider window costs provider requests.
+                    if (oldest := _oldest_pending(session, link_id)) is not None:
+                        start = min(start, max(oldest, now - INITIAL_HISTORY))
                 else:
                     start, clamped = now - INITIAL_HISTORY, False
                 provider_name, encrypted_credentials = link.provider, link.encrypted_credentials
@@ -331,6 +336,17 @@ def _upsert_transactions(
         session.add(row)
         seen[account.id].add(transaction.id)
     return seen
+
+
+def _oldest_pending(session: Session, link_id: int) -> datetime | None:
+    """The earliest date (posted or transacted) of the link's stored pending transactions."""
+    dates = session.execute(
+        select(func.min(Transaction.posted_at), func.min(Transaction.transacted_at))
+        .join(Account, Transaction.account_id == Account.id)
+        .join(Connection, Account.connection_id == Connection.id)
+        .where(Connection.link_id == link_id, Transaction.pending.is_(True))
+    ).one()
+    return min((date for date in dates if date is not None), default=None)
 
 
 def _delete_vanished_pending(session: Session, account: Account, seen_external_ids: set[str]) -> None:
