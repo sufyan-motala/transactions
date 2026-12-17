@@ -9,7 +9,7 @@
 <div class="p-6 max-w-3xl mx-auto w-full space-y-10">
   <div class="bg-gray-900/50 rounded-2xl p-6 border border-white/5 flex justify-between items-center">
     <div>
-      <div class="text-[10px] text-gray-500 uppercase tracking-widest font-bold mb-1">Signed in as</div>
+      <div class="text-[10px] text-gray-400 uppercase tracking-widest font-bold mb-1">Signed in as</div>
       <div class="text-white font-medium text-lg">{{ user.username }}</div>
     </div>
     <form action="/logout" method="post">
@@ -38,7 +38,7 @@
       {% for summary in links %}
       {% include "partials/link_card.html" %}
       {% else %}
-      <div class="text-sm text-gray-500 italic text-center py-4">No connections yet. Add one above.</div>
+      <div class="text-sm text-gray-400 italic text-center py-4">No connections yet. Add one above.</div>
       {% endfor %}
     </div>
   </div>

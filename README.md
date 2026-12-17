@@ -313,7 +313,9 @@ Two opt-in test suites are left out of `uv run pytest`:
 
 - **Browser tests** drive the web app in Chromium. Install it once with
   `uv run playwright install chromium`, then run `uv run pytest -m e2e`. CI runs
-  them on every push and pull request.
+  them on every push and pull request. They include axe-core accessibility
+  scans of every page (failing on serious or critical WCAG 2.1 A/AA issues)
+  and keyboard-only checks.
 - **Live tests** check the SimpleFIN provider against SimpleFIN Bridge's public
   demo: `uv run pytest -m live`. Most of them need `SIMPLEFIN_DEMO_ACCESS_URL`
   and are skipped without it. To get one, copy the demo setup token from the
