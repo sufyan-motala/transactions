@@ -79,9 +79,60 @@ jobs:
           name: playwright-traces
           path: test-results
 
+  # Builds the image (amd64 only) and runs it as the compose files do: health check,
+  # non-root user, migrations, data surviving a restart, demo mode, and real page
+  # loads in Chromium. See scripts/smoke-image.sh for the full list.
+  image:
+    name: Docker image smoke test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      # Its own cache scope, so this amd64-only build doesn't replace the cache of the
+      # multi-arch build in `publish`.
+      - name: Build Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: transactions-web:smoke
+          cache-from: type=gha,scope=image-smoke
+          cache-to: type=gha,scope=image-smoke,mode=max
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2 (no major tags since v8)
+        with:
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+
+      - name: Install Chromium headless shell
+        run: uv run playwright install --with-deps --only-shell chromium
+
+      - name: Smoke-test the image
+        run: scripts/smoke-image.sh transactions-web:smoke
+
   publish:
     name: Build and Push Docker Image
-    needs: [test, e2e]
+    needs: [test, e2e, image]
     permissions:
       contents: read
     if: github.event_name != 'pull_request'
