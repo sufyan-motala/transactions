@@ -293,8 +293,8 @@ def test_loader_retries_after_a_failed_page(
             route.abort()
 
     page.route("**/transactions?before=*", fail_once)
-    wait = page.expect_request_finished if failure == "server error" else page.expect_request_failed
-    with wait(lambda request: "/transactions?before=" in request.url):
+    event = "requestfinished" if failure == "server error" else "requestfailed"
+    with page.expect_event(event, lambda request: "/transactions?before=" in request.url):
         page.locator(LOADER).scroll_into_view_if_needed()
     expect(page.locator(LOADER)).not_to_have_class(re.compile(r"\bhtmx-request\b"))
     rows = page.locator("li[data-month-row]")
