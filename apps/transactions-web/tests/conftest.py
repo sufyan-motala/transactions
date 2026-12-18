@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import ClassVar
 from zoneinfo import ZoneInfo
 
+import bcrypt
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -23,6 +24,7 @@ from transactions_core import (
 )
 from transactions_core.providers.registry import PROVIDERS
 from transactions_core.security import Encryptor
+from transactions_web import auth
 from transactions_web.app import create_app
 from transactions_web.config import Settings
 from transactions_web.db import create_db_engine, run_migrations
@@ -96,6 +98,28 @@ def make_transaction_fixture() -> Callable[..., Transaction]:
 @pytest.fixture(name="make_result")
 def make_result_fixture() -> Callable[..., FetchResult]:
     return make_result
+
+
+FAST_BCRYPT_ROUNDS = 4
+"""bcrypt's minimum cost. Its default, 12, makes each hash or check take a fifth of a second."""
+_real_gensalt = bcrypt.gensalt
+_FAST_DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"dummy", _real_gensalt(FAST_BCRYPT_ROUNDS)).decode()
+
+
+def _fast_gensalt(rounds: int = FAST_BCRYPT_ROUNDS, prefix: bytes = b"2b") -> bytes:
+    return _real_gensalt(rounds, prefix)
+
+
+@pytest.fixture(autouse=True)
+def fast_password_hashing(monkeypatch):
+    """Hash passwords at bcrypt's minimum cost, so the many sign-ups and logins in tests stay fast.
+
+    Only the default cost changes: hashes are still real bcrypt, checked by ``bcrypt.checkpw``, and
+    callers that pass their own ``rounds`` keep it. The unknown-username dummy hash gets the same cost
+    as the users' hashes, as in production.
+    """
+    monkeypatch.setattr(bcrypt, "gensalt", _fast_gensalt)
+    monkeypatch.setattr(auth, "_DUMMY_PASSWORD_HASH", _FAST_DUMMY_PASSWORD_HASH)
 
 
 @pytest.fixture
