@@ -366,18 +366,31 @@ defaults for `synchronous` (`FULL`) and `busy_timeout` (5 seconds, from Python's
 checkpoint, so **never copy a running app's `transactions.db` with plain `cp`,
 `docker cp` or a volume snapshot**: you get a file that is missing recent
 writes, or a torn one. Take an online backup instead, which is consistent while
-the app keeps running:
+the app keeps running, with the bundled `transactions-web-backup` command:
 
 ```bash
-docker compose exec web python -c "import sqlite3; s = sqlite3.connect('/data/transactions-web/transactions.db'); d = sqlite3.connect('/data/transactions-web/backup.db'); s.backup(d); d.close()"
+docker compose exec web transactions-web-backup /data/transactions-web/backup.db
 docker compose cp web:/data/transactions-web/backup.db ./transactions-backup.db
 docker compose exec web rm /data/transactions-web/backup.db
 ```
 
-(`sqlite3 transactions.db ".backup backup.db"` or `VACUUM INTO 'backup.db'` do
-the same where the `sqlite3` tool is available. Replace `web` with your compose
-service name.) If you must copy files, stop the app first (`docker compose stop`)
-and copy `transactions.db` together with any `-wal` and `-shm` files beside it.
+(Replace `web` with your compose service name. Outside Docker, run
+`uv run transactions-web-backup transactions-backup.db`, or
+`python -m transactions_web.backup <file>`.) The command finds the database the
+same way the app does, from `DATABASE_URL` or `XDG_DATA_HOME`, and doesn't need
+`SECRET_KEY`. It uses SQLite's online backup API, writes the copy to a temporary
+file beside the destination, runs `PRAGMA integrity_check` on it and only then
+moves it into place, as a single self-contained file (not in WAL mode). It
+refuses to overwrite an existing file unless you pass `--force`, refuses to
+write over the database itself, and supports only SQLite. It exits with 0 on
+success, 1 if the backup failed (database missing, SQLite error, failed
+integrity check; nothing is written) and 2 for invalid usage (bad arguments, a
+non-SQLite `DATABASE_URL`, an existing destination without `--force`).
+
+`sqlite3 transactions.db ".backup backup.db"` or `VACUUM INTO 'backup.db'` do
+the same where the `sqlite3` tool is available. If you must copy files, stop the
+app first (`docker compose stop`) and copy `transactions.db` together with any
+`-wal` and `-shm` files beside it.
 
 **The secret key is part of the backup.** Provider credentials are encrypted
 in the database with a key derived from `SECRET_KEY`, and sessions are signed

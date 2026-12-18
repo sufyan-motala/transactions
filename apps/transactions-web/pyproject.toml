@@ -21,6 +21,7 @@ dependencies = [
 
 [project.scripts]
 web = "transactions_web.main:start"
+transactions-web-backup = "transactions_web.backup:start"
 
 [build-system]
 requires = ["hatchling"]
