@@ -5,6 +5,8 @@ fill the app's memory.
 """
 
 import base64
+import functools
+import gzip
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 
@@ -61,12 +63,12 @@ async def test_connect_refuses_an_oversized_claim_response(client, router):
 
 
 async def test_fetch_refuses_an_oversized_account_set(client, router, monkeypatch):
-    monkeypatch.setattr(simplefin, "MAX_ACCOUNTS_BYTES", 64 * 1024, raising=False)
+    monkeypatch.setattr(simplefin, "MAX_ACCOUNTS_BYTES", 1024 * 1024)
     route = router.get(url__startswith=ACCOUNTS_URL).mock(
-        side_effect=lambda request: httpx.Response(200, content=_endless(64 * 1024))
+        side_effect=lambda request: httpx.Response(200, content=_endless(1024 * 1024))
     )
 
-    with pytest.raises(ProviderUnavailableError, match="too large"):
+    with pytest.raises(ProviderUnavailableError, match=r"too large \(over 1 MiB\)"):
         await SimpleFinProvider({"access_url": ACCESS_URL}, client).fetch(datetime(2026, 1, 1, tzinfo=UTC))
     # Not transient: asking again would only download the same oversized body.
     assert route.call_count == 1
@@ -78,3 +80,42 @@ async def test_fetch_reads_an_account_set_within_the_limit(client, router):
     result = await SimpleFinProvider({"access_url": ACCESS_URL}, client).fetch(datetime(2026, 1, 1, tzinfo=UTC))
 
     assert result.accounts == [] and result.issues == []
+
+
+@functools.cache
+def _gzip_bomb() -> bytes:
+    """A few hundred bytes on the wire that decode, through two layers of gzip, to twice the Account Set cap."""
+    return gzip.compress(gzip.compress(b"\0" * (2 * simplefin.MAX_ACCOUNTS_BYTES), compresslevel=9), compresslevel=9)
+
+
+async def test_requests_ask_for_an_uncompressed_body(client, router):
+    claim = router.post(CLAIM_URL).respond(text=ACCESS_URL)
+    accounts = router.get(url__startswith=ACCOUNTS_URL).respond(json={"errlist": [], "connections": [], "accounts": []})
+    token = base64.b64encode(CLAIM_URL.encode()).decode()
+
+    credentials = await SimpleFinProvider.connect(token, client)
+    await SimpleFinProvider(credentials, client).fetch(datetime(2026, 1, 1, tzinfo=UTC))
+
+    assert claim.calls.last.request.headers["Accept-Encoding"] == "identity"
+    assert accounts.calls.last.request.headers["Accept-Encoding"] == "identity"
+
+
+async def test_fetch_refuses_a_decompression_bomb(client, router):
+    bomb = _gzip_bomb()
+    assert len(bomb) < 1024 * 1024
+    router.get(url__startswith=ACCOUNTS_URL).mock(
+        side_effect=lambda request: httpx.Response(200, content=bomb, headers={"Content-Encoding": "gzip, gzip"})
+    )
+
+    with pytest.raises(ProviderUnavailableError, match="compressed"):
+        await SimpleFinProvider({"access_url": ACCESS_URL}, client).fetch(datetime(2026, 1, 1, tzinfo=UTC))
+
+
+async def test_connect_refuses_a_decompression_bomb(client, router):
+    router.post(CLAIM_URL).mock(
+        return_value=httpx.Response(200, content=_gzip_bomb(), headers={"Content-Encoding": "gzip, gzip"})
+    )
+    token = base64.b64encode(CLAIM_URL.encode()).decode()
+
+    with pytest.raises(ProviderUnavailableError, match="compressed"):
+        await SimpleFinProvider.connect(token, client)

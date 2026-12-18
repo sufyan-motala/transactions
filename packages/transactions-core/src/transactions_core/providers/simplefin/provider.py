@@ -15,7 +15,7 @@ from ...errors import (
     ProviderUnavailableError,
 )
 from ...models import PARTIAL_FETCH_CODE, Account, Connection, FetchIssue, FetchResult, Transaction
-from ...network import ensure_public_url, read_limited
+from ...network import IDENTITY_ENCODING, ensure_public_url, read_limited
 from ..base import Credentials, Provider
 from .parsing import parse_account_set
 
@@ -52,7 +52,7 @@ class SimpleFinProvider(Provider):
         claim_url = _decode_setup_token(setup_token)
         await ensure_public_url(claim_url)
         try:
-            async with client.stream("POST", claim_url) as response:
+            async with client.stream("POST", claim_url, headers=IDENTITY_ENCODING) as response:
                 body = b"" if response.is_error else await read_limited(response, MAX_CLAIM_BYTES)
         except httpx.HTTPError as e:
             raise ProviderUnavailableError("Could not reach the SimpleFIN server to claim the token.") from e
@@ -131,7 +131,9 @@ class SimpleFinProvider(Provider):
             "version": PROTOCOL_VERSION,
         }
         try:
-            async with self.client.stream("GET", f"{base_url}/accounts", params=params, auth=auth) as response:
+            async with self.client.stream(
+                "GET", f"{base_url}/accounts", params=params, auth=auth, headers=IDENTITY_ENCODING
+            ) as response:
                 body = b"" if response.is_error else await read_limited(response, MAX_ACCOUNTS_BYTES)
         except httpx.TimeoutException as e:
             raise _Transient(ProviderUnavailableError("The SimpleFIN server took too long to respond.")) from e
