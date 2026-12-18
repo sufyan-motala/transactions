@@ -155,6 +155,12 @@ provider requests, since a proxy would resolve the host itself. There is no
 setting to allow private addresses, so a SimpleFIN bridge on your own network
 isn't supported.
 
+SimpleFIN responses are size-capped, since the server is whoever the setup token
+names: the claim response at 64 KiB and the accounts response at 64 MiB. A larger
+body is refused as a provider error, as is any response that declares a
+compressed `Content-Encoding` (requests send `Accept-Encoding: identity`), so a
+compression bomb can't fill the app's memory.
+
 ### Spending totals and preferences
 
 The dashboard shows how much was spent so far this month, and each month in the
