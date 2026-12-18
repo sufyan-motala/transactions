@@ -147,6 +147,36 @@ def create_provider_transport(inner: httpcore.AsyncNetworkBackend | None = None)
     return transport
 
 
+IDENTITY_ENCODING = {"Accept-Encoding": "identity"}
+"""Headers asking for an uncompressed body; pass them on requests whose body goes through ``read_limited``."""
+
+
+async def read_limited(response: httpx.Response, limit: int) -> bytes:
+    """The body of a streamed ``response``, refusing more than ``limit`` bytes.
+
+    Provider servers can be chosen by users, so a body may be endless or a
+    decompression bomb. Only uncompressed bodies are accepted (request them
+    with ``IDENTITY_ENCODING``): a compressed one could decode to a huge chunk
+    before any size check ran. Reading stops as soon as the body passes
+    ``limit``, and ``ProviderUnavailableError`` is raised instead of filling memory.
+    """
+    encoding = response.headers.get("Content-Encoding", "identity").strip().lower()
+    if encoding not in ("", "identity"):
+        raise ProviderUnavailableError("The server sent a compressed response, which is not accepted.")
+    body = bytearray()
+    async for chunk in response.aiter_raw():
+        body += chunk
+        if len(body) > limit:
+            raise ProviderUnavailableError(f"The server's response was too large (over {_format_size(limit)}).")
+    return bytes(body)
+
+
+def _format_size(size: int) -> str:
+    if size >= 1024 * 1024 and size % (1024 * 1024) == 0:
+        return f"{size // (1024 * 1024)} MiB"
+    return f"{size // 1024} KiB"
+
+
 async def _resolve(host: str, port: int) -> list[IPAddress]:
     try:
         return [ipaddress.ip_address(host)]

@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import binascii
+import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -14,7 +15,7 @@ from ...errors import (
     ProviderUnavailableError,
 )
 from ...models import PARTIAL_FETCH_CODE, Account, Connection, FetchIssue, FetchResult, Transaction
-from ...network import ensure_public_url
+from ...network import IDENTITY_ENCODING, ensure_public_url, read_limited
 from ..base import Credentials, Provider
 from .parsing import parse_account_set
 
@@ -25,6 +26,11 @@ RETRY_DELAYS = (2.0, 10.0)
 """Seconds to wait before each retry of a request that failed transiently, so at most ``len + 1`` attempts."""
 MAX_RETRY_AFTER = 30.0
 """Longest ``Retry-After`` honoured; a server asking for more is not retried, so a sync never stalls on it."""
+MAX_CLAIM_BYTES = 64 * 1024
+"""Largest claim response read. It holds a single access URL; httpx refuses longer URLs anyway."""
+MAX_ACCOUNTS_BYTES = 64 * 1024 * 1024
+"""Largest Account Set read per request window, far above real ones. The server is whoever the setup token
+names, so without a cap an endless response would exhaust the app's memory."""
 
 _sleep = asyncio.sleep
 """Indirection so tests can run retries without waiting."""
@@ -46,7 +52,8 @@ class SimpleFinProvider(Provider):
         claim_url = _decode_setup_token(setup_token)
         await ensure_public_url(claim_url)
         try:
-            response = await client.post(claim_url)
+            async with client.stream("POST", claim_url, headers=IDENTITY_ENCODING) as response:
+                body = b"" if response.is_error else await read_limited(response, MAX_CLAIM_BYTES)
         except httpx.HTTPError as e:
             raise ProviderUnavailableError("Could not reach the SimpleFIN server to claim the token.") from e
 
@@ -58,7 +65,7 @@ class SimpleFinProvider(Provider):
         if response.is_error:
             raise ProviderUnavailableError(f"SimpleFIN returned HTTP {response.status_code} while claiming the token.")
 
-        access_url = response.text.strip()
+        access_url = body.decode(errors="replace").strip()
         try:
             base_url, _ = _split_access_url(access_url)
         except ValueError as e:
@@ -124,7 +131,10 @@ class SimpleFinProvider(Provider):
             "version": PROTOCOL_VERSION,
         }
         try:
-            response = await self.client.get(f"{base_url}/accounts", params=params, auth=auth)
+            async with self.client.stream(
+                "GET", f"{base_url}/accounts", params=params, auth=auth, headers=IDENTITY_ENCODING
+            ) as response:
+                body = b"" if response.is_error else await read_limited(response, MAX_ACCOUNTS_BYTES)
         except httpx.TimeoutException as e:
             raise _Transient(ProviderUnavailableError("The SimpleFIN server took too long to respond.")) from e
         except httpx.HTTPError as e:
@@ -148,7 +158,7 @@ class SimpleFinProvider(Provider):
             raise ProviderUnavailableError(f"SimpleFIN returned HTTP {response.status_code}.")
 
         try:
-            payload = response.json()
+            payload = json.loads(body)
         except ValueError as e:
             raise ProviderUnavailableError("SimpleFIN returned a response that is not valid JSON.") from e
         return parse_account_set(payload)
