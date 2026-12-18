@@ -55,15 +55,20 @@ def parse_account_set(payload: Any) -> FetchResult:
                 connection_id = connection.id
             account = _parse_account(raw_account, connection_id)
         except _MALFORMED:
-            issues.append(_invalid_data_issue("an account"))
+            issues.append(_invalid_data_issue("an account", account_id=_record_id(raw_account)))
             continue
         accounts.append(account)
 
-        for raw_transaction in _records(raw_account, "transactions", f"the transactions in {account.name}", issues):
+        # Scoped to the account, so the sync keeps only this account's unseen pending transactions
+        # instead of treating every account as possibly incomplete.
+        scope = {"connection_id": account.connection_id, "account_id": account.id}
+        for raw_transaction in _records(
+            raw_account, "transactions", f"the transactions in {account.name}", issues, **scope
+        ):
             try:
                 transactions.append(_parse_transaction(raw_transaction, account))
             except _MALFORMED:
-                issues.append(_invalid_data_issue(f"a transaction in {account.name}"))
+                issues.append(_invalid_data_issue(f"a transaction in {account.name}", **scope))
 
     return FetchResult(
         connections=list(connections.values()),
@@ -73,7 +78,14 @@ def parse_account_set(payload: Any) -> FetchResult:
     )
 
 
-def _records(parent: dict[str, Any], key: str, what: str, issues: list[FetchIssue]) -> list[Any]:
+def _records(
+    parent: dict[str, Any],
+    key: str,
+    what: str,
+    issues: list[FetchIssue],
+    connection_id: str | None = None,
+    account_id: str | None = None,
+) -> list[Any]:
     """The list under ``key``: empty if absent, an issue if it isn't a list.
 
     Without this, ``null`` raised a TypeError that failed the whole fetch, and a
@@ -84,7 +96,7 @@ def _records(parent: dict[str, Any], key: str, what: str, issues: list[FetchIssu
     value = parent[key]
     if isinstance(value, list):
         return value
-    issues.append(_invalid_data_issue(what))
+    issues.append(_invalid_data_issue(what, connection_id=connection_id, account_id=account_id))
     return []
 
 
@@ -194,8 +206,18 @@ def _extra(raw: dict[str, Any]) -> dict[str, Any]:
     return extra if isinstance(extra, dict) else {}
 
 
-def _invalid_data_issue(record: str) -> FetchIssue:
+def _record_id(raw: Any) -> str | None:
+    """The ``id`` of a record that failed to parse, if it has a usable one."""
+    if not isinstance(raw, dict):
+        return None
+    value = raw.get("id")
+    return str(value) if isinstance(value, str | int) and not isinstance(value, bool) and str(value) else None
+
+
+def _invalid_data_issue(record: str, connection_id: str | None = None, account_id: str | None = None) -> FetchIssue:
     return FetchIssue(
         code=INVALID_DATA_CODE,
         message=f"Skipped {record} that SimpleFIN returned in an unexpected format.",
+        connection_id=connection_id,
+        account_id=account_id,
     )

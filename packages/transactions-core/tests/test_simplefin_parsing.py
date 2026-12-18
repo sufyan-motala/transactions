@@ -112,8 +112,61 @@ def test_non_list_transactions_keep_the_account_and_report_an_issue(v2_account_s
 
     assert [account.id for account in result.accounts] == ["ACT-1"]
     assert result.transactions == []
-    # An issue without an account id makes the sync keep pending transactions it didn't see.
-    assert result.issues[-1].code == INVALID_DATA_CODE
+    # Naming the account makes the sync keep its unseen pending transactions, and only its.
+    assert (result.issues[-1].code, result.issues[-1].connection_id, result.issues[-1].account_id) == (
+        INVALID_DATA_CODE,
+        "CON-1",
+        "ACT-1",
+    )
+
+
+def test_malformed_transaction_issue_names_its_account(v2_account_set):
+    """An unscoped issue stops the sync pruning vanished pending transactions in every account of the link."""
+    v2_account_set["accounts"][0]["transactions"][0]["amount"] = "not-a-number"
+
+    issue = parse_account_set(v2_account_set).issues[-1]
+
+    assert issue.code == INVALID_DATA_CODE
+    assert (issue.connection_id, issue.account_id) == ("CON-1", "ACT-1")
+
+
+def test_v1_malformed_transaction_issue_names_its_organization(v1_account_set):
+    v1_account_set["accounts"][0]["transactions"].append({"id": "BROKEN"})
+
+    issue = parse_account_set(v1_account_set).issues[-1]
+
+    assert issue.code == INVALID_DATA_CODE
+    assert issue.connection_id == "oldbank.example"
+    assert issue.account_id == v1_account_set["accounts"][0]["id"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "account_id"),
+    [
+        ({"id": "BROKEN", "conn_id": "CON-1"}, "BROKEN"),
+        ({"id": 7, "conn_id": "CON-1"}, "7"),
+        ({"conn_id": "CON-1"}, None),
+        ({"id": None, "conn_id": "CON-1"}, None),
+        ({"id": "", "conn_id": "CON-1"}, None),
+        ({"id": True, "conn_id": "CON-1"}, None),
+        ({"id": {"x": 1}, "conn_id": "CON-1"}, None),
+        ("not an account", None),
+    ],
+)
+def test_skipped_account_issue_names_the_account_only_when_it_has_an_id(v2_account_set, raw, account_id):
+    v2_account_set["accounts"].append(raw)
+
+    issue = parse_account_set(v2_account_set).issues[-1]
+
+    assert (issue.code, issue.connection_id, issue.account_id) == (INVALID_DATA_CODE, None, account_id)
+
+
+def test_top_level_collection_issue_stays_unscoped(v2_account_set):
+    v2_account_set["accounts"] = "text"
+
+    issue = parse_account_set(v2_account_set).issues[-1]
+
+    assert (issue.code, issue.connection_id, issue.account_id) == (INVALID_DATA_CODE, None, None)
 
 
 def test_account_without_transactions_key_has_no_issue(v2_account_set):
