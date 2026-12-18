@@ -147,6 +147,21 @@ def create_provider_transport(inner: httpcore.AsyncNetworkBackend | None = None)
     return transport
 
 
+async def read_limited(response: httpx.Response, limit: int) -> bytes:
+    """The decoded body of a streamed ``response``, refusing more than ``limit`` bytes.
+
+    Provider servers can be chosen by users, so a body may be endless or a
+    decompression bomb. Reading stops as soon as it passes ``limit``, and
+    ``ProviderUnavailableError`` is raised instead of filling memory.
+    """
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body += chunk
+        if len(body) > limit:
+            raise ProviderUnavailableError(f"The server's response was too large (over {limit // 1024} KiB).")
+    return bytes(body)
+
+
 async def _resolve(host: str, port: int) -> list[IPAddress]:
     try:
         return [ipaddress.ip_address(host)]
