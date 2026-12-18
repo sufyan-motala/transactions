@@ -121,7 +121,7 @@ def test_non_list_transactions_keep_the_account_and_report_an_issue(v2_account_s
 
 
 def test_malformed_transaction_issue_names_its_account(v2_account_set):
-    """An unscoped issue stops the sync pruning vanished pending transactions in every account of the link."""
+    """An issue naming no account would mark every account's transaction list as possibly incomplete."""
     v2_account_set["accounts"][0]["transactions"][0]["amount"] = "not-a-number"
 
     issue = parse_account_set(v2_account_set).issues[-1]

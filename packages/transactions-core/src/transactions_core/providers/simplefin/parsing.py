@@ -59,16 +59,14 @@ def parse_account_set(payload: Any) -> FetchResult:
             continue
         accounts.append(account)
 
-        # Scoped to the account, so the sync keeps only this account's unseen pending transactions
-        # instead of treating every account as possibly incomplete.
-        scope = {"connection_id": account.connection_id, "account_id": account.id}
-        for raw_transaction in _records(
-            raw_account, "transactions", f"the transactions in {account.name}", issues, **scope
-        ):
+        # Issues name the narrowest scope they cover: a bad record here leaves only this account incomplete.
+        connection_id, account_id = account.connection_id, account.id
+        what = f"the transactions in {account.name}"
+        for raw_transaction in _records(raw_account, "transactions", what, issues, connection_id, account_id):
             try:
                 transactions.append(_parse_transaction(raw_transaction, account))
             except _MALFORMED:
-                issues.append(_invalid_data_issue(f"a transaction in {account.name}", **scope))
+                issues.append(_invalid_data_issue(f"a transaction in {account.name}", connection_id, account_id))
 
     return FetchResult(
         connections=list(connections.values()),
