@@ -767,3 +767,82 @@ async def test_catch_up_after_repeated_partial_fetches_is_bounded(
     await sync_service.sync_link(link_id)
     assert fake_provider.fetch_starts[-1] == later - timedelta(hours=1) - OVERLAP
     assert _link(engine).last_synced_at == later - timedelta(hours=1)
+
+
+def _two_connection_result(transactions, issues) -> FetchResult:
+    """One link with CON-1/ACT-1 and CON-2/ACT-2; CON-2 is left undescribed, as when its record was malformed."""
+    from transactions_core import Account, Connection
+
+    accounts = [
+        Account(
+            id=account_id,
+            connection_id=connection_id,
+            name=account_id,
+            currency="CAD",
+            balance=Decimal("1"),
+            balance_date=NOW,
+        )
+        for connection_id, account_id in (("CON-1", "ACT-1"), ("CON-2", "ACT-2"))
+    ]
+    return FetchResult([Connection(id="CON-1", name="Big Bank")], accounts, transactions, issues)
+
+
+def _pending(external_id: str, connection_id: str, account_id: str):
+    from transactions_core import Transaction as CoreTransaction
+
+    return CoreTransaction(
+        id=external_id,
+        connection_id=connection_id,
+        account_id=account_id,
+        amount=Decimal("-5"),
+        description=f"Pending {external_id}",
+        posted_at=None,
+        pending=True,
+    )
+
+
+async def test_malformed_connection_issue_keeps_pending_only_for_that_connections_accounts(
+    sync_service, engine, user_id, fake_provider
+):
+    fake_provider.result = _two_connection_result(
+        [_pending("P1", "CON-1", "ACT-1"), _pending("P2", "CON-2", "ACT-2")], []
+    )
+    await sync_service.connect(user_id, "fake", "token")
+    assert set(_transactions(engine)) == {"P1", "P2"}
+
+    issue = FetchIssue("client.invalid_data", "Skipped a connection", connection_id="CON-2")
+    fake_provider.result = _two_connection_result([], [issue])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert set(_transactions(engine)) == {"P2"}
+    with Session(engine) as session:
+        assert set(session.scalars(select(Connection.external_id))) == {"CON-1", "CON-2"}
+        assert set(session.scalars(select(Account.external_id))) == {"ACT-1", "ACT-2"}
+
+
+async def test_unscoped_issue_keeps_pending_for_every_connection_of_the_link(
+    sync_service, engine, user_id, fake_provider
+):
+    fake_provider.result = _two_connection_result(
+        [_pending("P1", "CON-1", "ACT-1"), _pending("P2", "CON-2", "ACT-2")], []
+    )
+    await sync_service.connect(user_id, "fake", "token")
+
+    issue = FetchIssue("client.invalid_data", "Skipped a connection")
+    fake_provider.result = _two_connection_result([], [issue])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert set(_transactions(engine)) == {"P1", "P2"}
+
+
+async def test_connection_scoped_issue_still_prunes_when_its_connection_has_nothing_pending(
+    sync_service, engine, user_id, fake_provider
+):
+    fake_provider.result = _two_connection_result([_pending("P1", "CON-1", "ACT-1")], [])
+    await sync_service.connect(user_id, "fake", "token")
+
+    issue = FetchIssue("client.invalid_data", "Skipped a connection", connection_id="CON-2")
+    fake_provider.result = _two_connection_result([], [issue])
+    await sync_service.sync_link(_link(engine).id)
+
+    assert set(_transactions(engine)) == set()
