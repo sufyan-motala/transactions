@@ -156,13 +156,36 @@ def test_skipped_account_does_not_name_the_connection_its_conn_id_points_to(v2_a
     assert issue.connection_id is None
 
 
-def test_malformed_connection_record_stays_unscoped(v2_account_set):
+def test_malformed_connection_record_is_scoped_to_its_conn_id(v2_account_set):
+    """Unscoped, one bad connection record stopped pending cleanup for every account on the link."""
     v2_account_set["connections"].append({"conn_id": "CON-2", "name": "Missing org_id"})
+    v2_account_set["accounts"].append(_second_account(v2_account_set, conn_id="CON-2"))
 
     result = parse_account_set(v2_account_set)
 
     assert [connection.id for connection in result.connections] == ["CON-1"]
-    assert _invalid(result) == [(None, None)]
+    # Its accounts are still returned; only the connection's own details are missing.
+    assert [(account.connection_id, account.id) for account in result.accounts] == [
+        ("CON-1", "ACT-1"),
+        ("CON-2", "ACT-2"),
+    ]
+    assert _invalid(result) == [("CON-2", None)]
+
+
+def test_malformed_connection_with_numeric_conn_id_is_scoped_as_a_string(v2_account_set):
+    v2_account_set["connections"].append({"conn_id": 7})
+
+    assert _invalid(parse_account_set(v2_account_set)) == [("7", None)]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["text", None, {"name": "No conn_id"}, {"conn_id": None}, {"conn_id": ""}, {"conn_id": True}, {"conn_id": []}],
+)
+def test_malformed_connection_without_a_usable_conn_id_stays_unscoped(v2_account_set, raw):
+    v2_account_set["connections"].append(raw)
+
+    assert _invalid(parse_account_set(v2_account_set)) == [(None, None)]
 
 
 @pytest.mark.parametrize("key", ["connections", "accounts"])
