@@ -40,7 +40,8 @@ def parse_account_set(payload: Any) -> FetchResult:
             connection = _parse_connection(raw_connection)
         except _MALFORMED:
             # Scoped to its connection when the id is readable: an unscoped issue stops pending
-            # cleanup for the whole link. Its accounts still arrive and are stored under that id.
+            # cleanup for the whole link. A connection record carries no transactions, and its
+            # accounts still arrive under that id, so no other account's list is incomplete.
             issues.append(_invalid_data_issue("a connection", connection_id=_record_id(raw_connection, "conn_id")))
             continue
         connections[connection.id] = connection
