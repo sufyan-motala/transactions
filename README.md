@@ -125,7 +125,9 @@ before the last successful sync, so late-posting and amended transactions are
 picked up. History older than that is kept. If a pending transaction is older
 than that, the re-fetch reaches back to it (up to 90 days, as far as the first
 sync). Pending transactions that the provider stops returning are removed,
-unless the provider reported a problem that may cover them.
+unless the provider reported a problem that may cover them. A malformed
+transaction (or transaction list) only holds back pending transactions of its
+own account, not the whole bank connection.
 
 If a sync fails, the previous data stays visible and the problem is shown on the
 **Settings** page.
