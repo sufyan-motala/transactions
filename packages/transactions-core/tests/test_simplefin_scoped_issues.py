@@ -156,13 +156,36 @@ def test_skipped_account_does_not_name_the_connection_its_conn_id_points_to(v2_a
     assert issue.connection_id is None
 
 
-def test_malformed_connection_record_stays_unscoped(v2_account_set):
+def test_malformed_connection_record_is_scoped_to_its_conn_id(v2_account_set):
+    """Unscoped, one bad connection record stopped pending cleanup for every account on the link."""
     v2_account_set["connections"].append({"conn_id": "CON-2", "name": "Missing org_id"})
+    v2_account_set["accounts"].append(_second_account(v2_account_set, conn_id="CON-2"))
 
     result = parse_account_set(v2_account_set)
 
     assert [connection.id for connection in result.connections] == ["CON-1"]
-    assert _invalid(result) == [(None, None)]
+    # Its accounts are still returned; only the connection's own details are missing.
+    assert [(account.connection_id, account.id) for account in result.accounts] == [
+        ("CON-1", "ACT-1"),
+        ("CON-2", "ACT-2"),
+    ]
+    assert _invalid(result) == [("CON-2", None)]
+
+
+def test_malformed_connection_with_numeric_conn_id_is_scoped_as_a_string(v2_account_set):
+    v2_account_set["connections"].append({"conn_id": 7})
+
+    assert _invalid(parse_account_set(v2_account_set)) == [("7", None)]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["text", None, {"name": "No conn_id"}, {"conn_id": None}, {"conn_id": ""}, {"conn_id": True}, {"conn_id": []}],
+)
+def test_malformed_connection_without_a_usable_conn_id_stays_unscoped(v2_account_set, raw):
+    v2_account_set["connections"].append(raw)
+
+    assert _invalid(parse_account_set(v2_account_set)) == [(None, None)]
 
 
 @pytest.mark.parametrize("key", ["connections", "accounts"])
@@ -197,3 +220,58 @@ def test_provider_reported_issues_keep_their_own_scope_alongside_skipped_records
 def test_well_formed_account_set_has_no_invalid_data_issues(v2_account_set, v1_account_set):
     assert _invalid(parse_account_set(v2_account_set)) == []
     assert _invalid(parse_account_set(v1_account_set)) == []
+
+
+@pytest.mark.parametrize(("conn_id", "expected"), [(0, "0"), (-3, "-3"), ("0", "0"), (" ", " ")])
+def test_malformed_connection_with_edge_case_usable_conn_id_is_scoped(v2_account_set, conn_id, expected):
+    v2_account_set["connections"].append({"conn_id": conn_id, "name": "Missing org_id"})
+
+    [issue] = [issue for issue in parse_account_set(v2_account_set).issues if issue.code == INVALID_DATA_CODE]
+
+    assert (issue.connection_id, issue.account_id) == (expected, None)
+
+
+@pytest.mark.parametrize("conn_id", [False, 1.5, {"id": "CON-2"}, ["CON-2"]])
+def test_malformed_connection_with_non_str_non_int_conn_id_stays_unscoped(v2_account_set, conn_id):
+    v2_account_set["connections"].append({"conn_id": conn_id})
+
+    assert _invalid(parse_account_set(v2_account_set)) == [(None, None)]
+
+
+def test_malformed_connection_keeps_its_accounts_transactions_and_their_issue_scope(v2_account_set):
+    v2_account_set["connections"].append({"conn_id": 7, "name": "Missing org_id"})
+    second = _second_account(v2_account_set, conn_id=7)
+    second["transactions"].append({"id": "BROKEN"})
+    v2_account_set["accounts"].append(second)
+
+    result = parse_account_set(v2_account_set)
+
+    assert [connection.id for connection in result.connections] == ["CON-1"]
+    assert [(t.connection_id, t.account_id, t.id) for t in result.transactions] == [
+        ("CON-1", "ACT-1", "TXN-1"),
+        ("CON-1", "ACT-1", "TXN-2"),
+        ("7", "ACT-2", "TXN-2-0"),
+        ("7", "ACT-2", "TXN-2-1"),
+    ]
+    assert _invalid(result) == [("7", None), ("7", "ACT-2")]
+
+
+def test_each_malformed_connection_is_scoped_to_its_own_conn_id(v2_account_set):
+    v2_account_set["connections"].extend(
+        [{"conn_id": "CON-2"}, "text", {"conn_id": "CON-3", "name": "No org", "sfin_url": "https://sfin.example"}]
+    )
+
+    result = parse_account_set(v2_account_set)
+
+    assert [connection.id for connection in result.connections] == ["CON-1"]
+    assert _invalid(result) == [("CON-2", None), (None, None), ("CON-3", None)]
+
+
+def test_malformed_connection_issue_is_invalid_data_and_mentions_a_connection(v2_account_set):
+    v2_account_set["connections"].append({"conn_id": "CON-2"})
+
+    [issue] = [issue for issue in parse_account_set(v2_account_set).issues if issue.connection_id == "CON-2"]
+
+    assert issue.code == INVALID_DATA_CODE
+    assert issue.account_id is None
+    assert "connection" in issue.message

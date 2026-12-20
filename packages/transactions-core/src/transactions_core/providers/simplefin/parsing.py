@@ -39,7 +39,10 @@ def parse_account_set(payload: Any) -> FetchResult:
         try:
             connection = _parse_connection(raw_connection)
         except _MALFORMED:
-            issues.append(_invalid_data_issue("a connection"))
+            # Scoped to its connection when the id is readable: an unscoped issue stops pending
+            # cleanup for the whole link. A connection record carries no transactions, and its
+            # accounts still arrive under that id, so no other account's list is incomplete.
+            issues.append(_invalid_data_issue("a connection", connection_id=_record_id(raw_connection, "conn_id")))
             continue
         connections[connection.id] = connection
 
@@ -204,11 +207,11 @@ def _extra(raw: dict[str, Any]) -> dict[str, Any]:
     return extra if isinstance(extra, dict) else {}
 
 
-def _record_id(raw: Any) -> str | None:
-    """The ``id`` of a record that failed to parse, if it has a usable one."""
+def _record_id(raw: Any, key: str = "id") -> str | None:
+    """The id under ``key`` of a record that failed to parse, if it has a usable one."""
     if not isinstance(raw, dict):
         return None
-    value = raw.get("id")
+    value = raw.get(key)
     return str(value) if isinstance(value, str | int) and not isinstance(value, bool) and str(value) else None
 
 

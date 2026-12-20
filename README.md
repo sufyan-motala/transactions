@@ -127,7 +127,8 @@ than that, the re-fetch reaches back to it (up to 90 days, as far as the first
 sync). Pending transactions that the provider stops returning are removed,
 unless the provider reported a problem that may cover them. A malformed
 transaction (or transaction list) only holds back pending transactions of its
-own account, not the whole bank connection.
+own account, not the whole bank connection, and a malformed connection record
+only those of that connection's accounts.
 
 If a sync fails, the previous data stays visible and the problem is shown on the
 **Settings** page.
