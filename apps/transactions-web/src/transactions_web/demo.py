@@ -412,7 +412,8 @@ def _marker(secret: str, now: float | None = None) -> str:
 
 def _valid_marker(marker: str, secret: str) -> bool:
     timestamp, _, signature = marker.partition(".")
-    if not timestamp.isdigit() or not hmac.compare_digest(signature, _sign(secret, timestamp)):
+    # Compared as bytes: compare_digest raises TypeError for non-ASCII text, which the query can hold.
+    if not timestamp.isdigit() or not hmac.compare_digest(signature.encode(), _sign(secret, timestamp).encode()):
         return False
     return 0 <= time.time() - int(timestamp) <= MARKER_LIFETIME.total_seconds()
 
