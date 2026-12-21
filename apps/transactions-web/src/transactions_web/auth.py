@@ -311,7 +311,12 @@ async def verify_csrf(request: Request) -> None:
     if provided is None:
         provided = (await request.form()).get(CSRF_FIELD)
 
-    if not expected or not isinstance(provided, str) or not secrets.compare_digest(expected, provided):
+    # Compared as bytes: compare_digest raises TypeError for non-ASCII text, which a client can send.
+    if (
+        not expected
+        or not isinstance(provided, str)
+        or not secrets.compare_digest(expected.encode(), provided.encode())
+    ):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid CSRF token. Reload the page and try again.")
 
 
