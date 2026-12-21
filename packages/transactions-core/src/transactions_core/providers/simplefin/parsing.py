@@ -51,7 +51,7 @@ def parse_account_set(payload: Any) -> FetchResult:
             if "conn_id" in raw_account:
                 if raw_account["conn_id"] is None:
                     raise TypeError("conn_id is null")
-                connection_id = str(raw_account["conn_id"])
+                connection_id = _id(raw_account["conn_id"])
             else:
                 connection = _parse_v1_organization(raw_account["org"])
                 connections.setdefault(connection.id, connection)
@@ -107,10 +107,10 @@ def _parse_issues(payload: dict[str, Any]) -> list[FetchIssue]:
             return [_invalid_data_issue("the error list")]
         return [
             FetchIssue(
-                code=str(error.get("code") or "gen."),
-                message=str(error.get("msg") or "Unknown error"),
-                connection_id=_optional_str(error.get("conn_id")),
-                account_id=_optional_str(error.get("account_id")),
+                code=_text(error.get("code") or "gen."),
+                message=_text(error.get("msg") or "Unknown error"),
+                connection_id=_record_id(error, "conn_id"),
+                account_id=_record_id(error, "account_id"),
             )
             for error in payload["errlist"]
             if isinstance(error, dict)
@@ -119,14 +119,14 @@ def _parse_issues(payload: dict[str, Any]) -> list[FetchIssue]:
     errors = payload.get("errors") or []
     if not isinstance(errors, list):
         return [_invalid_data_issue("the error list")]
-    return [FetchIssue(code="gen.", message=str(message)) for message in errors]
+    return [FetchIssue(code="gen.", message=_text(message)) for message in errors]
 
 
 def _parse_connection(raw: dict[str, Any]) -> Connection:
     return Connection(
-        id=str(raw["conn_id"]),
-        name=str(raw["name"]),
-        institution_id=str(raw["org_id"]),
+        id=_id(raw["conn_id"]),
+        name=_text(raw["name"]),
+        institution_id=_id(raw["org_id"]),
         institution_url=_optional_str(raw.get("org_url")),
     )
 
@@ -135,7 +135,7 @@ def _parse_v1_organization(raw: Any) -> Connection:
     """Build a connection from a v1 Organization, where only ``sfin-url`` is required."""
     if not isinstance(raw, dict):
         raise TypeError("org is not an object")
-    org_id = _optional_str(raw.get("id")) or _optional_str(raw.get("domain")) or str(raw["sfin-url"])
+    org_id = _id(raw.get("id") or raw.get("domain") or raw["sfin-url"])
     return Connection(
         id=org_id,
         name=_optional_str(raw.get("name")) or _optional_str(raw.get("domain")) or org_id,
@@ -146,10 +146,10 @@ def _parse_v1_organization(raw: Any) -> Connection:
 
 def _parse_account(raw: dict[str, Any], connection_id: str) -> Account:
     return Account(
-        id=str(raw["id"]),
+        id=_id(raw["id"]),
         connection_id=connection_id,
-        name=str(raw["name"]),
-        currency=str(raw["currency"]),
+        name=_text(raw["name"]),
+        currency=_text(raw["currency"]),
         balance=_decimal(raw["balance"]),
         balance_date=_timestamp(raw["balance-date"]),
         available_balance=_optional(raw.get("available-balance"), _decimal),
@@ -161,11 +161,11 @@ def _parse_transaction(raw: dict[str, Any], account: Account) -> Transaction:
     # The protocol allows `posted` to be 0 for transactions that have not posted yet.
     posted_at = _optional(raw["posted"] or None, _timestamp)
     return Transaction(
-        id=str(raw["id"]),
+        id=_id(raw["id"]),
         connection_id=account.connection_id,
         account_id=account.id,
         amount=_decimal(raw["amount"]),
-        description=str(raw["description"]),
+        description=_text(raw["description"]),
         posted_at=posted_at,
         transacted_at=_optional(raw.get("transacted_at") or None, _timestamp),
         pending=raw.get("pending") is True or posted_at is None,
@@ -199,12 +199,43 @@ def _optional[T](value: Any, parse: Callable[[Any], T]) -> T | None:
 
 
 def _optional_str(value: Any) -> str | None:
-    return str(value) if value else None
+    return _text(value) if value else None
+
+
+def _text(value: Any) -> str:
+    """Display text, with any lone UTF-16 surrogate replaced by U+FFFD.
+
+    JSON allows escapes like ``"\\ud83c"`` (half of an emoji, e.g. from a truncated
+    description) that decode to strings UTF-8 cannot encode. Stored as-is, one
+    of them made SQLite reject the whole sync, every time.
+    """
+    text = str(value)
+    if text.isascii():
+        return text
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def _id(value: Any) -> str:
+    """An identifier, which must be valid text: replacing characters could merge two ids."""
+    text = str(value)
+    text.encode()  # UnicodeEncodeError (a ValueError) skips the record as malformed.
+    return text
 
 
 def _extra(raw: dict[str, Any]) -> dict[str, Any]:
     extra = raw.get("extra")
-    return extra if isinstance(extra, dict) else {}
+    return _clean(extra) if isinstance(extra, dict) else {}
+
+
+def _clean(value: Any) -> Any:
+    """``value`` with lone surrogates replaced in every string, keys included."""
+    if isinstance(value, str):
+        return _text(value)
+    if isinstance(value, dict):
+        return {_text(key): _clean(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clean(item) for item in value]
+    return value
 
 
 def _record_id(raw: Any, key: str = "id") -> str | None:
@@ -212,7 +243,12 @@ def _record_id(raw: Any, key: str = "id") -> str | None:
     if not isinstance(raw, dict):
         return None
     value = raw.get(key)
-    return str(value) if isinstance(value, str | int) and not isinstance(value, bool) and str(value) else None
+    if not isinstance(value, str | int) or isinstance(value, bool) or not str(value):
+        return None
+    try:
+        return _id(value)
+    except UnicodeEncodeError:
+        return None
 
 
 def _invalid_data_issue(record: str, connection_id: str | None = None, account_id: str | None = None) -> FetchIssue:
