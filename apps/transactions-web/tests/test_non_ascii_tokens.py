@@ -35,9 +35,9 @@ def test_valid_csrf_token_still_accepted(client, register, csrf):
     assert response.status_code == 303
 
 
-@pytest.mark.parametrize("marker", ["1.é", "1700000000.\u2603", "é.é"])
+@pytest.mark.parametrize("marker", ["1.é", "1700000000.\u2603", "1.\U0001f600"])
 def test_non_ascii_demo_marker_starts_a_sandbox(settings, marker):
     with TestClient(create_app(replace(settings, demo_mode=True))) as client:
         response = client.get("/", params={"sandbox": marker}, follow_redirects=False)
-    assert response.status_code != 500
     assert response.status_code == 303
+    assert "sandbox=" in response.headers["location"]
