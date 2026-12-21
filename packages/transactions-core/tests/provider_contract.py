@@ -10,6 +10,7 @@ The checks are provider-neutral: they look only at the ``Provider`` interface
 and the models in ``transactions_core.models``, never at a wire format.
 """
 
+import dataclasses
 import json
 import re
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
@@ -62,6 +63,10 @@ class ProviderAdapter:
     partial_failure: Routes | None = None
     """Responses with a partial failure, which ``fetch`` must report as issues alongside the data.
     ``None`` if the provider has no partial failures."""
+    lone_surrogates: Routes | None = None
+    """Responses whose text, in as many fields as possible (names, descriptions, payee, memo, extra keys
+    and values, error messages and identifiers), holds lone UTF-16 surrogates such as ``\\ud83d``.
+    Required unless the provider is sample_data (the contract test fails without it)."""
     secrets: Sequence[str] = ()
     """Fragments of tokens and credentials that must never appear in errors, issues or request URLs."""
     account_extra: Mapping[tuple[str, str], Mapping[str, Any]] = field(default_factory=dict)
@@ -154,6 +159,41 @@ def assert_extra(extra: Mapping[str, Any], what: str) -> None:
     json.dumps(dict(extra))
 
 
+def strings(value: Any, path: str = "result") -> Iterator[tuple[str, str]]:
+    """``(path, text)`` for every ``str`` reachable from ``value``.
+
+    Walks dataclasses (the models), mappings (keys included), lists and tuples,
+    so a string nested anywhere in a result, ``extra`` included, is found.
+    """
+    if isinstance(value, str):
+        yield path, value
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for item in dataclasses.fields(value):
+            yield from strings(getattr(value, item.name), f"{path}.{item.name}")
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            yield from strings(key, f"{path} key {key!r}")
+            yield from strings(item, f"{path}[{key!r}]")
+    elif isinstance(value, list | tuple):
+        for index, item in enumerate(value):
+            yield from strings(item, f"{path}[{index}]")
+
+
+def assert_utf8_text(result: FetchResult) -> None:
+    """Every string in ``result`` is valid text: apps store it in SQLite, which needs UTF-8.
+
+    A lone UTF-16 surrogate (e.g. from a JSON escape like ``\\ud83d``, half an emoji) is a
+    ``str`` Python accepts but UTF-8 cannot encode; one of them failed the whole sync.
+    """
+    bad = []
+    for path, text in strings(result):
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            bad.append(f"{path} = {text!r}")
+    assert not bad, f"Strings that are not valid UTF-8 text: {bad}"
+
+
 def account_key(account: Account) -> tuple[str, str]:
     return account.connection_id, account.id
 
@@ -225,6 +265,7 @@ def assert_consistent(result: FetchResult, adapter: ProviderAdapter) -> None:
         assert isinstance(issue.code, str) and issue.code, f"Issue has no code: {issue!r}"
         assert isinstance(issue.message, str) and issue.message, f"Issue has no message: {issue!r}"
     assert_no_leak([issue.message for issue in result.issues], adapter.secrets)
+    assert_utf8_text(result)
 
 
 class ProviderContract:
@@ -349,6 +390,19 @@ class ProviderContract:
         assert result.issues, "A partial failure must be reported in FetchResult.issues"
         assert result.accounts, "Data fetched despite a partial failure must still be returned"
         assert_consistent(result, adapter)
+
+    async def test_fetch_replaces_or_skips_lone_surrogates(self, adapter: ProviderAdapter):
+        if adapter.provider.sample_data:
+            pytest.skip(f"{adapter.provider.display_name} generates its own data")
+        assert adapter.lone_surrogates is not None, (
+            "The adapter must have `lone_surrogates`: recorded responses whose text holds lone UTF-16 "
+            "surrogates, which fetch() must replace or skip so they never reach the database"
+        )
+        result, _ = await self.fetch(adapter, adapter.lone_surrogates)
+
+        assert result.accounts and result.transactions, "Data with lone surrogates in its text must still be returned"
+        assert_consistent(result, adapter)
+        assert_utf8_text(result)
 
     async def test_fetch_refuses_rejected_credentials_without_leaking_them(self, adapter: ProviderAdapter):
         async with recorded(adapter, adapter.rejected_routes) as net:
