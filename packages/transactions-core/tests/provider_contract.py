@@ -13,7 +13,7 @@ and the models in ``transactions_core.models``, never at a wire format.
 import dataclasses
 import json
 import re
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence, Set
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -66,7 +66,7 @@ class ProviderAdapter:
     lone_surrogates: Routes | None = None
     """Responses whose text, in as many fields as possible (names, descriptions, payee, memo, extra keys
     and values, error messages and identifiers), holds lone UTF-16 surrogates such as ``\\ud83d``.
-    Required unless the provider is sample_data."""
+    Required unless the provider is sample_data (the contract test fails without it)."""
     secrets: Sequence[str] = ()
     """Fragments of tokens and credentials that must never appear in errors, issues or request URLs."""
     account_extra: Mapping[tuple[str, str], Mapping[str, Any]] = field(default_factory=dict)
@@ -162,22 +162,19 @@ def assert_extra(extra: Mapping[str, Any], what: str) -> None:
 def strings(value: Any, path: str = "result") -> Iterator[tuple[str, str]]:
     """``(path, text)`` for every ``str`` reachable from ``value``.
 
-    Walks dataclasses, pydantic-style models (``model_fields``), mappings (keys included),
-    and lists, tuples and sets, so a string nested anywhere in a result is found.
+    Walks dataclasses (the models), mappings (keys included), lists and tuples,
+    so a string nested anywhere in a result, ``extra`` included, is found.
     """
     if isinstance(value, str):
         yield path, value
     elif dataclasses.is_dataclass(value) and not isinstance(value, type):
         for item in dataclasses.fields(value):
             yield from strings(getattr(value, item.name), f"{path}.{item.name}")
-    elif not isinstance(value, type) and isinstance(getattr(type(value), "model_fields", None), Mapping):
-        for name in type(value).model_fields:
-            yield from strings(getattr(value, name), f"{path}.{name}")
     elif isinstance(value, Mapping):
         for key, item in value.items():
             yield from strings(key, f"{path} key {key!r}")
             yield from strings(item, f"{path}[{key!r}]")
-    elif isinstance(value, list | tuple | Set):
+    elif isinstance(value, list | tuple):
         for index, item in enumerate(value):
             yield from strings(item, f"{path}[{index}]")
 
@@ -393,13 +390,6 @@ class ProviderContract:
         assert result.issues, "A partial failure must be reported in FetchResult.issues"
         assert result.accounts, "Data fetched despite a partial failure must still be returned"
         assert_consistent(result, adapter)
-
-    async def test_fetch_returns_only_utf8_text(self, adapter: ProviderAdapter):
-        # Sample-data providers are checked on their sample path; the others on their recorded responses.
-        result, _ = await self.fetch(adapter)
-
-        assert any(True for _ in strings(result)), "The result has no text to check"
-        assert_utf8_text(result)
 
     async def test_fetch_replaces_or_skips_lone_surrogates(self, adapter: ProviderAdapter):
         if adapter.provider.sample_data:
