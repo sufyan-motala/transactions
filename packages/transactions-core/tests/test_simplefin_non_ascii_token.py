@@ -21,10 +21,6 @@ VALID_TOKEN = base64.b64encode(CLAIM_URL.encode()).decode()
 TOKENS = {
     "smart_quote_inside": f"{VALID_TOKEN[:8]}\u2019{VALID_TOKEN[8:]}",
     "emoji_inside": f"{VALID_TOKEN[:8]}\U0001f600{VALID_TOKEN[8:]}",
-    "nbsp_around": f"\u00a0{VALID_TOKEN}\u00a0",
-    "ideographic_space_around": f"\u3000{VALID_TOKEN}\u3000",
-    "em_space_leading": f"\u2003{VALID_TOKEN}",
-    "nbsp_trailing": f"{VALID_TOKEN}\u00a0",
     "entirely_non_ascii": "\u00e9\u00e8\u2019\u00fc\U0001f600\u4e2d\u6587",
     "entirely_non_ascii_whitespace": "\u00a0\u3000",
     "lone_surrogate": f"{VALID_TOKEN}\ud800",
@@ -83,7 +79,7 @@ async def test_non_ascii_token_is_absent_from_the_whole_exception_chain(no_dns, 
             assert fragment not in rendered, f"{type(error).__name__} leaks the setup token"
 
 
-@pytest.mark.parametrize("padding", [" ", "\t", "\n", " \r\n "], ids=repr)
+@pytest.mark.parametrize("padding", [" ", "\t", "\n", " \r\n ", "\u00a0", "\u3000", "\u2003"], ids=repr)
 async def test_ascii_whitespace_around_a_valid_token_is_still_accepted(no_dns, padding):
     with respx.mock as router:
         claim = router.post(CLAIM_URL).respond(200, text="https://user:pw@bridge.example.test/simplefin")

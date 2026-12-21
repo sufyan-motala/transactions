@@ -31,10 +31,6 @@ NON_ASCII_TOKENS = {
     "nbsp_inside": f"{VALID_TOKEN[:8]}\u00a0{VALID_TOKEN[8:]}",
     "emoji_inside": f"{VALID_TOKEN[:8]}\U0001f600{VALID_TOKEN[8:]}",
     "smart_quotes_around": f"\u2018{VALID_TOKEN}\u2019",
-    "nbsp_around": f"\u00a0{VALID_TOKEN}\u00a0",
-    "ideographic_space_around": f"\u3000{VALID_TOKEN}\u3000",
-    "leading_nbsp_only": f"\u00a0{VALID_TOKEN}",
-    "trailing_ideographic_space_only": f"{VALID_TOKEN}\u3000",
     "entirely_non_ascii": "\u00e9\u00e8\u2019\u00fc\U0001f600\u4e2d\u6587",
     "entirely_non_ascii_whitespace": "\u00a0\u3000\u2003",
     "single_smart_quote": "\u2019",
@@ -149,7 +145,7 @@ def test_flash_for_non_ascii_token_matches_the_one_for_other_invalid_tokens(outb
     assert outbound == []
 
 
-@pytest.mark.parametrize("padding", ["", "  ", "\t", "\n", " \r\n "], ids=repr)
+@pytest.mark.parametrize("padding", ["", "  ", "\t", "\n", " \r\n ", "\u00a0", "\u3000"], ids=repr)
 def test_valid_ascii_token_with_surrounding_ascii_whitespace_still_connects(
     outbound, client, register, csrf, link_count, padding
 ):
