@@ -159,7 +159,7 @@ def _parse_account(raw: dict[str, Any], connection_id: str) -> Account:
 
 def _parse_transaction(raw: dict[str, Any], account: Account) -> Transaction:
     # The protocol allows `posted` to be 0 for transactions that have not posted yet.
-    posted_at = _optional(raw["posted"] or None, _timestamp)
+    posted_at = _optional_timestamp(raw["posted"])
     return Transaction(
         id=_id(raw["id"]),
         connection_id=account.connection_id,
@@ -167,7 +167,7 @@ def _parse_transaction(raw: dict[str, Any], account: Account) -> Transaction:
         amount=_decimal(raw["amount"]),
         description=_text(raw["description"]),
         posted_at=posted_at,
-        transacted_at=_optional(raw.get("transacted_at") or None, _timestamp),
+        transacted_at=_optional_timestamp(raw.get("transacted_at")),
         pending=raw.get("pending") is True or posted_at is None,
         # Not in the protocol, but sent by SimpleFIN Bridge.
         payee=_optional_str(raw.get("payee")),
@@ -187,11 +187,26 @@ def _decimal(value: Any) -> Decimal:
 
 
 def _timestamp(value: Any) -> datetime:
+    return datetime.fromtimestamp(_seconds(value), UTC)
+
+
+def _optional_timestamp(value: Any) -> datetime | None:
+    """A timestamp where missing or 0 means "not yet", checked after parsing so ``"0"`` and ``0.5`` count too."""
+    if value is None:
+        return None
+    seconds = _seconds(value)
+    return None if seconds == 0 else datetime.fromtimestamp(seconds, UTC)
+
+
+def _seconds(value: Any) -> int:
+    if isinstance(value, bool):
+        # int(True) is 1, which would date the record to 1970.
+        raise TypeError("Timestamp is a boolean")
     seconds = int(value)
     if not MIN_TIMESTAMP <= seconds <= MAX_TIMESTAMP:
         # Beyond this, converting to a local time zone can overflow when pages render.
         raise ValueError("Timestamp out of range")
-    return datetime.fromtimestamp(seconds, UTC)
+    return seconds
 
 
 def _optional[T](value: Any, parse: Callable[[Any], T]) -> T | None:

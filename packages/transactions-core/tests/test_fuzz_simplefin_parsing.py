@@ -187,9 +187,29 @@ def test_non_object_v1_org_skips_only_that_account(org):
     assert [i.code for i in result.issues] == [INVALID_DATA_CODE]
 
 
-def test_zero_posted_means_pending():
-    [transaction] = parse_account_set(_payload([_account(transactions=[_transaction(posted=0)])])).transactions
-    assert transaction.pending and transaction.posted_at is None
+@pytest.mark.parametrize("zero", [0, None, "0", 0.0, 0.5, "00"])
+def test_zero_posted_means_pending(zero):
+    # Zero is checked after parsing: `"0"` or `0.5` used to post the transaction at 1970-01-01.
+    result = parse_account_set(_payload([_account(transactions=[_transaction(posted=zero, transacted_at=zero)])]))
+    [transaction] = result.transactions
+    assert transaction.pending and transaction.posted_at is None and transaction.transacted_at is None
+    assert result.issues == []
+
+
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize("field", ["posted", "transacted_at"])
+def test_boolean_transaction_timestamp_skips_only_that_transaction(field, flag):
+    bad = _transaction(id="BAD", **{field: flag})
+    result = parse_account_set(_payload([_account(transactions=[bad, _transaction(id="GOOD")])]))
+    assert [t.id for t in result.transactions] == ["GOOD"]
+    assert [(i.code, i.account_id) for i in result.issues] == [(INVALID_DATA_CODE, "A1")]
+
+
+def test_boolean_balance_date_skips_the_account():
+    # int(True) is 1, which used to date the balance to 1970-01-01.
+    result = parse_account_set(_payload([_account(id="BAD", **{"balance-date": True}), _account(id="GOOD")]))
+    assert [a.id for a in result.accounts] == ["GOOD"]
+    assert [i.code for i in result.issues] == [INVALID_DATA_CODE]
 
 
 def test_unicode_text_survives_untouched():
