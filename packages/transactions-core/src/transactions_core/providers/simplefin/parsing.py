@@ -191,8 +191,8 @@ def _timestamp(value: Any) -> datetime:
 
 
 def _optional_timestamp(value: Any) -> datetime | None:
-    """A timestamp where missing or 0 means "not yet", checked after parsing so ``"0"`` and ``0.5`` count too."""
-    if value is None:
+    """A timestamp where null, blank or 0 means "not yet", checked after parsing so ``"0"`` and ``0.5`` count too."""
+    if value is None or value == "":
         return None
     seconds = _seconds(value)
     return None if seconds == 0 else datetime.fromtimestamp(seconds, UTC)

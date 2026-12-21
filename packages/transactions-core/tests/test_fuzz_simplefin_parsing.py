@@ -187,7 +187,7 @@ def test_non_object_v1_org_skips_only_that_account(org):
     assert [i.code for i in result.issues] == [INVALID_DATA_CODE]
 
 
-@pytest.mark.parametrize("zero", [0, None, "0", 0.0, 0.5, "00"])
+@pytest.mark.parametrize("zero", [0, None, "", "0", 0.0, 0.5, -0.5, "00"])
 def test_zero_posted_means_pending(zero):
     # Zero is checked after parsing: `"0"` or `0.5` used to post the transaction at 1970-01-01.
     result = parse_account_set(_payload([_account(transactions=[_transaction(posted=zero, transacted_at=zero)])]))
