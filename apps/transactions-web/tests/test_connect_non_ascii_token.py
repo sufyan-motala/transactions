@@ -146,7 +146,7 @@ def test_flash_for_non_ascii_token_matches_the_one_for_other_invalid_tokens(outb
 
 
 @pytest.mark.parametrize("padding", ["", "  ", "\t", "\n", " \r\n ", "\u00a0", "\u3000"], ids=repr)
-def test_valid_ascii_token_with_surrounding_ascii_whitespace_still_connects(
+def test_valid_ascii_token_with_surrounding_whitespace_still_connects(
     outbound, client, register, csrf, link_count, padding
 ):
     register()

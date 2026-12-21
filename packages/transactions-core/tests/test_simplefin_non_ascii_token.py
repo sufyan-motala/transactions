@@ -80,7 +80,7 @@ async def test_non_ascii_token_is_absent_from_the_whole_exception_chain(no_dns, 
 
 
 @pytest.mark.parametrize("padding", [" ", "\t", "\n", " \r\n ", "\u00a0", "\u3000", "\u2003"], ids=repr)
-async def test_ascii_whitespace_around_a_valid_token_is_still_accepted(no_dns, padding):
+async def test_whitespace_around_a_valid_token_is_still_accepted(no_dns, padding):
     with respx.mock as router:
         claim = router.post(CLAIM_URL).respond(200, text="https://user:pw@bridge.example.test/simplefin")
         async with httpx.AsyncClient() as client:
