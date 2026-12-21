@@ -181,15 +181,23 @@ def _retry_after(response: httpx.Response) -> float | None:
         return None
 
 
+_INVALID_TOKEN = "The setup token is not valid. Copy the full token from your SimpleFIN provider."
+
+
 def _decode_setup_token(setup_token: str) -> str:
     """A setup token is a Base64-encoded claim URL."""
+    # str.strip() also drops Unicode whitespace (a trailing NBSP from a rich-text paste), as before.
+    setup_token = setup_token.strip()
+    # Checked before decoding, deliberately not in an `except ValueError`: b64decode raises a bare
+    # ValueError for non-ASCII text (a smart quote pasted from a chat app) and chains an error whose
+    # repr contains the token.
+    if not setup_token or not setup_token.isascii():
+        raise InvalidSetupTokenError(_INVALID_TOKEN)
     try:
-        claim_url = base64.b64decode(setup_token.strip(), validate=True).decode()
+        claim_url = base64.b64decode(setup_token, validate=True).decode()
         is_https = httpx.URL(claim_url).scheme == "https"
     except (binascii.Error, UnicodeDecodeError, httpx.InvalidURL) as e:
-        raise InvalidSetupTokenError(
-            "The setup token is not valid. Copy the full token from your SimpleFIN provider."
-        ) from e
+        raise InvalidSetupTokenError(_INVALID_TOKEN) from e
     if not is_https:
         raise InvalidSetupTokenError("The setup token does not point to a secure (HTTPS) server.")
     return claim_url
