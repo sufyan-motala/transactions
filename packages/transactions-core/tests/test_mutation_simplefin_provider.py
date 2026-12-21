@@ -151,6 +151,15 @@ async def test_setup_token_with_characters_outside_base64_is_rejected(client):
         await SimpleFinProvider.connect(token, client)
 
 
+@pytest.mark.parametrize("stray", ["\u2019", "\u00e9", "\u00a0"])
+async def test_setup_token_with_non_ascii_characters_is_rejected(client, stray):
+    token = base64.b64encode(CLAIM_URL.encode()).decode()
+    token = f"{token[:8]}{stray}{token[8:]}"
+
+    with pytest.raises(InvalidSetupTokenError, match="not valid"):
+        await SimpleFinProvider.connect(token, client)
+
+
 @pytest.mark.parametrize("scheme", ["wss", "javascript", "zz"])
 async def test_setup_token_must_point_to_https_exactly(client, scheme):
     token = base64.b64encode(f"{scheme}://bridge.example/claim".encode()).decode()

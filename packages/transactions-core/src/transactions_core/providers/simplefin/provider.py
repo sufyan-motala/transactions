@@ -183,6 +183,10 @@ def _retry_after(response: httpx.Response) -> float | None:
 
 def _decode_setup_token(setup_token: str) -> str:
     """A setup token is a Base64-encoded claim URL."""
+    # Checked first: b64decode raises a bare ValueError (not binascii.Error) for non-ASCII text, such
+    # as a smart quote pasted from a chat app, and chains an error whose repr contains the token.
+    if not setup_token.isascii():
+        raise InvalidSetupTokenError("The setup token is not valid. Copy the full token from your SimpleFIN provider.")
     try:
         claim_url = base64.b64decode(setup_token.strip(), validate=True).decode()
         is_https = httpx.URL(claim_url).scheme == "https"

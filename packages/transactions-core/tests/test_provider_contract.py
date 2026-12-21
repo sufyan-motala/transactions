@@ -226,7 +226,12 @@ SIMPLEFIN = ProviderAdapter(
     start=datetime(2025, 10, 1, tzinfo=UTC),
     end=datetime(2026, 2, 1, tzinfo=UTC),
     routes=_simplefin_server(SIMPLEFIN_ACCOUNT_SET),
-    invalid_setup_tokens=("not base64!", _b64(b"\xff\xfe"), _b64("http://user:s3cret@insecure.example/claim/x")),
+    invalid_setup_tokens=(
+        "not base64!",
+        "aHR0cHM6Ly9l\u2019eGFtcGxl",
+        _b64(b"\xff\xfe"),
+        _b64("http://user:s3cret@insecure.example/claim/x"),
+    ),
     rejected_credentials={"access_url": SIMPLEFIN_ACCESS_URL},
     rejected_routes=_simplefin_rejecting,
     partial_failure=_simplefin_server(SIMPLEFIN_PARTIAL_ACCOUNT_SET),
