@@ -109,8 +109,8 @@ def _parse_issues(payload: dict[str, Any]) -> list[FetchIssue]:
             FetchIssue(
                 code=_text(error.get("code") or "gen."),
                 message=_text(error.get("msg") or "Unknown error"),
-                connection_id=_record_id(error, "conn_id"),
-                account_id=_record_id(error, "account_id"),
+                connection_id=_issue_scope(error.get("conn_id")),
+                account_id=_issue_scope(error.get("account_id")),
             )
             for error in payload["errlist"]
             if isinstance(error, dict)
@@ -220,6 +220,14 @@ def _id(value: Any) -> str:
     text = str(value)
     text.encode()  # UnicodeEncodeError (a ValueError) skips the record as malformed.
     return text
+
+
+def _issue_scope(value: Any) -> str | None:
+    """An error's conn_id or account_id; None (the whole link) if it is not valid text."""
+    try:
+        return _id(value) if value else None
+    except UnicodeEncodeError:
+        return None
 
 
 def _extra(raw: dict[str, Any]) -> dict[str, Any]:

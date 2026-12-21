@@ -338,3 +338,12 @@ def test_errlist_keeps_its_good_id_when_the_other_is_bad(v2_account_set):
     result = parse_account_set(v2_account_set)
 
     assert result.issues == [FetchIssue(code="act.missingdata", message="Incomplete", connection_id="CON-1")]
+
+
+@pytest.mark.parametrize(("value", "expected"), [(12, "12"), (12.0, "12.0"), (0, None), ("", None)])
+def test_errlist_ids_without_surrogates_keep_their_scope(v2_account_set, value, expected):
+    v2_account_set["errlist"] = [{"code": "act.missingdata", "msg": "Incomplete", "account_id": value}]
+
+    result = parse_account_set(v2_account_set)
+
+    assert result.issues == [FetchIssue(code="act.missingdata", message="Incomplete", account_id=expected)]
