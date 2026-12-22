@@ -97,7 +97,8 @@ def view(
 
     for transaction in transactions:
         color = "green" if transaction.amount > 0 else "red"
-        date = transaction.occurred_at.strftime("%Y-%m-%d") if transaction.occurred_at else ""
+        # Providers report UTC; show the day it was where the user is (the system time zone).
+        date = transaction.occurred_at.astimezone().strftime("%Y-%m-%d") if transaction.occurred_at else ""
         if transaction.pending:
             date += " (pending)"
         table.add_row(

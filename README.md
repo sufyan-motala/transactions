@@ -265,10 +265,11 @@ uv run finance view --days 30                # recent transactions, newest first
 | `accounts` | `--json`: print JSON instead of a table. |
 | `view` | `--days`, `-d` (default `30`): days of history. `--json`: print JSON instead of a table. |
 
-JSON output keeps amounts exact as strings and dates in ISO 8601. `accounts --json`
-prints an object with `connections`, `accounts` and `issues`; `view --json` prints
-one with `transactions` and `issues`. Warnings from the provider are printed to
-stderr, so JSON can be piped straight into `jq`.
+The `view` table shows dates in your system time zone (`TZ` overrides it).
+JSON output keeps amounts exact as strings and dates in ISO 8601, in UTC.
+`accounts --json` prints an object with `connections`, `accounts` and `issues`;
+`view --json` prints one with `transactions` and `issues`. Warnings from the
+provider are printed to stderr, so JSON can be piped straight into `jq`.
 
 Exit codes: `0` on success; `1` when the command fails (nothing configured,
 unreadable config or key, unknown provider, or a provider error), with the reason
