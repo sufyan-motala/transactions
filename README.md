@@ -78,7 +78,8 @@ generates them at runtime). State-changing requests (POST and the like) are also
 refused with `403` when the browser says they came from another site
 (`Sec-Fetch-Site`), or when their `Origin` isn't the `Host` they were sent to, on
 top of the CSRF token. Requests without those headers, such as from `curl`, are
-still checked by the token alone. A reverse proxy must pass the original `Host`
+still checked by the token alone. A page left open since you signed out or back in
+holds a stale token; its next action is refused and the page reloads itself. A reverse proxy must pass the original `Host`
 header through (the default for nginx `proxy_set_header Host $host`, Caddy and
 Cloudflare Tunnel; Traefik does so too); if it rewrites `Host`, sign-in and other forms fail with 403.
 
