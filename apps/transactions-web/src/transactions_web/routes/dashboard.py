@@ -4,12 +4,11 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
-from pydantic import AwareDatetime
 from sqlalchemy.orm import Session
 
 from .. import queries
 from ..auth import CsrfProtected, CurrentUser
-from ..dependencies import AppSettings, DbSession, RowId, Sync
+from ..dependencies import AppSettings, DbSession, RowId, Sync, UrlDatetime
 from ..models import User
 from ..months import month_bounds, month_label
 from ..templating import group_by_month, render
@@ -38,7 +37,7 @@ def more_transactions(
     user: CurrentUser,
     session: DbSession,
     settings: AppSettings,
-    at: AwareDatetime | None = None,
+    at: UrlDatetime | None = None,
 ):
     """The page of transactions after the cursor ``(at, before)``, appended by infinite scroll."""
     if at is not None:
