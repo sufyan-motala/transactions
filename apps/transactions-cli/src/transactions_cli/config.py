@@ -67,6 +67,11 @@ def save(config: ProviderConfig) -> None:
         json.dump({"provider": config.provider, "credentials": encrypted_credentials}, file, indent=2)
 
 
+def ensure_can_encrypt() -> None:
+    """Raise ``ConfigError`` if there is no usable key, creating one in the keyring if needed."""
+    _encryptor(create=True)
+
+
 def _encryptor(create: bool) -> Encryptor:
     """Use the key from the environment, else the keyring, generating one there if ``create``."""
     if secret := os.environ.get(KEY_ENV):
