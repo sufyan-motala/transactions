@@ -126,3 +126,23 @@ def test_corrupt_config_is_reported(runner, configured):
 
     assert result.exit_code == 1
     assert "is corrupt" in result.output
+
+
+@pytest.mark.parametrize("env_key", [None, "too-short"])
+def test_setup_keeps_the_one_time_token_when_credentials_cannot_be_stored(
+    runner, unavailable_keyring, fake_provider, monkeypatch, env_key
+):
+    if env_key:
+        monkeypatch.setenv(config.KEY_ENV, env_key)
+    claimed = []
+
+    async def claim(setup_token, client):
+        claimed.append(setup_token)
+        return {"token": setup_token}
+
+    monkeypatch.setattr(fake_provider, "connect", claim)
+    result = runner.invoke(app, ["setup", "fake", "--token", "one-time"])
+
+    assert result.exit_code == 1
+    assert config.KEY_ENV in result.output
+    assert claimed == []

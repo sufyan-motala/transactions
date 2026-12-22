@@ -33,9 +33,12 @@ def setup(
 
     async def connect():
         async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT, transport=create_provider_transport()) as client:
-            return await get_provider_class(provider).connect(token, client)
+            return await provider_class.connect(token, client)
 
     try:
+        provider_class = get_provider_class(provider)
+        # Setup tokens work only once, so don't claim one unless the credentials can be stored.
+        config.ensure_can_encrypt()
         with console.status(f"Connecting to {provider}..."):
             credentials = asyncio.run(connect())
         config.save(config.ProviderConfig(provider=provider, credentials=credentials))
