@@ -79,9 +79,11 @@ refused with `403` when the browser says they came from another site
 (`Sec-Fetch-Site`), or when their `Origin` isn't the `Host` they were sent to, on
 top of the CSRF token. Requests without those headers, such as from `curl`, are
 still checked by the token alone. A page left open since you signed out or back in
-holds a stale token; its next action is refused and the page reloads itself. A reverse proxy must pass the original `Host`
-header through (the default for nginx `proxy_set_header Host $host`, Caddy and
-Cloudflare Tunnel; Traefik does so too); if it rewrites `Host`, sign-in and other forms fail with 403.
+holds a stale token, so its actions are refused. **Sync now** and the switches then
+reload the page; other forms show the `403` error, so go back and reload it yourself.
+A reverse proxy must pass the original `Host` header through (the default for nginx
+`proxy_set_header Host $host`, Caddy and Cloudflare Tunnel; Traefik does so too); if
+it rewrites `Host`, sign-in and other forms fail with 403.
 
 Registration attempts are limited to 10 per hour per client IP (accepted or
 rejected alike), using the same client IP handling as logins. Failed logins are throttled for 15 minutes, counted three ways: 10 for one
