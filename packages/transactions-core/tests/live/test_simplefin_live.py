@@ -13,6 +13,7 @@ setup token.
 
 import asyncio
 import base64
+import json
 import os
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -49,21 +50,46 @@ def _access_url() -> str:
     return access_url
 
 
+class CapturingTransport(httpx.AsyncBaseTransport):
+    """Keeps a copy of each ``/accounts`` payload without consuming the body the provider streams.
+
+    A response hook cannot do this: after ``aread()``, ``read_limited`` can no longer iterate the raw stream.
+    """
+
+    def __init__(self, inner: httpx.AsyncBaseTransport, payloads: list[dict[str, Any]]) -> None:
+        self._inner = inner
+        self._payloads = payloads
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        response = await self._inner.handle_async_request(request)
+        assert isinstance(response.stream, httpx.AsyncByteStream)
+        try:
+            body = b"".join([chunk async for chunk in response.stream])
+        finally:
+            await response.aclose()
+        if request.url.path.endswith("/accounts") and response.is_success:
+            self._payloads.append(json.loads(body))
+        return httpx.Response(
+            response.status_code,
+            headers=response.headers,
+            stream=httpx.ByteStream(body),
+            extensions=response.extensions,
+        )
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
 @pytest.fixture(scope="module")
 def live() -> LiveFetch:
     access_url = _access_url()
     payloads: list[dict[str, Any]] = []
 
-    async def capture(response: httpx.Response) -> None:
-        if response.request.url.path.endswith("/accounts") and response.is_success:
-            await response.aread()
-            payloads.append(response.json())
-
     async def fetch() -> LiveFetch:
         end = datetime.now(UTC)
         start = end - WINDOW
         async with httpx.AsyncClient(
-            timeout=TIMEOUT, transport=create_provider_transport(), event_hooks={"response": [capture]}
+            timeout=TIMEOUT, transport=CapturingTransport(create_provider_transport(), payloads)
         ) as client:
             result = await SimpleFinProvider({"access_url": access_url}, client).fetch(start, end)
         assert len(payloads) == 1, "expected a single /accounts request for a window under 90 days"
