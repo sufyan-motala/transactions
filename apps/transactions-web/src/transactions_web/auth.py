@@ -317,7 +317,12 @@ async def verify_csrf(request: Request) -> None:
         or not isinstance(provided, str)
         or not secrets.compare_digest(expected.encode(), provided.encode())
     ):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid CSRF token. Reload the page and try again.")
+        # HTMX discards a 403's body, so a page left open since a sign-out or sign-in elsewhere would seem to
+        # do nothing. Have it reload, which gets the current token, or the login page.
+        headers = {"HX-Refresh": "true"} if request.headers.get("HX-Request") == "true" else None
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Invalid CSRF token. Reload the page and try again.", headers=headers
+        )
 
 
 def _session_user(request: Request, session: Session) -> User | None:

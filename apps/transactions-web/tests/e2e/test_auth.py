@@ -133,6 +133,18 @@ def test_logout_signs_out_every_session(page: Page, browser: Browser, live_serve
         other.close()
 
 
+def test_action_on_a_page_signed_out_elsewhere_goes_to_login(page: Page, live_server, register, browser_errors) -> None:
+    register()
+    page.goto(f"{live_server.url}/settings")
+    other_tab = page.context.new_page()
+    _sign_out(other_tab, live_server.url)
+
+    page.get_by_role("switch", name="Show pending transactions").click()
+
+    expect(page).to_have_url(f"{live_server.url}/login")
+    browser_errors[:] = [e for e in browser_errors if "status of 403" not in e]
+
+
 def test_forged_csrf_token_is_refused(page: Page, live_server, register, browser_errors) -> None:
     register()
     page.goto(f"{live_server.url}/settings")

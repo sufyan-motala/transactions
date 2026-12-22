@@ -339,3 +339,28 @@ def test_manual_sync_during_cooldown_says_so_instead_of_repeating_problems(setti
     assert "Already synced in the last 15 minutes." in response.text
     assert "Old warning" not in response.text
     assert len(fake_provider.fetch_starts) == 1
+
+
+@pytest.mark.parametrize("sign_in_again", [False, True], ids=["signed-out", "signed-in-again"])
+def test_htmx_action_from_a_stale_page_reloads_it(client, csrf, register, sign_in_again):
+    """A page left open while the user signed out (or back in) holds a dead token. HTMX drops
+    a 403, so without a reload the sync button and switches silently do nothing."""
+    register()
+    stale_token = csrf()
+    client.post("/logout", data={"csrf_token": stale_token})
+    if sign_in_again:
+        client.post("/login", data={"username": "alice", "password": "password", "csrf_token": csrf()})
+
+    response = client.post("/sync", headers={"HX-Request": "true", "X-CSRF-Token": stale_token})
+
+    assert response.status_code == 403
+    assert response.headers.get("HX-Refresh") == "true"
+
+
+def test_plain_post_with_a_bad_csrf_token_does_not_ask_for_a_reload(client, register):
+    register()
+
+    response = client.post("/sync", headers={"X-CSRF-Token": "wrong"})
+
+    assert response.status_code == 403
+    assert "HX-Refresh" not in response.headers
