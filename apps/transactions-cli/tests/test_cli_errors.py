@@ -97,3 +97,11 @@ def test_config_error_during_setup_save_is_reported(runner, monkeypatch):
     assert result.exit_code == 1
     assert "Setup failed" in result.output
     assert "Cannot store the key." in result.output
+
+
+@pytest.mark.parametrize("days", ["36501", "800000", "1000000000"])
+def test_view_rejects_days_beyond_the_limit_instead_of_crashing(runner, configured, days):
+    result = runner.invoke(app, ["view", "--days", days])
+
+    assert result.exit_code == 2, result.exception
+    assert "36500" in result.output

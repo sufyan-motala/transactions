@@ -20,6 +20,8 @@ console = Console()
 errors = Console(stderr=True, soft_wrap=True)  # Keep paths and commands in messages copyable.
 
 PROVIDER_TIMEOUT = httpx.Timeout(30.0)
+MAX_DAYS = 36_500
+"""A century, beyond any provider's history; a huge ``--days`` would overflow the date arithmetic."""
 
 JsonOption = Annotated[bool, typer.Option("--json", help="Print raw JSON instead of a table.")]
 
@@ -78,7 +80,7 @@ def accounts(json_out: JsonOption = False):
 
 @app.command()
 def view(
-    days: Annotated[int, typer.Option("--days", "-d", min=0, help="Days of history to fetch.")] = 30,
+    days: Annotated[int, typer.Option("--days", "-d", min=0, max=MAX_DAYS, help="Days of history to fetch.")] = 30,
     json_out: JsonOption = False,
 ):
     """List recent transactions, newest first."""

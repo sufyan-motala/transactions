@@ -266,7 +266,7 @@ uv run finance view --days 30                # recent transactions, newest first
 | --- | --- |
 | `setup [PROVIDER]` | `--token`, `-t` *(required)*: one-time setup token. `PROVIDER` defaults to `simplefin`; `demo` gives sample data, and its token is any word: the same word gives the same data, except that an empty token or `random` gives random data each time. |
 | `accounts` | `--json`: print JSON instead of a table. |
-| `view` | `--days`, `-d` (default `30`): days of history. `--json`: print JSON instead of a table. |
+| `view` | `--days`, `-d` (default `30`): days of history, at most 36500. `--json`: print JSON instead of a table. |
 
 The `view` table shows dates in your system time zone (`TZ` overrides it).
 JSON output keeps amounts exact as strings and dates in ISO 8601, in UTC.
