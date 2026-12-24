@@ -34,8 +34,8 @@ MAX_ACCOUNTS_BYTES = 16 * 1024 * 1024
 the setup token names, so without a cap an endless response would exhaust the app's memory."""
 MAX_ACCOUNTS_VALUES = 500_000
 """Most JSON values in an Account Set: over 30,000 transactions with 15 fields each. The size cap alone is not
-enough, since a 3-byte value can take hundreds of bytes once parsed. The costliest shapes measured at this
-limit took under 200 MB."""
+enough, since a 3-byte value can take hundreds of bytes once parsed. The costliest shape measured within
+both limits took about 400 MB."""
 
 _parser = ThreadPoolExecutor(max_workers=1, thread_name_prefix="simplefin-parser")
 """Parses Account Sets off the event loop. One thread for all links, so only one parse at a time needs the memory

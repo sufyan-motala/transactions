@@ -132,36 +132,48 @@ def test_a_long_name_is_shortened_in_issues_but_not_in_the_account():
     assert all(len(issue.message) < 300 for issue in result.issues)
 
 
-@pytest.mark.parametrize("value", [["x"], {"x": "y"}])
-def test_a_list_or_object_is_not_text(value):
+@pytest.mark.parametrize("value", [[], {}, ["x"], {"x": "y"}])
+def test_a_list_or_object_is_blank_text_but_not_an_id(value):
     """Its Python form is meaningless to show, and can be many times larger than its JSON."""
     good, bad = _transaction(1), _transaction(2)
-    good |= {"payee": value, "memo": value}
     payload = {
-        "errlist": [{"code": "gen.", "msg": value}, {"code": "gen.", "msg": "Down", "conn_id": value}],
-        "connections": [{"conn_id": "CON-2", "name": value, "org_id": "o"}],
+        "errlist": [{"code": value, "msg": value}, {"code": value, "msg": "Down", "conn_id": "CON-1"}],
+        "connections": [{"conn_id": "CON-1", "name": value, "org_id": "o"}],
         "accounts": [
-            _account(name=value),
             _account(id=value),
-            _account(transactions=[good, bad | {"description": value}, bad | {"id": value}]),
+            _account(transactions=[good | dict.fromkeys(("description", "payee", "memo"), value), bad | {"id": value}]),
         ],
     }
 
     result = parse_account_set(payload)
 
-    # Required fields make the record malformed; optional ones are left out, keeping the record.
-    assert [(t.id, t.payee, t.memo) for t in result.transactions] == [(good["id"], None, None)]
-    assert len(result.accounts) == 1
-    assert result.connections == []
-    assert [issue.message for issue in result.issues if issue.code == "gen."] == ["Down"]
-    assert len(result.issues) == 7
-    assert not any("['x']" in issue.message or "{'x'" in issue.message for issue in result.issues)
+    # A transaction or account is never lost over its text.
+    assert [(t.id, t.description, t.payee, t.memo) for t in result.transactions] == [(good["id"], "", None, None)]
+    assert [connection.name for connection in result.connections] == [""]
+    assert [account.id for account in result.accounts] == ["ACT-1"]
+    assert [(i.code, i.message, i.connection_id) for i in result.issues[:2]] == [
+        ("gen.", "Unknown error", None),
+        ("gen.", "Down", "CON-1"),
+    ]
+    assert len(result.issues) == 4
 
 
-def test_text_sent_as_a_list_does_not_multiply_in_memory():
-    # str() writes each \x7f as 4 characters, and the emoji makes every character take 4 bytes.
-    text = "\x7f" * 1_000_000 + "\N{GRINNING FACE}"
-    payload = {**EMPTY, "accounts": [_account(name=[text], transactions=[0])]}
+WIDE = "\x7f" * 1_000_000 + "\N{GRINNING FACE}"
+"""``repr()`` writes each \x7f as 4 characters, and the emoji makes every character take 4 bytes."""
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"name": [WIDE]},
+        {"balance-date": WIDE},
+        {"balance": "NaN1" + "\x85" * 1_000_000 + "\N{MATHEMATICAL BOLD DIGIT ONE}"},
+        {"transactions": [_transaction(1) | {"posted": WIDE}]},
+    ],
+    ids=["name", "balance-date", "balance", "posted"],
+)
+def test_a_malformed_field_does_not_multiply_in_memory(fields):
+    payload = {**EMPTY, "accounts": [_account(**fields)]}
 
     tracemalloc.start()
     try:

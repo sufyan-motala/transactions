@@ -21,6 +21,9 @@ _MALFORMED = (KeyError, TypeError, ValueError, ArithmeticError, OSError, Recursi
 MAX_AMOUNT_EXPONENT = 24
 """Amounts of 1e25 or more are rejected; no real balance is that large."""
 
+MAX_NUMBER_LENGTH = 100
+"""Longest text parsed as a number. Python quotes a bad one in its error, taking many times its size."""
+
 MIN_TIMESTAMP = -2208988800  # 1900-01-01
 MAX_TIMESTAMP = 32503680000  # 3000-01-01
 """Timestamps outside 1900-3000 are rejected, keeping local-time conversion in range."""
@@ -126,12 +129,12 @@ def _parse_issues(payload: dict[str, Any]) -> list[FetchIssue]:
 def _parse_error(error: dict[str, Any]) -> FetchIssue:
     try:
         return FetchIssue(
-            code=_text(error.get("code") or "gen."),
-            message=_text(error.get("msg") or "Unknown error"),
+            code=_text(error.get("code") or "") or "gen.",
+            message=_text(error.get("msg") or "") or "Unknown error",
             connection_id=_issue_scope(error.get("conn_id")),
             account_id=_issue_scope(error.get("account_id")),
         )
-    except (TypeError, RecursionError):
+    except RecursionError:
         # Still an issue for the whole link: what it said, and about which account, is unknown.
         return _invalid_data_issue("an error message")
 
@@ -191,9 +194,14 @@ def _parse_transaction(raw: dict[str, Any], account: Account) -> Transaction:
 
 
 def _decimal(value: Any) -> Decimal:
-    amount = Decimal(_str(value))
+    if isinstance(value, dict | list):
+        raise TypeError("Amount is a list or object")
+    text = str(value)
+    if len(text) > MAX_NUMBER_LENGTH:
+        raise ValueError("Amount is too long")
+    amount = Decimal(text)
     if not amount.is_finite():
-        raise ValueError(f"Non-finite amount: {value!r}")
+        raise ValueError("Non-finite amount")
     if amount.adjusted() > MAX_AMOUNT_EXPONENT:
         # "1e999999999" is a valid Decimal that renders as a gigabyte of digits.
         raise ValueError("Amount out of range")
@@ -216,6 +224,8 @@ def _seconds(value: Any) -> int:
     if isinstance(value, bool):
         # int(True) is 1, which would date the record to 1970.
         raise TypeError("Timestamp is a boolean")
+    if isinstance(value, str) and len(value) > MAX_NUMBER_LENGTH:
+        raise ValueError("Timestamp is too long")
     seconds = int(value)
     if not MIN_TIMESTAMP <= seconds <= MAX_TIMESTAMP:
         # Beyond this, converting to a local time zone can overflow when pages render.
@@ -228,16 +238,7 @@ def _optional[T](value: Any, parse: Callable[[Any], T]) -> T | None:
 
 
 def _optional_str(value: Any) -> str | None:
-    """Optional display text: None for a list or object, which isn't worth losing the record over."""
-    return _text(value) if value and not isinstance(value, dict | list) else None
-
-
-def _str(value: Any) -> str:
-    """``str(value)`` of a JSON scalar. A list or object has no text form worth keeping, and its Python one can be
-    many times larger than the JSON it came from."""
-    if isinstance(value, dict | list):
-        raise TypeError("Expected text, not a list or object")
-    return str(value)
+    return (_text(value) or None) if value else None
 
 
 def _text(value: Any) -> str:
@@ -246,8 +247,12 @@ def _text(value: Any) -> str:
     JSON allows escapes like ``"\\ud83c"`` (half of an emoji, e.g. from a truncated
     description) that decode to strings UTF-8 cannot encode. Stored as-is, one
     of them made SQLite reject the whole sync, every time.
+
+    A list or object is blank: its Python form means nothing to a reader and can be many times larger than its JSON.
     """
-    text = _str(value)
+    if isinstance(value, dict | list):
+        return ""
+    text = str(value)
     if text.isascii():
         return text
     return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
@@ -255,7 +260,9 @@ def _text(value: Any) -> str:
 
 def _id(value: Any) -> str:
     """An identifier, which must be valid text: replacing characters could merge two ids."""
-    text = _str(value)
+    if isinstance(value, dict | list):
+        raise TypeError("Identifier is a list or object")
+    text = str(value)
     text.encode()  # UnicodeEncodeError (a ValueError) skips the record as malformed.
     return text
 
