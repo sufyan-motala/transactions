@@ -7,7 +7,6 @@ dependencies = [
     "transactions-core",
     "typer>=0.9.0",
     "rich>=13.7.0",
-    "orjson>=3.9.15",
     "keyring>=24.2.0",
 ]
 
