@@ -87,6 +87,25 @@ def test_json_prints_any_extra_a_provider_can_send(runner, configured, fake_prov
     }
 
 
+@pytest.mark.parametrize(("command", "records"), [("accounts", "accounts"), ("view", "transactions")])
+def test_json_prints_extra_nested_to_the_depth_limit(runner, configured, fake_provider, monkeypatch, command, records):
+    # What a provider returns after cutting off absurd nesting: 64 levels, the innermost holding None.
+    extra = {"deep": [None]}
+    for _ in range(31):
+        extra = {"deep": [extra]}
+    fetch = fake_provider.fetch
+
+    async def fetch_with_extra(self, *args, **kwargs):
+        result = await fetch(self, *args, **kwargs)
+        return replace(result, **{records: [replace(record, extra=extra) for record in getattr(result, records)]})
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch_with_extra)
+    result = runner.invoke(app, [command, "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)[records][0]["extra"] == extra
+
+
 def test_accounts_prints_balances(runner, configured):
     result = runner.invoke(app, ["accounts"])
 
