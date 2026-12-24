@@ -232,23 +232,34 @@ async def _with_initial_history(
     """
     try:
         async with asyncio.timeout_at(deadline):
-            return await provider.fetch(now - INITIAL_HISTORY, now)
-    except (ProviderError, TimeoutError):
-        # One issue per account, so vanished pending transactions of the other accounts are still removed.
-        issues = [
-            FetchIssue(
-                code=NEW_ACCOUNT_DELAYED_CODE,
-                message=f"New accounts are added once their history can be fetched: {account.name}",
-                connection_id=account.connection_id,
-                account_id=account.id,
-            )
-            for account in new
-        ]
-        return replace(
-            result,
-            accounts=[account for account in result.accounts if account not in new],
-            issues=[*result.issues, *issues],
+            longer = await provider.fetch(now - INITIAL_HISTORY, now)
+        gap = next((issue.message for issue in longer.issues if issue.code == PARTIAL_FETCH_CODE), None)
+        if gap is None:
+            return longer
+        reason = gap
+    except TimeoutError:
+        reason = TIMEOUT_ERROR
+    except ProviderError as e:
+        reason = str(e)
+    except Exception:
+        # Handled here too: the caller would store the short result, new accounts included.
+        logger.exception("Unexpected error fetching the history of new accounts")
+        reason = UNEXPECTED_ERROR
+    # One issue per account, so vanished pending transactions of the other accounts are still removed.
+    issues = [
+        FetchIssue(
+            code=NEW_ACCOUNT_DELAYED_CODE,
+            message=f"New accounts are added once their history can be fetched: {account.name}. {reason}",
+            connection_id=account.connection_id,
+            account_id=account.id,
         )
+        for account in new
+    ]
+    return replace(
+        result,
+        accounts=[account for account in result.accounts if account not in new],
+        issues=[*result.issues, *issues],
+    )
 
 
 def _secrets(credentials: object) -> list[str]:
