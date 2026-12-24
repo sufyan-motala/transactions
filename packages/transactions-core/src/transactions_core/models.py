@@ -14,6 +14,9 @@ from typing import Any
 PARTIAL_FETCH_CODE = "client.incomplete_history"
 """Issue code for older history that could not be fetched while newer history was."""
 
+INVALID_DATA_CODE = "client.invalid_data"
+"""Issue code for a record, or a list of them, skipped because it was malformed."""
+
 
 @dataclass(frozen=True)
 class Connection:

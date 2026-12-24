@@ -128,12 +128,14 @@ before the last successful sync, so late-posting and amended transactions are
 picked up. History older than that is kept. If a pending transaction is older
 than that, the re-fetch reaches back to it (up to 90 days, as far as the first
 sync). If the last successful sync reported a problem with a bank or account,
-such as having to sign in again, the next one re-fetches 90 days, so transactions
-from the last 90 days that were missed during the problem are recovered. Pending
-transactions that the provider stops returning are removed, unless the provider
-reported a problem that may cover them. A malformed transaction (or transaction list) only holds back pending transactions of its
-own account, not the whole bank connection, and a malformed connection record
-only those of that connection's accounts.
+such as having to sign in again, the next one re-fetches 90 days, so
+transactions from the last 90 days that were missed during the problem are
+recovered. Malformed records don't count as such a problem. Pending transactions
+that the provider stops returning are removed, unless the provider reported a
+problem that may cover them. A malformed transaction (or transaction list) only
+holds back pending transactions of its own account, not the whole bank
+connection, and a malformed connection record only those of that connection's
+accounts.
 
 An account that appears later, such as one of a bank you add at the provider, gets
 its first 90 days too: the sync that first sees it makes a second request. If that

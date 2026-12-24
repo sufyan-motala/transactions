@@ -18,7 +18,7 @@ import httpx
 from sqlalchemy import Engine, delete, func, or_, select
 from sqlalchemy.orm import Session
 
-from transactions_core import PARTIAL_FETCH_CODE, FetchResult, ProviderError, get_provider_class
+from transactions_core import INVALID_DATA_CODE, PARTIAL_FETCH_CODE, FetchResult, ProviderError, get_provider_class
 from transactions_core import models as core
 from transactions_core.providers import Provider
 from transactions_core.security import DecryptionError, Encryptor
@@ -170,9 +170,11 @@ class SyncService:
                             link.last_synced_at = now
                         link.last_sync_error = None
                         # Only problems of a bank or account. A general notice may be about the request itself, such as
-                        # its date range, and a longer one could then bring the same notice back at every sync.
+                        # its date range, and a longer one could then bring the same notice back at every sync. So
+                        # would a malformed record, holding back its account's pending cleanup all the while.
                         link.history_incomplete = any(
-                            issue.connection_id or issue.account_id for issue in result.issues
+                            (issue.connection_id or issue.account_id) and issue.code != INVALID_DATA_CODE
+                            for issue in result.issues
                         )
                         link.sync_issues = [
                             redact(issue.message, secrets)[:MAX_ISSUE_LENGTH] for issue in result.issues

@@ -9,7 +9,14 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from transactions_core import PARTIAL_FETCH_CODE, AuthenticationError, FetchIssue, FetchResult, ProviderUnavailableError
+from transactions_core import (
+    INVALID_DATA_CODE,
+    PARTIAL_FETCH_CODE,
+    AuthenticationError,
+    FetchIssue,
+    FetchResult,
+    ProviderUnavailableError,
+)
 from transactions_core.security import Encryptor
 from transactions_web import sync as sync_module
 from transactions_web.models import Account, Connection, Link, Transaction
@@ -1008,11 +1015,18 @@ async def test_a_reported_problem_never_shortens_a_longer_catch_up(
     assert fake_provider.fetch_starts[-1] == NOW - OVERLAP
 
 
-async def test_a_general_notice_does_not_widen_the_window(
-    sync_service, engine, user_id, fake_provider, frozen_now, make_result
+@pytest.mark.parametrize(
+    "issue",
+    [
+        FetchIssue("gen.", "Requested date range is too long"),
+        FetchIssue(INVALID_DATA_CODE, "Skipped a transaction", connection_id="CON-1", account_id="ACT-1"),
+    ],
+    ids=["general notice", "malformed record"],
+)
+async def test_issues_a_wider_window_could_bring_back_do_not_widen_it(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, issue
 ):
-    """It may be about the request's own date range, so widening could bring it back at every sync."""
-    fake_provider.result = make_result([], [FetchIssue("gen.", "Requested date range is too long")])
+    fake_provider.result = make_result([], [issue])
     await sync_service.connect(user_id, "fake", "token")
 
     frozen_now.value = NOW + timedelta(hours=1)
