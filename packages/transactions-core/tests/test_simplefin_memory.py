@@ -8,6 +8,7 @@ import asyncio
 import json
 import threading
 import time
+import tracemalloc
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -118,6 +119,58 @@ def test_malformed_transactions_share_one_issue():
     assert len(issues) == 50
     assert len({id(issue.message) for issue in issues}) == 1
     assert (issues[0].connection_id, issues[0].account_id) == ("CON-1", "ACT-1")
+
+
+def test_a_long_name_is_shortened_in_issues_but_not_in_the_account():
+    name = "n" * 10_000
+    payload = {**EMPTY, "accounts": [_account(name=name, transactions=[0]), _account(name=name, transactions=None)]}
+
+    result = parse_account_set(payload)
+
+    assert [account.name for account in result.accounts] == [name, name]
+    assert len(result.issues) == 2
+    assert all(len(issue.message) < 300 for issue in result.issues)
+
+
+@pytest.mark.parametrize("value", [["x"], {"x": "y"}])
+def test_a_list_or_object_is_not_text(value):
+    """Its Python form is meaningless to show, and can be many times larger than its JSON."""
+    good, bad = _transaction(1), _transaction(2)
+    good |= {"payee": value, "memo": value}
+    payload = {
+        "errlist": [{"code": "gen.", "msg": value}, {"code": "gen.", "msg": "Down", "conn_id": value}],
+        "connections": [{"conn_id": "CON-2", "name": value, "org_id": "o"}],
+        "accounts": [
+            _account(name=value),
+            _account(id=value),
+            _account(transactions=[good, bad | {"description": value}, bad | {"id": value}]),
+        ],
+    }
+
+    result = parse_account_set(payload)
+
+    # Required fields make the record malformed; optional ones are left out, keeping the record.
+    assert [(t.id, t.payee, t.memo) for t in result.transactions] == [(good["id"], None, None)]
+    assert len(result.accounts) == 1
+    assert result.connections == []
+    assert [issue.message for issue in result.issues if issue.code == "gen."] == ["Down"]
+    assert len(result.issues) == 7
+    assert not any("['x']" in issue.message or "{'x'" in issue.message for issue in result.issues)
+
+
+def test_text_sent_as_a_list_does_not_multiply_in_memory():
+    # str() writes each \x7f as 4 characters, and the emoji makes every character take 4 bytes.
+    text = "\x7f" * 1_000_000 + "\N{GRINNING FACE}"
+    payload = {**EMPTY, "accounts": [_account(name=[text], transactions=[0])]}
+
+    tracemalloc.start()
+    try:
+        parse_account_set(payload)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 1_000_000
 
 
 async def test_responses_are_parsed_off_the_event_loop_one_at_a_time(provider, router, monkeypatch):

@@ -171,7 +171,7 @@ names: the claim response at 64 KiB and the accounts response at 16 MiB and
 larger body is refused as a provider error, as is any response that declares a
 compressed `Content-Encoding` (requests send `Accept-Encoding: identity`), so a
 compression bomb can't fill the app's memory. Responses are parsed one at a time in
-a separate thread, so a large one doesn't freeze the app.
+a separate thread, so the app keeps serving pages while a large one is parsed.
 
 ### Spending totals and preferences
 

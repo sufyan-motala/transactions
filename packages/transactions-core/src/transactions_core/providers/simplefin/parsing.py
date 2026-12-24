@@ -16,8 +16,7 @@ INVALID_DATA_CODE = "client.invalid_data"
 """Issue code for records skipped because they did not match the protocol."""
 
 _MALFORMED = (KeyError, TypeError, ValueError, ArithmeticError, OSError, RecursionError)
-"""What parsing a record that violates the protocol can raise. RecursionError: ``str()`` of a text field that is
-really a deeply nested list."""
+"""What parsing a record that violates the protocol can raise."""
 
 MAX_AMOUNT_EXPONENT = 24
 """Amounts of 1e25 or more are rejected; no real balance is that large."""
@@ -25,6 +24,9 @@ MAX_AMOUNT_EXPONENT = 24
 MIN_TIMESTAMP = -2208988800  # 1900-01-01
 MAX_TIMESTAMP = 32503680000  # 3000-01-01
 """Timestamps outside 1900-3000 are rejected, keeping local-time conversion in range."""
+
+MAX_NAME_IN_ISSUE = 100
+"""Characters of an account's name quoted in an issue, so a huge one isn't copied into each message."""
 
 MAX_EXTRA_DEPTH = 64
 """Levels of nesting kept in ``extra``. Without a limit, one absurdly nested record exhausted the stack
@@ -69,9 +71,10 @@ def parse_account_set(payload: Any) -> FetchResult:
 
         # Issues name the narrowest scope they cover: a bad record here leaves only this account incomplete.
         connection_id, account_id = account.connection_id, account.id
-        what = f"the transactions in {account.name}"
-        # Shared by every bad transaction: a copy of a long name for each could exhaust memory.
-        bad_transaction = _invalid_data_issue(f"a transaction in {account.name}", connection_id, account_id)
+        name = account.name[:MAX_NAME_IN_ISSUE]
+        what = f"the transactions in {name}"
+        # Shared by every bad transaction: there can be hundreds of thousands.
+        bad_transaction = _invalid_data_issue(f"a transaction in {name}", connection_id, account_id)
         for raw_transaction in _records(raw_account, "transactions", what, issues, connection_id, account_id):
             try:
                 transactions.append(_parse_transaction(raw_transaction, account))
@@ -128,7 +131,7 @@ def _parse_error(error: dict[str, Any]) -> FetchIssue:
             connection_id=_issue_scope(error.get("conn_id")),
             account_id=_issue_scope(error.get("account_id")),
         )
-    except RecursionError:
+    except (TypeError, RecursionError):
         # Still an issue for the whole link: what it said, and about which account, is unknown.
         return _invalid_data_issue("an error message")
 
@@ -188,7 +191,7 @@ def _parse_transaction(raw: dict[str, Any], account: Account) -> Transaction:
 
 
 def _decimal(value: Any) -> Decimal:
-    amount = Decimal(str(value))
+    amount = Decimal(_str(value))
     if not amount.is_finite():
         raise ValueError(f"Non-finite amount: {value!r}")
     if amount.adjusted() > MAX_AMOUNT_EXPONENT:
@@ -225,7 +228,16 @@ def _optional[T](value: Any, parse: Callable[[Any], T]) -> T | None:
 
 
 def _optional_str(value: Any) -> str | None:
-    return _text(value) if value else None
+    """Optional display text: None for a list or object, which isn't worth losing the record over."""
+    return _text(value) if value and not isinstance(value, dict | list) else None
+
+
+def _str(value: Any) -> str:
+    """``str(value)`` of a JSON scalar. A list or object has no text form worth keeping, and its Python one can be
+    many times larger than the JSON it came from."""
+    if isinstance(value, dict | list):
+        raise TypeError("Expected text, not a list or object")
+    return str(value)
 
 
 def _text(value: Any) -> str:
@@ -235,7 +247,7 @@ def _text(value: Any) -> str:
     description) that decode to strings UTF-8 cannot encode. Stored as-is, one
     of them made SQLite reject the whole sync, every time.
     """
-    text = str(value)
+    text = _str(value)
     if text.isascii():
         return text
     return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
@@ -243,7 +255,7 @@ def _text(value: Any) -> str:
 
 def _id(value: Any) -> str:
     """An identifier, which must be valid text: replacing characters could merge two ids."""
-    text = str(value)
+    text = _str(value)
     text.encode()  # UnicodeEncodeError (a ValueError) skips the record as malformed.
     return text
 
@@ -252,7 +264,7 @@ def _issue_scope(value: Any) -> str | None:
     """An error's conn_id or account_id; None (the whole link) if it is not valid text."""
     try:
         return _id(value) if value else None
-    except UnicodeEncodeError:
+    except (TypeError, UnicodeEncodeError):
         return None
 
 

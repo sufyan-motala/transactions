@@ -38,7 +38,8 @@ enough, since a 3-byte value can take hundreds of bytes once parsed. The costlie
 limit took under 200 MB."""
 
 _parser = ThreadPoolExecutor(max_workers=1, thread_name_prefix="simplefin-parser")
-"""Parses Account Sets off the event loop. One thread for all links, so the memory of several parses never adds up."""
+"""Parses Account Sets off the event loop. One thread for all links, so only one parse at a time needs the memory
+for its decoded JSON; bodies waiting their turn and finished results still add up."""
 
 _sleep = asyncio.sleep
 """Indirection so tests can run retries without waiting."""
