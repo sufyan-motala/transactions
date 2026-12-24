@@ -15,6 +15,7 @@ from transactions_core.security import Encryptor
 
 from . import demo
 from .auth import LoginRequired, LoginThrottle, RegisterThrottle
+from .body_limit import BodySizeLimit
 from .config import Settings
 from .db import create_db_engine, run_migrations
 from .headers import OriginCheckMiddleware, SecurityHeadersMiddleware
@@ -73,6 +74,8 @@ def create_app(app_settings: Settings | None = None) -> FastAPI:
         same_site="lax",
         https_only=app_settings.secure_cookies,
     )
+    # Outside everything that could read a body, inside the security headers so its 413 carries them.
+    app.add_middleware(BodySizeLimit)
     app.add_middleware(SecurityHeadersMiddleware, https=app_settings.secure_cookies)
     if app_settings.demo_mode:
         demo.install(app)

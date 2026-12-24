@@ -85,6 +85,9 @@ A reverse proxy must pass the original `Host` header through (the default for ng
 `proxy_set_header Host $host`, Caddy and Cloudflare Tunnel; Traefik does so too); if
 it rewrites `Host`, sign-in and other forms fail with 403.
 
+Request bodies over 64 KB are refused with `413`. The app's own forms are far
+smaller.
+
 Registration attempts are limited to 10 per hour per client IP (accepted or
 rejected alike), using the same client IP handling as logins. Failed logins are throttled for 15 minutes, counted three ways: 10 for one
 username from one client IP, 50 from one client IP across all usernames, and

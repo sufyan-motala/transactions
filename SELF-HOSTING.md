@@ -327,6 +327,7 @@ For a local try-out, see the comments at the top of that file.
 | `unable to open database file` / permission denied on `/data` | Volume or bind mount not writable by uid 1000. `chown 1000` the directory. |
 | Login does nothing / immediately logged out over HTTPS or HTTP | `SECURE_COOKIES=true` while visiting over plain HTTP, or an HTTP proxy hop. Use HTTPS, or set it to `false` for local HTTP only. |
 | Login or other forms fail with `403 Cross-site request refused.` behind a proxy | The proxy rewrites `Host`, so it no longer matches the browser's `Origin` (`headers.py: OriginCheckMiddleware`). Pass the original `Host` (nginx: `proxy_set_header Host $host;`). |
+| `413 Request body too large.` | The request body is over 64 KB (`body_limit.py`), or 16 KB in demo mode. The app's own forms are far smaller. |
 | "Too many failed attempts" for everybody; log warning about `X-Forwarded-For … not in TRUSTED_PROXIES` | Proxy not trusted, so all users share its IP. Set `TRUSTED_PROXIES` to the proxy address shown in the warning. Throttle resets on restart or after 15 min. |
 | Settings shows "Stored credentials could not be decrypted; SECRET_KEY may have changed. Reconnect." | The key differs from the one used when connecting. Restore the old `SECRET_KEY`, or reconnect each provider. |
 | Setup token refused: not HTTPS / non-public address | Provider server addresses must be HTTPS and resolve to public IPs (`transactions_core/network.py: ensure_public_url`). Providers on your LAN are not supported. |
