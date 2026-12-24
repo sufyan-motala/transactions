@@ -391,11 +391,12 @@ Docker it is `transactions.db` in `$XDG_DATA_HOME/transactions-web`, or wherever
 `DATABASE_URL` points.
 
 The database runs in WAL mode with foreign keys enforced, a `busy_timeout` of 30
-seconds and the default for `synchronous` (`FULL`). In WAL mode, recent commits live in `transactions.db-wal` until a
-checkpoint, so **never copy a running app's `transactions.db` with plain `cp`,
-`docker cp` or a volume snapshot**: you get a file that is missing recent
-writes, or a torn one. Take an online backup instead, which is consistent while
-the app keeps running, with the bundled `transactions-web-backup` command:
+seconds and the default for `synchronous` (`FULL`). In WAL mode, recent commits
+live in `transactions.db-wal` until a checkpoint, so **never copy a running
+app's `transactions.db` with plain `cp`, `docker cp` or a volume snapshot**: you
+get a file that is missing recent writes, or a torn one. Take an online backup
+instead, which is consistent while the app keeps running, with the bundled
+`transactions-web-backup` command:
 
 ```bash
 docker compose exec web transactions-web-backup /data/transactions-web/backup.db

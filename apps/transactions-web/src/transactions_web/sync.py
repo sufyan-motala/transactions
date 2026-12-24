@@ -11,7 +11,7 @@ import logging
 import re
 from collections.abc import AsyncIterator, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -72,7 +72,10 @@ async def _in_database_thread[T](function: Callable[[], T]) -> T:
         return await asyncio.shield(future)
     except asyncio.CancelledError:
         if not call.cancel():
-            await asyncio.wait([future])
+            # Cancelled again while waiting, as an anyio cancel scope does, it keeps waiting.
+            while not future.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait([future])
         raise
 
 
@@ -168,7 +171,7 @@ class SyncService:
                     elif attempt.history_incomplete and not attempt.history_due:
                         history_issues = [core.FetchIssue(PARTIAL_FETCH_CODE, MISSED_HISTORY_WAITING)]
                     elif attempt.history_incomplete:
-                        await _in_database_thread(lambda: self._record_history_retry(link_id, now))
+                        await _in_database_thread(lambda: self._record_history_retry(link_id, attempt))
                         fetched, history_issues = await _with_missed_history(provider, fetched, now, deadline)
                 # Only now: storing new accounts after a failure above would lose their older history for good.
                 result = fetched
@@ -229,14 +232,9 @@ class SyncService:
         """Store what a sync fetched, or why it failed."""
         with Session(self._engine) as session:
             # The link may have been disconnected while fetching.
-            if result is not None and (link := session.get(Link, link_id)):
+            if result is not None and (link := _attempted_link(session, link_id, attempt)):
                 try:
                     store_result(session, link, result, attempt.now)
-                except Exception:
-                    logger.exception("Could not store sync of link %s", link_id)
-                    session.rollback()
-                    error = UNEXPECTED_ERROR
-                else:
                     # An older window that failed is only refetched if the next sync starts before it, so
                     # leave the watermark where it was until a sync gets the full history. Once the start is
                     # clamped, anything older is out of reach anyway, so advance rather than retry forever.
@@ -247,15 +245,22 @@ class SyncService:
                     link.history_incomplete = _misses_history(issues, attempt.history_incomplete)
                     link.sync_issues = [redact(issue.message, secrets)[:MAX_ISSUE_LENGTH] for issue in issues]
                     session.commit()
-            if error is not None and (link := session.get(Link, link_id)):
+                except LinkGoneError:
+                    session.rollback()
+                except Exception:
+                    logger.exception("Could not store sync of link %s", link_id)
+                    session.rollback()
+                    error = UNEXPECTED_ERROR
+            if error is not None and (link := _attempted_link(session, link_id, attempt)):
                 link.last_sync_error = error
                 session.commit()
 
-    def _record_history_retry(self, link_id: int, now: datetime) -> None:
+    def _record_history_retry(self, link_id: int, attempt: _Attempt) -> None:
         """Committed before the request, so it counts towards the daily limit even if storing fails."""
         with Session(self._engine) as session:
-            session.execute(update(Link).where(Link.id == link_id).values(history_retried_at=now))
-            session.commit()
+            if link := _attempted_link(session, link_id, attempt):
+                link.history_retried_at = attempt.now
+                session.commit()
 
     def _new_accounts(self, link_id: int, result: FetchResult) -> list[core.Account]:
         """The fetched accounts not stored yet, such as those of a bank added to the link after connecting it."""
@@ -421,9 +426,41 @@ def redact(message: str, secrets: Sequence[str]) -> str:
     return _URL_USERINFO.sub("***@", message)
 
 
+class LinkGoneError(Exception):
+    """The link was disconnected while its sync was being stored."""
+
+
+def _attempted_link(session: Session, link_id: int, attempt: _Attempt) -> Link | None:
+    """The link ``attempt`` was made for, unless it was disconnected since.
+
+    SQLite gives a deleted newest row's id to the next one, so the id alone could find another user's link. Encrypted
+    credentials are different for every link, even with the same credentials.
+    """
+    return session.scalars(
+        select(Link).where(Link.id == link_id, Link.encrypted_credentials == attempt.encrypted_credentials)
+    ).one_or_none()
+
+
+def _lock_link(session: Session, link: Link) -> None:
+    """Take the write lock with a write that changes nothing, so the link can't be disconnected before the commit.
+
+    Raises ``LinkGoneError`` if it already was.
+    """
+    locked = session.scalars(
+        update(Link)
+        .where(Link.id == link.id, Link.encrypted_credentials == link.encrypted_credentials)
+        .values(encrypted_credentials=Link.encrypted_credentials)
+        .returning(Link.id)
+        .execution_options(synchronize_session=False)
+    ).all()
+    if not locked:
+        raise LinkGoneError
+
+
 def store_result(session: Session, link: Link, result: FetchResult, now: datetime) -> None:
     # Before the first write, which locks SQLite for every other writer until the commit.
     changes = _transaction_changes(session, link, result, now)
+    _lock_link(session, link)
     connections = _upsert_connections(session, link, result.connections)
     accounts = _upsert_accounts(session, link, connections, result.accounts)
     seen = _upsert_transactions(session, accounts, changes, now)
@@ -563,7 +600,7 @@ def _upsert_transactions(
 ) -> dict[int, set[str]]:
     """Returns the external ids fetched, keyed by account row id."""
     # Bulk statements: writing this many rows through ORM objects would hold the write lock several times longer.
-    # In batches, since the event loop can't run while SQLAlchemy prepares the rows of one statement.
+    # In batches, to keep memory use and pauses of the event loop down.
     added = [
         {"account_id": accounts[key].id, "first_seen_at": now, **values}
         for key, rows in changes.added.items()

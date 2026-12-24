@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from transactions_core import FetchIssue
 from transactions_web import sync as sync_module
-from transactions_web.models import Link, Transaction, User
+from transactions_web.models import Account, Link, Transaction, User
 
 NOW = datetime(2026, 10, 28, 12, 0, tzinfo=UTC)
 TIMEOUT = 10
@@ -210,3 +210,89 @@ async def test_many_new_accounts_are_left_out_without_comparing_them_all(fake_pr
     assert [account.id for account in kept.accounts] == ["ACT-0"]
     assert len(kept.issues) == 49
     assert comparisons == 0
+
+
+async def test_a_sync_cancelled_again_still_finishes_storing(
+    sync_service, engine, user_id, fake_provider, gate, make_result, make_transaction
+):
+    fake_provider.result = make_result([make_transaction("T1", NOW)])
+    task = asyncio.create_task(sync_service.connect(user_id, "fake", "token"))
+    await gate.wait_entered()
+    for _ in range(3):
+        task.cancel()
+        await asyncio.sleep(0.01)
+    assert not task.done()
+
+    gate.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert sync_service._locks == {}
+
+
+def _replace_link(engine) -> None:
+    """Disconnect the link, and connect one of another user, which SQLite gives the same id."""
+    with Session(engine) as session:
+        old = session.scalars(select(Link)).one()
+        old_id = old.id
+        session.delete(old)
+        session.flush()
+        bob = User(username="bob", password_hash="unused")
+        session.add(bob)
+        session.flush()
+        link = Link(user_id=bob.id, provider="fake", encrypted_credentials="bob's")
+        session.add(link)
+        session.commit()
+        assert link.id == old_id
+
+
+@pytest.mark.parametrize("hook", ["fetch", "_transaction_changes"])
+async def test_a_sync_is_not_stored_under_another_users_link(
+    sync_service, engine, user_id, fake_provider, monkeypatch, caplog, make_result, make_transaction, hook
+):
+    await sync_service.connect(user_id, "fake", "token")
+    fake_provider.result = make_result([make_transaction("ALICE", NOW)])
+    target = fake_provider if hook == "fetch" else sync_module
+    real = getattr(target, hook)
+    fetches = len(fake_provider.fetch_starts)
+
+    async def fetch(*args):
+        if len(fake_provider.fetch_starts) == fetches:  # Not on the second request, for the new account.
+            _replace_link(engine)
+        return await real(*args)
+
+    def compare(*args):
+        changes = real(*args)
+        _replace_link(engine)
+        return changes
+
+    monkeypatch.setattr(target, hook, fetch if hook == "fetch" else compare)
+    with Session(engine) as session:
+        link_id = session.scalars(select(Link.id)).one()
+    await sync_service.sync_link(link_id)
+
+    with Session(engine) as session:
+        assert session.scalars(select(Account)).all() == []
+        assert session.scalars(select(Transaction)).all() == []
+        link = session.scalars(select(Link)).one()
+        assert (link.last_synced_at, link.last_sync_error) == (None, None)
+    assert caplog.records == []
+
+
+async def test_a_failure_to_save_the_outcome_of_a_sync_is_recorded(
+    sync_service, engine, user_id, fake_provider, monkeypatch, make_result, make_transaction
+):
+    await sync_service.connect(user_id, "fake", "token")
+    fake_provider.result = make_result([make_transaction("T1", NOW)])
+
+    def fail(conn, cursor, statement, parameters, context, executemany) -> None:
+        if statement.startswith("UPDATE links") and "last_synced_at" in statement:
+            raise RuntimeError("disk full")
+
+    event.listen(engine, "before_cursor_execute", fail)
+    with Session(engine) as session:
+        link_id = session.scalars(select(Link.id)).one()
+    await sync_service.sync_link(link_id)
+
+    with Session(engine) as session:
+        assert session.scalars(select(Link.last_sync_error)).one() == sync_module.UNEXPECTED_ERROR
+        assert session.scalars(select(Transaction)).all() == []
