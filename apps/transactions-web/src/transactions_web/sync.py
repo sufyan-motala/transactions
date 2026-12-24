@@ -11,6 +11,7 @@ import logging
 import re
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import httpx
@@ -19,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from transactions_core import PARTIAL_FETCH_CODE, FetchResult, ProviderError, get_provider_class
 from transactions_core import models as core
+from transactions_core.providers import Provider
 from transactions_core.security import DecryptionError, Encryptor
 
 from .db import utcnow
@@ -35,6 +37,8 @@ BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 """How often the background task looks for links that are due a sync."""
 LOOKUP_BATCH = 500
 """Transaction ids per lookup query, well under SQLite's limit on bound parameters."""
+NEW_ACCOUNT_DELAYED_CODE = "client.new_account_delayed"
+"""Issue code for an account left out of a sync because its older history could not be fetched."""
 UNEXPECTED_ERROR = "An unexpected error occurred while syncing."
 FETCH_TIMEOUT = timedelta(minutes=5)
 """Longest a provider may take to fetch one link, retries included, so a hung provider can't hold the link's lock."""
@@ -126,8 +130,14 @@ class SyncService:
             try:
                 credentials = json.loads(self._encryptor.decrypt(encrypted_credentials))
                 secrets = _secrets(credentials)
-                async with asyncio.timeout(FETCH_TIMEOUT.total_seconds()):
-                    result = await get_provider_class(provider_name)(credentials, self._client).fetch(start, now)
+                provider = get_provider_class(provider_name)(credentials, self._client)
+                deadline = asyncio.get_running_loop().time() + FETCH_TIMEOUT.total_seconds()
+                async with asyncio.timeout_at(deadline):
+                    fetched = await provider.fetch(start, now)
+                if start > now - INITIAL_HISTORY and (new := self._new_accounts(link_id, fetched)):
+                    fetched = await _with_initial_history(provider, fetched, new, now, deadline)
+                # Only now: storing new accounts after a failure above would lose their older history for good.
+                result = fetched
             except TimeoutError:
                 error = TIMEOUT_ERROR
             except ProviderError as e:
@@ -162,6 +172,19 @@ class SyncService:
                     link.last_sync_error = error
                     session.commit()
             return True
+
+    def _new_accounts(self, link_id: int, result: FetchResult) -> list[core.Account]:
+        """The fetched accounts not stored yet, such as those of a bank added to the link after connecting it."""
+        with Session(self._engine) as session:
+            stored = {
+                (connection_id, account_id)
+                for connection_id, account_id in session.execute(
+                    select(Connection.external_id, Account.external_id)
+                    .join(Account, Account.connection_id == Connection.id)
+                    .where(Connection.link_id == link_id)
+                )
+            }
+        return [account for account in result.accounts if (account.connection_id, account.id) not in stored]
 
     @asynccontextmanager
     async def _link_lock(self, link_id: int) -> AsyncIterator[None]:
@@ -200,6 +223,46 @@ async def run_background_sync(service: SyncService, interval: timedelta) -> None
         except Exception:
             logger.exception("Background sync failed")
         await asyncio.sleep(BACKGROUND_CHECK_PERIOD.total_seconds())
+
+
+async def _with_initial_history(
+    provider: Provider, result: FetchResult, new: list[core.Account], now: datetime, deadline: float
+) -> FetchResult:
+    """``result`` fetched again as far back as a first sync goes, for the sake of its ``new`` accounts.
+
+    If that fails, ``result`` without those accounts: once stored they would no longer be new, and their
+    history would never be fetched. The next sync tries again.
+    """
+    try:
+        async with asyncio.timeout_at(deadline):
+            longer = await provider.fetch(now - INITIAL_HISTORY, now)
+        gap = next((issue.message for issue in longer.issues if issue.code == PARTIAL_FETCH_CODE), None)
+        if gap is None:
+            return longer
+        reason = gap
+    except TimeoutError:
+        reason = TIMEOUT_ERROR
+    except ProviderError as e:
+        reason = str(e)
+    except Exception:
+        # Handled here too: the caller would store the short result, new accounts included.
+        logger.exception("Unexpected error fetching the history of new accounts")
+        reason = UNEXPECTED_ERROR
+    # One issue per account, so vanished pending transactions of the other accounts are still removed.
+    issues = [
+        core.FetchIssue(
+            code=NEW_ACCOUNT_DELAYED_CODE,
+            message=f"New accounts are added once their history can be fetched: {account.name}. {reason}",
+            connection_id=account.connection_id,
+            account_id=account.id,
+        )
+        for account in new
+    ]
+    return replace(
+        result,
+        accounts=[account for account in result.accounts if account not in new],
+        issues=[*result.issues, *issues],
+    )
 
 
 def _secrets(credentials: object) -> list[str]:
