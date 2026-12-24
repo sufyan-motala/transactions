@@ -13,7 +13,7 @@ Each visitor has their own sandbox, so nothing they change affects anyone else.
 - Abuse limits: a few new sandboxes per client IP per hour and a global cap on
   new sandboxes per ten minutes (which also bounds how fast the per-IP table
   churns), a cap on live sandboxes (the oldest are deleted to make room), on
-  connections per sandbox and on connects per sandbox per hour, and a small
+  connections per sandbox and on connects per sandbox per hour, and a smaller
   limit on request bodies. Sandboxes are deleted 24 hours after they were
   created.
 - A client that doesn't keep cookies (``curl -L``, link-preview bots) would
@@ -44,12 +44,12 @@ from fastapi import APIRouter, FastAPI, Request, status
 from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from sqlalchemy import Engine, delete, func, select
 from sqlalchemy.orm import Session
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from transactions_core import PROVIDERS, Provider
 
 from . import auth
 from .auth import CsrfProtected, FailureWindow, LoginRequired
+from .body_limit import BodySizeLimit
 from .config import ConfigError
 from .db import utcnow
 from .dependencies import DbSession
@@ -79,7 +79,7 @@ MAX_TRACKED_IPS = 10_000
 Least recently seen ones are forgotten first; the global cap on new sandboxes
 bounds how fast a flood of IPs can push others out."""
 MAX_BODY_BYTES = 16 * 1024
-"""Largest request body accepted. The demo's forms are tiny."""
+"""Largest request body accepted, below the app's own limit. The demo's forms are tiny."""
 MARKER_PARAM = "sandbox"
 MARKER_LIFETIME = timedelta(minutes=1)
 """How long the marker on the redirect after creating a sandbox counts."""
@@ -280,64 +280,10 @@ class NoNetworkTransport(httpx.AsyncBaseTransport):
         raise httpx.ConnectError("The demo makes no outbound requests.", request=request)
 
 
-class BodySizeLimit:
-    """Answers 413 to requests whose body is larger than ``limit`` bytes, declared or streamed.
-
-    A declared ``Content-Length`` is checked up front (the server enforces it). A
-    body without one (chunked) is read here first, at most ``limit`` bytes, and
-    handed on once it is known to be small enough.
-    """
-
-    def __init__(self, app: ASGIApp, limit: int = MAX_BODY_BYTES) -> None:
-        self.app = app
-        self.limit = limit
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        length = dict(scope["headers"]).get(b"content-length")
-        if length is not None:
-            if not length.isdigit() or int(length) > self.limit:
-                await _too_large(scope, receive, send)
-            else:
-                await self.app(scope, receive, send)
-            return
-
-        body = bytearray()
-        while True:
-            message = await receive()
-            if message["type"] != "http.request":
-                return  # The client went away.
-            body += message.get("body", b"")
-            if len(body) > self.limit:
-                await _too_large(scope, receive, send)
-                return
-            if not message.get("more_body", False):
-                break
-
-        replayed = False
-
-        async def replay() -> Message:
-            nonlocal replayed
-            if replayed:
-                return await receive()
-            replayed = True
-            return {"type": "http.request", "body": bytes(body), "more_body": False}
-
-        await self.app(scope, replay, send)
-
-
-async def _too_large(scope: Scope, receive: Receive, send: Send) -> None:
-    response = PlainTextResponse("Request body too large.", status_code=status.HTTP_413_CONTENT_TOO_LARGE)
-    response.headers["Connection"] = "close"
-    await response(scope, receive, send)
-
-
 def install(app: FastAPI) -> None:
     """Turns the app into a public demo. Call before the app's own routers are added."""
     app.state.demo = Sandboxes(app.state.engine)
-    app.add_middleware(BodySizeLimit)
+    app.add_middleware(BodySizeLimit, limit=MAX_BODY_BYTES)
     app.add_exception_handler(LoginRequired, _start_sandbox)
     # Added first, so these routes take precedence over the regular auth routes.
     app.include_router(router)
