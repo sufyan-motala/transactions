@@ -15,7 +15,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 
 import httpx
-from sqlalchemy import Engine, delete, func, or_, select
+from sqlalchemy import Engine, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from transactions_core import INVALID_DATA_CODE, PARTIAL_FETCH_CODE, FetchResult, ProviderError, get_provider_class
@@ -33,10 +33,14 @@ OVERLAP = timedelta(days=14)
 """How far before the last successful sync to re-fetch, to pick up late-posting and amended transactions."""
 MAX_CATCH_UP = INITIAL_HISTORY * 3
 """Furthest back a sync reaches while an older window keeps failing, so each retry adds bounded requests."""
+MISSED_HISTORY_PERIOD = timedelta(days=1)
+"""How often to look for history missed while a bank had a problem. Each time costs an extra provider request, a bank
+can stay broken for weeks, and providers limit requests per day."""
 BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 """How often the background task looks for links that are due a sync."""
 LOOKUP_BATCH = 500
 """Transaction ids per lookup query, well under SQLite's limit on bound parameters."""
+MISSED_HISTORY_WAITING = "Transactions missed earlier will be looked for within about a day."
 NEW_ACCOUNT_DELAYED_CODE = "client.new_account_delayed"
 """Issue code for an account left out of a sync because its older history could not be fetched."""
 UNEXPECTED_ERROR = "An unexpected error occurred while syncing."
@@ -122,6 +126,7 @@ class SyncService:
                 else:
                     start, clamped = now - INITIAL_HISTORY, False
                 history_incomplete = link.history_incomplete
+                history_due = not link.history_retried_at or now - link.history_retried_at >= MISSED_HISTORY_PERIOD
                 provider_name, encrypted_credentials = link.provider, link.encrypted_credentials
                 session.commit()
 
@@ -139,7 +144,10 @@ class SyncService:
                 if start > now - INITIAL_HISTORY:
                     if new := self._new_accounts(link_id, fetched):
                         fetched = await _with_initial_history(provider, fetched, new, now, deadline)
+                    elif history_incomplete and not history_due:
+                        history_issues = [core.FetchIssue(PARTIAL_FETCH_CODE, MISSED_HISTORY_WAITING)]
                     elif history_incomplete:
+                        self._record_history_retry(link_id, now)
                         fetched, history_issues = await _with_missed_history(provider, fetched, now, deadline)
                 # Only now: storing new accounts after a failure above would lose their older history for good.
                 result = fetched
@@ -177,6 +185,12 @@ class SyncService:
                     link.last_sync_error = error
                     session.commit()
             return True
+
+    def _record_history_retry(self, link_id: int, now: datetime) -> None:
+        """Committed before the request, so it counts towards the daily limit even if storing fails."""
+        with Session(self._engine) as session:
+            session.execute(update(Link).where(Link.id == link_id).values(history_retried_at=now))
+            session.commit()
 
     def _new_accounts(self, link_id: int, result: FetchResult) -> list[core.Account]:
         """The fetched accounts not stored yet, such as those of a bank added to the link after connecting it."""
@@ -267,7 +281,7 @@ async def _with_missed_history(
     arrives once it is fixed, dated before the usual window. This is a second request, so that the link's other
     banks still get the usual window if the longer one fails. Its issues are kept apart because they must not hold
     back the removal of vanished pending transactions, which the usual window covers: one may be a general notice
-    that the date range is long, which would come back at every sync until the bank is fixed.
+    that the date range is long, which would come back every time until the bank is fixed.
     """
     longer = await _fetch_initial_history(provider, now, deadline)
     if not isinstance(longer, FetchResult):
@@ -300,7 +314,7 @@ async def _fetch_initial_history(provider: Provider, now: datetime, deadline: fl
 
 def _misses_history(issues: Sequence[core.FetchIssue], missed_before: bool) -> bool:
     """Whether a sync that reported ``issues`` leaves transactions missing that a longer fetch may recover."""
-    # Older history could not be fetched, so what was missing before still is.
+    # Older history was not fetched, so what was missing before still is.
     if missed_before and any(issue.code in (PARTIAL_FETCH_CODE, NEW_ACCOUNT_DELAYED_CODE) for issue in issues):
         return True
     # Otherwise only problems of a bank or account count, not general notices. A malformed record would come back
