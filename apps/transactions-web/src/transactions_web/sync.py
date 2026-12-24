@@ -119,6 +119,11 @@ class SyncService:
                     # far as a first sync goes: older ones are stale, and a wider window costs provider requests.
                     if (oldest := _oldest_pending(session, link_id)) is not None:
                         start = min(start, max(oldest, now - INITIAL_HISTORY))
+                    # A bank that needs attention can stop reporting while syncs of the link still succeed. What it
+                    # posted meanwhile arrives once it is fixed, dated before the usual window, so look back further
+                    # until a sync reports no such problem.
+                    if link.history_incomplete:
+                        start = min(start, now - INITIAL_HISTORY)
                 else:
                     start, clamped = now - INITIAL_HISTORY, False
                 provider_name, encrypted_credentials = link.provider, link.encrypted_credentials
@@ -164,6 +169,11 @@ class SyncService:
                         if clamped or not any(issue.code == PARTIAL_FETCH_CODE for issue in result.issues):
                             link.last_synced_at = now
                         link.last_sync_error = None
+                        # Only problems of a bank or account. A general notice may be about the request itself, such as
+                        # its date range, and a longer one could then bring the same notice back at every sync.
+                        link.history_incomplete = any(
+                            issue.connection_id or issue.account_id for issue in result.issues
+                        )
                         link.sync_issues = [
                             redact(issue.message, secrets)[:MAX_ISSUE_LENGTH] for issue in result.issues
                         ]

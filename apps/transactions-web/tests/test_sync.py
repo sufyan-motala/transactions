@@ -962,3 +962,60 @@ async def test_connection_scoped_issue_still_prunes_when_its_connection_has_noth
     await sync_service.sync_link(_link(engine).id)
 
     assert set(_transactions(engine)) == set()
+
+
+async def test_recovers_history_missed_while_a_bank_reported_a_problem(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    """Syncs succeed while one bank needs attention, but what it posts meanwhile only arrives once it is fixed."""
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+
+    broken = FetchIssue("con.auth", "Sign in to Big Bank again", connection_id="CON-1")
+    fake_provider.result = make_result([], [broken])
+    for day in range(1, 31):
+        frozen_now.value = NOW + timedelta(days=day)
+        await sync_service.sync_link(link_id)
+    assert _link(engine).last_synced_at == frozen_now.value
+
+    # An attempt that fails outright in between must not lose track of the problem.
+    frozen_now.value += timedelta(hours=1)
+    fake_provider.result = ProviderUnavailableError("down")
+    await sync_service.sync_link(link_id)
+
+    frozen_now.value += timedelta(hours=1)
+    fake_provider.result = make_result([make_transaction("MISSED", NOW + timedelta(days=5))])
+    await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts[-1] == frozen_now.value - INITIAL_HISTORY
+    assert set(_transactions(engine)) == {"MISSED"}
+
+    # Caught up, so the next sync is back to the usual window.
+    recovered = frozen_now.value
+    frozen_now.value += timedelta(hours=1)
+    await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts[-1] == recovered - OVERLAP
+
+
+async def test_a_reported_problem_never_shortens_a_longer_catch_up(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result
+):
+    fake_provider.result = make_result([], [FetchIssue("con.auth", "Sign in again", connection_id="CON-1")])
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(days=100)
+    await sync_service.sync_link(_link(engine).id)
+
+    assert fake_provider.fetch_starts[-1] == NOW - OVERLAP
+
+
+async def test_a_general_notice_does_not_widen_the_window(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result
+):
+    """It may be about the request's own date range, so widening could bring it back at every sync."""
+    fake_provider.result = make_result([], [FetchIssue("gen.", "Requested date range is too long")])
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(hours=1)
+    await sync_service.sync_link(_link(engine).id)
+
+    assert fake_provider.fetch_starts[-1] == NOW - OVERLAP
