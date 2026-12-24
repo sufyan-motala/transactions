@@ -175,10 +175,12 @@ setting to allow private addresses, so a SimpleFIN bridge on your own network
 isn't supported.
 
 SimpleFIN responses are size-capped, since the server is whoever the setup token
-names: the claim response at 64 KiB and the accounts response at 64 MiB. A larger
-body is refused as a provider error, as is any response that declares a
+names: the claim response at 64 KiB and the accounts response at 16 MiB and
+500,000 JSON values, room for tens of thousands of transactions per 90 days. A
+larger body is refused as a provider error, as is any response that declares a
 compressed `Content-Encoding` (requests send `Accept-Encoding: identity`), so a
-compression bomb can't fill the app's memory.
+compression bomb can't fill the app's memory. Responses are parsed one at a time in
+a separate thread, so a large one pauses the app only briefly while it is parsed.
 
 ### Spending totals and preferences
 

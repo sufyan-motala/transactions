@@ -13,15 +13,20 @@ from ...errors import ProviderUnavailableError
 from ...models import INVALID_DATA_CODE, Account, Connection, FetchIssue, FetchResult, Transaction
 
 _MALFORMED = (KeyError, TypeError, ValueError, ArithmeticError, OSError, RecursionError)
-"""What parsing a record that violates the protocol can raise. RecursionError: ``str()`` of a text field that is
-really a deeply nested list."""
+"""What parsing a record that violates the protocol can raise."""
 
 MAX_AMOUNT_EXPONENT = 24
 """Amounts of 1e25 or more are rejected; no real balance is that large."""
 
+MAX_NUMBER_LENGTH = 100
+"""Longest text parsed as a number. Python quotes a bad one in its error, taking many times its size."""
+
 MIN_TIMESTAMP = -2208988800  # 1900-01-01
 MAX_TIMESTAMP = 32503680000  # 3000-01-01
 """Timestamps outside 1900-3000 are rejected, keeping local-time conversion in range."""
+
+MAX_NAME_IN_ISSUE = 100
+"""Characters of an account's name quoted in an issue, so a huge one isn't copied into each message."""
 
 MAX_EXTRA_DEPTH = 64
 """Levels of nesting kept in ``extra``. Without a limit, one absurdly nested record exhausted the stack
@@ -66,12 +71,15 @@ def parse_account_set(payload: Any) -> FetchResult:
 
         # Issues name the narrowest scope they cover: a bad record here leaves only this account incomplete.
         connection_id, account_id = account.connection_id, account.id
-        what = f"the transactions in {account.name}"
+        name = account.name[:MAX_NAME_IN_ISSUE]
+        what = f"the transactions in {name}"
+        # Shared by every bad transaction: there can be hundreds of thousands.
+        bad_transaction = _invalid_data_issue(f"a transaction in {name}", connection_id, account_id)
         for raw_transaction in _records(raw_account, "transactions", what, issues, connection_id, account_id):
             try:
                 transactions.append(_parse_transaction(raw_transaction, account))
             except _MALFORMED:
-                issues.append(_invalid_data_issue(f"a transaction in {account.name}", connection_id, account_id))
+                issues.append(bad_transaction)
 
     return FetchResult(
         connections=list(connections.values()),
@@ -118,8 +126,8 @@ def _parse_issues(payload: dict[str, Any]) -> list[FetchIssue]:
 def _parse_error(error: dict[str, Any]) -> FetchIssue:
     try:
         return FetchIssue(
-            code=_text(error.get("code") or "gen."),
-            message=_text(error.get("msg") or "Unknown error"),
+            code=_text(error.get("code") or "") or "gen.",
+            message=_text(error.get("msg") or "") or "Unknown error",
             connection_id=_issue_scope(error.get("conn_id")),
             account_id=_issue_scope(error.get("account_id")),
         )
@@ -183,9 +191,14 @@ def _parse_transaction(raw: dict[str, Any], account: Account) -> Transaction:
 
 
 def _decimal(value: Any) -> Decimal:
-    amount = Decimal(str(value))
+    if isinstance(value, dict | list):
+        raise TypeError("Amount is a list or object")
+    text = str(value)
+    if len(text) > MAX_NUMBER_LENGTH:
+        raise ValueError("Amount is too long")
+    amount = Decimal(text)
     if not amount.is_finite():
-        raise ValueError(f"Non-finite amount: {value!r}")
+        raise ValueError("Non-finite amount")
     if amount.adjusted() > MAX_AMOUNT_EXPONENT:
         # "1e999999999" is a valid Decimal that renders as a gigabyte of digits.
         raise ValueError("Amount out of range")
@@ -208,6 +221,8 @@ def _seconds(value: Any) -> int:
     if isinstance(value, bool):
         # int(True) is 1, which would date the record to 1970.
         raise TypeError("Timestamp is a boolean")
+    if isinstance(value, str) and len(value) > MAX_NUMBER_LENGTH:
+        raise ValueError("Timestamp is too long")
     seconds = int(value)
     if not MIN_TIMESTAMP <= seconds <= MAX_TIMESTAMP:
         # Beyond this, converting to a local time zone can overflow when pages render.
@@ -220,7 +235,7 @@ def _optional[T](value: Any, parse: Callable[[Any], T]) -> T | None:
 
 
 def _optional_str(value: Any) -> str | None:
-    return _text(value) if value else None
+    return (_text(value) or None) if value else None
 
 
 def _text(value: Any) -> str:
@@ -229,7 +244,11 @@ def _text(value: Any) -> str:
     JSON allows escapes like ``"\\ud83c"`` (half of an emoji, e.g. from a truncated
     description) that decode to strings UTF-8 cannot encode. Stored as-is, one
     of them made SQLite reject the whole sync, every time.
+
+    A list or object is blank: its Python form means nothing to a reader and can be many times larger than its JSON.
     """
+    if isinstance(value, dict | list):
+        return ""
     text = str(value)
     if text.isascii():
         return text
@@ -238,6 +257,8 @@ def _text(value: Any) -> str:
 
 def _id(value: Any) -> str:
     """An identifier, which must be valid text: replacing characters could merge two ids."""
+    if isinstance(value, dict | list):
+        raise TypeError("Identifier is a list or object")
     text = str(value)
     text.encode()  # UnicodeEncodeError (a ValueError) skips the record as malformed.
     return text
@@ -247,7 +268,7 @@ def _issue_scope(value: Any) -> str | None:
     """An error's conn_id or account_id; None (the whole link) if it is not valid text."""
     try:
         return _id(value) if value else None
-    except UnicodeEncodeError:
+    except (TypeError, UnicodeEncodeError):
         return None
 
 
