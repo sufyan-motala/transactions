@@ -17,8 +17,9 @@ class BodySizeLimit:
     """Answers 413 to requests whose body is larger than ``limit`` bytes, declared or streamed.
 
     A declared ``Content-Length`` is checked up front (the server enforces it). A
-    body without one (chunked) is read here first, at most ``limit`` bytes, and
-    handed on once it is known to be small enough.
+    chunked body is read here first, little further than ``limit`` bytes, and handed
+    on once it is known to be small enough. Chunked encoding overrides a length sent
+    along with it, so that length is ignored.
     """
 
     def __init__(self, app: ASGIApp, limit: int = MAX_BODY_BYTES) -> None:
@@ -29,8 +30,9 @@ class BodySizeLimit:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        length = dict(scope["headers"]).get(b"content-length")
-        if length is not None:
+        headers = dict(scope["headers"])
+        length = headers.get(b"content-length")
+        if length is not None and b"transfer-encoding" not in headers:
             if not length.isdigit() or int(length) > self.limit:
                 await _too_large(scope, receive, send)
             else:

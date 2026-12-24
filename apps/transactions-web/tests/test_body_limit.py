@@ -46,7 +46,13 @@ def test_a_large_body_is_refused_before_the_request_does_anything(client, regist
     assert client.get("/", follow_redirects=False).status_code == 200
 
 
-def test_a_body_of_unknown_length_is_read_no_further_than_the_limit(settings, fake_provider):
+@pytest.mark.parametrize(
+    "length_headers",
+    [[], [(b"content-length", b"5"), (b"transfer-encoding", b"chunked")]],
+    ids=["no length", "chunked despite a length"],
+)
+def test_a_streamed_body_is_read_no_further_than_the_limit(settings, fake_provider, length_headers):
+    """With both headers the body is chunked and the length means nothing; uvicorn's h11 parser lets that through."""
     app = create_app(settings)
     chunk = 1024
     received = 0
@@ -72,7 +78,11 @@ def test_a_body_of_unknown_length_is_read_no_further_than_the_limit(settings, fa
         "raw_path": b"/login",
         "query_string": b"",
         "root_path": "",
-        "headers": [(b"host", b"testserver"), (b"content-type", b"application/x-www-form-urlencoded")],
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-type", b"application/x-www-form-urlencoded"),
+            *length_headers,
+        ],
         "client": ("203.0.113.1", 1234),
         "server": ("testserver", 80),
     }
