@@ -65,13 +65,14 @@ def utcnow() -> datetime:
 
 
 def create_db_engine(url: str) -> Engine:
+    # hide_parameters: errors are logged, and would otherwise quote the values being written, such as transactions.
     database_url = make_url(url)
     if database_url.get_backend_name() != "sqlite":
-        return create_engine(url)
+        return create_engine(url, hide_parameters=True)
 
     if database_url.database and database_url.database != ":memory:":
         Path(database_url.database).parent.mkdir(parents=True, exist_ok=True)
-    engine = create_engine(url, connect_args={"check_same_thread": False})
+    engine = create_engine(url, hide_parameters=True, connect_args={"check_same_thread": False})
     event.listen(engine, "connect", _configure_sqlite)
     return engine
 
