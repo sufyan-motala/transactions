@@ -61,17 +61,18 @@ _database_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sync-da
 links, so syncs never wait on each other for SQLite's single write lock, where they could time out."""
 
 
-async def _in_database_thread[T](function: Callable[[], T]) -> T:
+async def _in_database_thread[T](function: Callable[[], T], *, must_run: bool = False) -> T:
     """Run ``function``, which must open its own ``Session``: one can't be shared between threads.
 
     If cancelled, this still waits for a call that already started, so it can't outlive its link's lock or the engine.
+    One that has not started is dropped, unless it ``must_run``.
     """
     call = _database_thread.submit(function)
     future = asyncio.wrap_future(call)
     try:
         return await asyncio.shield(future)
     except asyncio.CancelledError:
-        if not call.cancel():
+        if must_run or not call.cancel():
             # Cancelled again while waiting, as an anyio cancel scope does, it keeps waiting.
             while not future.done():
                 with suppress(asyncio.CancelledError):
@@ -121,7 +122,7 @@ class SyncService:
                 session.commit()
                 return link.id
 
-        link_id = await _in_database_thread(create_link)
+        link_id = await _in_database_thread(create_link, must_run=True)  # The token can't be claimed again.
         await self.sync_link(link_id)
 
     async def sync_user(self, user_id: int) -> bool:
@@ -258,9 +259,12 @@ class SyncService:
     def _record_history_retry(self, link_id: int, attempt: _Attempt) -> None:
         """Committed before the request, so it counts towards the daily limit even if storing fails."""
         with Session(self._engine) as session:
-            if link := _attempted_link(session, link_id, attempt):
-                link.history_retried_at = attempt.now
-                session.commit()
+            session.execute(
+                update(Link)
+                .where(Link.id == link_id, Link.encrypted_credentials == attempt.encrypted_credentials)
+                .values(history_retried_at=attempt.now)
+            )
+            session.commit()
 
     def _new_accounts(self, link_id: int, result: FetchResult) -> list[core.Account]:
         """The fetched accounts not stored yet, such as those of a bank added to the link after connecting it."""

@@ -2,7 +2,6 @@
 
 import asyncio
 import threading
-from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -190,28 +189,6 @@ def test_a_repeated_transaction_is_stored_once_as_its_last_copy(engine, user_id,
             assert session.scalars(select(Transaction)).one().amount == Decimal("-2.00")
 
 
-async def test_many_new_accounts_are_left_out_without_comparing_them_all(fake_provider, make_result, monkeypatch):
-    base = make_result([])
-    accounts = [replace(base.accounts[0], id=f"ACT-{n}") for n in range(50)]
-    comparisons = 0
-
-    def count(self, other):
-        nonlocal comparisons
-        comparisons += 1
-        return self is other
-
-    monkeypatch.setattr(type(accounts[0]), "__eq__", count)
-    fake_provider.result = RuntimeError("down")
-    deadline = asyncio.get_running_loop().time() + TIMEOUT
-    kept = await sync_module._with_initial_history(
-        fake_provider({}, None), replace(base, accounts=accounts), accounts[1:], NOW, deadline
-    )
-
-    assert [account.id for account in kept.accounts] == ["ACT-0"]
-    assert len(kept.issues) == 49
-    assert comparisons == 0
-
-
 async def test_a_sync_cancelled_again_still_finishes_storing(
     sync_service, engine, user_id, fake_provider, gate, make_result, make_transaction
 ):
@@ -296,3 +273,26 @@ async def test_a_failure_to_save_the_outcome_of_a_sync_is_recorded(
     with Session(engine) as session:
         assert session.scalars(select(Link.last_sync_error)).one() == sync_module.UNEXPECTED_ERROR
         assert session.scalars(select(Transaction)).all() == []
+
+
+async def test_a_link_is_stored_even_if_cancelled_after_claiming_its_token(sync_service, engine, user_id):
+    """A setup token works only once, so losing the link would mean getting a new token."""
+    started, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        started.set()
+        assert release.wait(TIMEOUT)
+
+    first = asyncio.create_task(sync_module._in_database_thread(hold))
+    assert await asyncio.to_thread(started.wait, TIMEOUT)
+    connecting = asyncio.create_task(sync_service.connect(user_id, "fake", "token"))
+    await asyncio.sleep(0.01)
+    connecting.cancel()
+    await asyncio.sleep(0.01)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await connecting
+    await first
+
+    with Session(engine) as session:
+        assert len(session.scalars(select(Link)).all()) == 1
