@@ -15,8 +15,9 @@ from ...models import Account, Connection, FetchIssue, FetchResult, Transaction
 INVALID_DATA_CODE = "client.invalid_data"
 """Issue code for records skipped because they did not match the protocol."""
 
-_MALFORMED = (KeyError, TypeError, ValueError, ArithmeticError, OSError)
-"""What parsing a record that violates the protocol can raise."""
+_MALFORMED = (KeyError, TypeError, ValueError, ArithmeticError, OSError, RecursionError)
+"""What parsing a record that violates the protocol can raise. RecursionError: ``str()`` of a text field that is
+really a deeply nested list."""
 
 MAX_AMOUNT_EXPONENT = 24
 """Amounts of 1e25 or more are rejected; no real balance is that large."""

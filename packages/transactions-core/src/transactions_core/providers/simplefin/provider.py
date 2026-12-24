@@ -159,9 +159,14 @@ class SimpleFinProvider(Provider):
 
         try:
             payload = json.loads(body)
-        except (ValueError, RecursionError) as e:  # RecursionError: nested deeper than the decoder allows.
+        except ValueError as e:
             raise ProviderUnavailableError("SimpleFIN returned a response that is not valid JSON.") from e
-        return parse_account_set(payload)
+        except RecursionError as e:
+            raise ProviderUnavailableError("SimpleFIN returned a response that is nested too deeply.") from e
+        try:
+            return parse_account_set(payload)
+        except RecursionError as e:  # Outside any one record, e.g. an error message.
+            raise ProviderUnavailableError("SimpleFIN returned a response that is nested too deeply.") from e
 
 
 class _Transient(Exception):
