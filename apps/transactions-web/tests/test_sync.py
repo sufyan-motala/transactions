@@ -9,7 +9,14 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from transactions_core import PARTIAL_FETCH_CODE, AuthenticationError, FetchIssue, FetchResult, ProviderUnavailableError
+from transactions_core import (
+    INVALID_DATA_CODE,
+    PARTIAL_FETCH_CODE,
+    AuthenticationError,
+    FetchIssue,
+    FetchResult,
+    ProviderUnavailableError,
+)
 from transactions_core.security import Encryptor
 from transactions_web import sync as sync_module
 from transactions_web.models import Account, Connection, Link, Transaction
@@ -962,3 +969,212 @@ async def test_connection_scoped_issue_still_prunes_when_its_connection_has_noth
     await sync_service.sync_link(_link(engine).id)
 
     assert set(_transactions(engine)) == set()
+
+
+async def test_recovers_history_missed_while_a_bank_reported_a_problem(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
+):
+    """Syncs succeed while one bank needs attention, but what it posts meanwhile only arrives once it is fixed."""
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+
+    broken = FetchIssue("con.auth", "Sign in to Big Bank again", connection_id="CON-1")
+    fake_provider.result = make_result([], [broken])
+    for day in range(1, 31):
+        frozen_now.value = NOW + timedelta(days=day)
+        await sync_service.sync_link(link_id)
+    assert _link(engine).last_synced_at == frozen_now.value
+
+    # An attempt that fails outright in between must not lose track of the problem.
+    frozen_now.value += timedelta(hours=1)
+    fake_provider.result = ProviderUnavailableError("down")
+    await sync_service.sync_link(link_id)
+
+    frozen_now.value += timedelta(days=1)
+    fake_provider.result = make_result([make_transaction("MISSED", NOW + timedelta(days=5))])
+    await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts[-1] == frozen_now.value - INITIAL_HISTORY
+    assert set(_transactions(engine)) == {"MISSED"}
+
+    # Caught up, so the next sync is back to the usual window.
+    recovered = frozen_now.value
+    frozen_now.value += timedelta(hours=1)
+    await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts[-1] == recovered - OVERLAP
+
+
+async def test_a_reported_problem_never_shortens_a_longer_catch_up(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result
+):
+    fake_provider.result = make_result([], [FetchIssue("con.auth", "Sign in again", connection_id="CON-1")])
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(days=100)
+    await sync_service.sync_link(_link(engine).id)
+
+    assert fake_provider.fetch_starts[-1] == NOW - OVERLAP
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        FetchIssue("gen.", "Requested date range is too long"),
+        FetchIssue(INVALID_DATA_CODE, "Skipped a transaction", connection_id="CON-1", account_id="ACT-1"),
+    ],
+    ids=["general notice", "malformed record"],
+)
+async def test_issues_a_wider_window_could_bring_back_do_not_widen_it(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, issue
+):
+    fake_provider.result = make_result([], [issue])
+    await sync_service.connect(user_id, "fake", "token")
+
+    frozen_now.value = NOW + timedelta(hours=1)
+    await sync_service.sync_link(_link(engine).id)
+
+    assert fake_provider.fetch_starts[-1] == NOW - OVERLAP
+
+
+def _broken_second_bank(result: FetchResult) -> FetchResult:
+    issue = FetchIssue("con.auth", "Sign in to New Bank again", connection_id="CON-2")
+    return replace(_with_second_account(result), issues=[issue])
+
+
+@pytest.mark.parametrize("error", [ProviderUnavailableError("too much"), TimeoutError(), KeyError("bug")])
+async def test_a_failing_longer_fetch_does_not_hold_back_new_transactions(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction, monkeypatch, error
+):
+    fake_provider.result = _broken_second_bank(make_result([]))
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+
+    # Bank 2 is fixed, but the provider can't serve 90 days, however often it is asked.
+    missed = replace(make_transaction("MISSED", NOW - timedelta(days=30)), connection_id="CON-2", account_id="ACT-2")
+    for day in (1, 2):
+        frozen_now.value = now = NOW + timedelta(days=day)
+        result = _with_second_account(make_result([make_transaction(f"NEW-{day}", now - timedelta(hours=1)), missed]))
+        _serve(monkeypatch, fake_provider, result, long_fetch_error=error)
+        await sync_service.sync_link(link_id)
+
+        link = _link(engine)
+        assert f"NEW-{day}" in _transactions(engine)
+        assert (link.last_synced_at, link.last_sync_error) == (now, None)
+        assert len(link.sync_issues) == 1 and "missed earlier" in link.sync_issues[0]
+    assert "MISSED" not in _transactions(engine)
+
+    # The missed history is still fetched at the next daily try once the provider can serve it.
+    frozen_now.value += timedelta(days=1)
+    _serve(monkeypatch, fake_provider, result)
+    await sync_service.sync_link(link_id)
+    assert set(_transactions(engine)) == {"NEW-1", "NEW-2", "MISSED"}
+    assert _link(engine).sync_issues == []
+
+
+async def test_a_notice_about_the_longer_fetch_does_not_keep_vanished_pending(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction, monkeypatch
+):
+    """Bank 1 is healthy; bank 2 stays broken, so this sync also makes the longer request."""
+    pending = make_transaction("PENDING", None, transacted_at=NOW - timedelta(days=1))
+    fake_provider.result = _broken_second_bank(make_result([pending]))
+    await sync_service.connect(user_id, "fake", "token")
+    assert set(_transactions(engine)) == {"PENDING"}
+
+    # An older pending transaction, which only the longer request returns, is stored rather than seen as vanished.
+    older = make_transaction("OLDER-PENDING", None, transacted_at=NOW - timedelta(days=40))
+    result = _broken_second_bank(make_result([make_transaction("POSTED", NOW), older]))
+    notice = FetchIssue("gen.", "Requested date range exceeds 45 days")
+
+    async def fetch(self, start: datetime, end: datetime):
+        inside = [t for t in result.transactions if t.occurred_at and start <= t.occurred_at < end]
+        issues = [*result.issues, notice] if end - start > timedelta(days=45) else result.issues
+        return replace(result, transactions=inside, issues=issues)
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    frozen_now.value = NOW + timedelta(days=1)
+    await sync_service.sync_link(_link(engine).id)
+
+    assert set(_transactions(engine)) == {"POSTED", "OLDER-PENDING"}
+    assert _link(engine).sync_issues == ["Sign in to New Bank again", notice.message]
+
+
+async def test_missed_history_is_still_owed_after_a_new_account_was_delayed(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction, monkeypatch
+):
+    fake_provider.result = make_result([], [FetchIssue("con.auth", "Sign in again", connection_id="CON-1")])
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+
+    # Bank 1 is fixed just as a new bank appears, whose history can't be fetched. Then the new bank is gone again.
+    frozen_now.value = NOW + timedelta(days=1)
+    missed = make_transaction("MISSED", NOW - timedelta(days=30))
+    error = ProviderUnavailableError("busy")
+    _serve(monkeypatch, fake_provider, _with_second_account(make_result([missed])), long_fetch_error=error)
+    await sync_service.sync_link(link_id)
+    assert set(_transactions(engine)) == set()
+
+    _serve(monkeypatch, fake_provider, make_result([missed]))
+    await sync_service.sync_link(link_id)
+    assert set(_transactions(engine)) == {"MISSED"}
+
+
+async def test_a_bank_that_stays_broken_costs_one_extra_request_a_day(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction, monkeypatch
+):
+    """Providers limit requests per day. The other bank's missed history must not wait for the broken one."""
+    both_broken = [FetchIssue("con.auth", "Sign in again", connection_id=id) for id in ("CON-1", "CON-2")]
+    fake_provider.result = replace(_with_second_account(make_result([])), issues=both_broken)
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+
+    async def sync_hourly(result: FetchResult, hours: int) -> list[datetime]:
+        """The starts of the longer requests made."""
+        _serve(monkeypatch, fake_provider, result)
+        fake_provider.fetch_starts.clear()
+        longer: list[datetime] = []
+        for _ in range(hours):
+            frozen_now.value += timedelta(hours=1)
+            await sync_service.sync_link(link_id)
+            longer += [
+                start for start in fake_provider.fetch_starts[-1:] if start == frozen_now.value - INITIAL_HISTORY
+            ]
+        assert len(fake_provider.fetch_starts) == hours + len(longer)
+        return longer
+
+    # The first sync after the problem looks back at once, the rest of the day only uses the usual window.
+    assert len(await sync_hourly(fake_provider.result, 1)) == 1
+    missed = make_transaction("MISSED", NOW - timedelta(days=30))
+    bank_1_fixed = _broken_second_bank(make_result([missed]))
+    assert await sync_hourly(bank_1_fixed, 23) == []
+    assert _transactions(engine) == {}
+
+    assert len(await sync_hourly(bank_1_fixed, 23)) == 1
+    assert set(_transactions(engine)) == {"MISSED"}
+
+    # Bank 2 is fixed between two tries: its history is still owed, and Settings says so.
+    missed_2 = replace(
+        make_transaction("MISSED-2", NOW - timedelta(days=20)), connection_id="CON-2", account_id="ACT-2"
+    )
+    all_fixed = _with_second_account(make_result([missed, missed_2]))
+    assert await sync_hourly(all_fixed, 1) == []
+    assert _link(engine).sync_issues == [sync_module.MISSED_HISTORY_WAITING]
+    assert len(await sync_hourly(all_fixed, 48)) == 1
+    assert set(_transactions(engine)) == {"MISSED", "MISSED-2"}
+    assert _link(engine).sync_issues == []
+
+
+async def test_a_look_back_that_could_not_be_stored_counts_towards_the_daily_limit(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, monkeypatch
+):
+    fake_provider.result = make_result([], [FetchIssue("con.auth", "Sign in again", connection_id="CON-1")])
+    await sync_service.connect(user_id, "fake", "token")
+    fake_provider.fetch_starts.clear()
+
+    def fail(*args):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(sync_module, "store_result", fail)
+    for _ in range(3):
+        frozen_now.value += timedelta(hours=1)
+        await sync_service.sync_link(_link(engine).id)
+
+    assert len(fake_provider.fetch_starts) == 4

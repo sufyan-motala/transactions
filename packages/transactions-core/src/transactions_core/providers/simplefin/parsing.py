@@ -10,10 +10,7 @@ from decimal import Decimal
 from typing import Any
 
 from ...errors import ProviderUnavailableError
-from ...models import Account, Connection, FetchIssue, FetchResult, Transaction
-
-INVALID_DATA_CODE = "client.invalid_data"
-"""Issue code for records skipped because they did not match the protocol."""
+from ...models import INVALID_DATA_CODE, Account, Connection, FetchIssue, FetchResult, Transaction
 
 _MALFORMED = (KeyError, TypeError, ValueError, ArithmeticError, OSError, RecursionError)
 """What parsing a record that violates the protocol can raise. RecursionError: ``str()`` of a text field that is
