@@ -1,17 +1,10 @@
 """Deep nesting in fields that should be plain text, where ``str()`` of the value exhausts the stack."""
 
-import base64
-from datetime import UTC, datetime
 from typing import Any
 
-import httpx
 import pytest
-import respx
 
-from transactions_core.errors import ProviderUnavailableError
-from transactions_core.providers.simplefin import provider as provider_module
 from transactions_core.providers.simplefin.parsing import INVALID_DATA_CODE, parse_account_set
-from transactions_core.providers.simplefin.provider import SimpleFinProvider
 
 
 class TooDeep:
@@ -44,17 +37,33 @@ def test_nested_transaction_field_skips_only_that_transaction(field: str) -> Non
     assert [(issue.code, issue.account_id) for issue in result.issues] == [(INVALID_DATA_CODE, "a")]
 
 
-@pytest.mark.anyio
-@respx.mock
-async def test_nested_error_message_is_reported_as_a_provider_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = {**account_set(), "errlist": [{"code": "gen.", "msg": TooDeep()}]}
-    monkeypatch.setattr(provider_module.json, "loads", lambda _: payload)
-    password = base64.b64encode(b"fake").decode()
-    respx.get(url__startswith="https://bridge.example/simplefin/accounts").respond(200, text="{}")
+@pytest.mark.parametrize("field", ["code", "msg", "conn_id", "account_id"])
+def test_nested_error_field_keeps_the_accounts_and_reports_an_issue(field: str) -> None:
+    payload = {**account_set(), "errlist": [{"code": "gen.", "msg": "Down"} | {field: TooDeep()}]}
 
-    async with httpx.AsyncClient() as client:
-        provider = SimpleFinProvider({"access_url": f"https://user:{password}@bridge.example/simplefin"}, client)
-        with pytest.raises(ProviderUnavailableError, match="nested too deeply") as error:
-            await provider.fetch(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC))
+    result = parse_account_set(payload)
 
-    assert password not in str(error.value)
+    assert len(result.transactions) == 2
+    assert [(i.code, i.connection_id, i.account_id) for i in result.issues] == [(INVALID_DATA_CODE, None, None)]
+
+
+def test_nested_v1_error_keeps_the_other_errors() -> None:
+    payload = {**account_set(), "errors": [TooDeep(), "Down"]}
+    del payload["errlist"]
+
+    result = parse_account_set(payload)
+
+    assert len(result.accounts) == 1
+    assert [(i.code, i.message) for i in result.issues[1:]] == [("gen.", "Down")]
+    assert result.issues[0].code == INVALID_DATA_CODE
+
+
+@pytest.mark.parametrize("field", ["name", "id", "balance"])
+def test_nested_account_field_skips_the_account(field: str) -> None:
+    payload = account_set()
+    payload["accounts"].append({**payload["accounts"][0], "id": "b", field: TooDeep()})
+
+    result = parse_account_set(payload)
+
+    assert [account.id for account in result.accounts] == ["a"]
+    assert [issue.code for issue in result.issues] == [INVALID_DATA_CODE]

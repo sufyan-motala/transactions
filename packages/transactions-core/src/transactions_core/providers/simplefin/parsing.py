@@ -110,21 +110,25 @@ def _parse_issues(payload: dict[str, Any]) -> list[FetchIssue]:
     if payload.get("errlist") is not None:
         if not isinstance(payload["errlist"], list):
             return [_invalid_data_issue("the error list")]
-        return [
-            FetchIssue(
-                code=_text(error.get("code") or "gen."),
-                message=_text(error.get("msg") or "Unknown error"),
-                connection_id=_issue_scope(error.get("conn_id")),
-                account_id=_issue_scope(error.get("account_id")),
-            )
-            for error in payload["errlist"]
-            if isinstance(error, dict)
-        ]
+        return [_parse_error(error) for error in payload["errlist"] if isinstance(error, dict)]
     # v1 only had display-ready strings.
     errors = payload.get("errors") or []
     if not isinstance(errors, list):
         return [_invalid_data_issue("the error list")]
-    return [FetchIssue(code="gen.", message=_text(message)) for message in errors]
+    return [_parse_error({"msg": message}) for message in errors]
+
+
+def _parse_error(error: dict[str, Any]) -> FetchIssue:
+    try:
+        return FetchIssue(
+            code=_text(error.get("code") or "gen."),
+            message=_text(error.get("msg") or "Unknown error"),
+            connection_id=_issue_scope(error.get("conn_id")),
+            account_id=_issue_scope(error.get("account_id")),
+        )
+    except RecursionError:
+        # Still an issue for the whole link: what it said, and about which account, is unknown.
+        return _invalid_data_issue("an error message")
 
 
 def _parse_connection(raw: dict[str, Any]) -> Connection:
