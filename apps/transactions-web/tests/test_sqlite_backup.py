@@ -12,8 +12,8 @@ def test_sqlite_connections_use_wal_and_enforce_foreign_keys(tmp_path):
     with engine.connect() as connection:
         assert connection.exec_driver_sql("PRAGMA journal_mode").scalar() == "wal"
         assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
-        # Writers wait for locks rather than failing at once (Python's sqlite3 default of 5 seconds).
-        assert connection.exec_driver_sql("PRAGMA busy_timeout").scalar() == 5000
+        # Writers wait for locks rather than failing at once.
+        assert connection.exec_driver_sql("PRAGMA busy_timeout").scalar() == 30000
         # In WAL mode SQLite's default of FULL is kept, so commits are durable.
         assert connection.exec_driver_sql("PRAGMA synchronous").scalar() == 2
     engine.dispose()

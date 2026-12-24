@@ -9,13 +9,15 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from typing import Any
 
 import httpx
-from sqlalchemy import Engine, delete, func, or_, select, update
+from sqlalchemy import Engine, delete, func, insert, or_, select, update
 from sqlalchemy.orm import Session
 
 from transactions_core import INVALID_DATA_CODE, PARTIAL_FETCH_CODE, FetchResult, ProviderError, get_provider_class
@@ -40,6 +42,8 @@ BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 """How often the background task looks for links that are due a sync."""
 LOOKUP_BATCH = 500
 """Transaction ids per lookup query, well under SQLite's limit on bound parameters."""
+WRITE_BATCH = 1000
+"""Transactions written per statement."""
 MISSED_HISTORY_WAITING = "Transactions missed earlier will be looked for within about a day."
 NEW_ACCOUNT_DELAYED_CODE = "client.new_account_delayed"
 """Issue code for an account left out of a sync because its older history could not be fetched."""
@@ -51,6 +55,39 @@ MAX_ISSUE_LENGTH = 300
 """Provider-reported issues are untrusted; longer ones are cut short before being stored."""
 MAX_ERROR_LENGTH = 500
 """Provider error text is untrusted too; longer ones are cut short before being stored in ``last_sync_error``."""
+
+_database_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sync-database")
+"""Runs the database work of syncs off the event loop, since storing a large sync takes seconds. One thread for all
+links, so syncs never wait on each other for SQLite's single write lock, where they could time out."""
+
+
+async def _in_database_thread[T](function: Callable[[], T]) -> T:
+    """Run ``function``, which must open its own ``Session``: one can't be shared between threads.
+
+    If cancelled, this still waits for a call that already started, so it can't outlive its link's lock or the engine.
+    """
+    call = _database_thread.submit(function)
+    future = asyncio.wrap_future(call)
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        if not call.cancel():
+            await asyncio.wait([future])
+        raise
+
+
+@dataclass(frozen=True)
+class _Attempt:
+    """What a sync needs from its link, read when it starts."""
+
+    provider_name: str
+    encrypted_credentials: str
+    now: datetime
+    start: datetime
+    clamped: bool
+    """Whether ``start`` is later than the last sync calls for, because that is out of reach."""
+    history_incomplete: bool
+    history_due: bool
 
 
 class SyncService:
@@ -70,16 +107,18 @@ class SyncService:
         provider_class = get_provider_class(provider_name)
         credentials = await provider_class.connect(setup_token, self._client)
 
-        with Session(self._engine) as session:
-            link = Link(
-                user_id=user_id,
-                provider=provider_name,
-                encrypted_credentials=self._encryptor.encrypt(json.dumps(dict(credentials))),
-            )
-            session.add(link)
-            session.commit()
-            link_id = link.id
+        def create_link() -> int:
+            with Session(self._engine) as session:
+                link = Link(
+                    user_id=user_id,
+                    provider=provider_name,
+                    encrypted_credentials=self._encryptor.encrypt(json.dumps(dict(credentials))),
+                )
+                session.add(link)
+                session.commit()
+                return link.id
 
+        link_id = await _in_database_thread(create_link)
         await self.sync_link(link_id)
 
     async def sync_user(self, user_id: int) -> bool:
@@ -107,47 +146,29 @@ class SyncService:
         Returns whether a sync was attempted. Failures are recorded on the link rather than raised.
         """
         async with self._link_lock(link_id):
-            with Session(self._engine) as session:
-                link = session.get(Link, link_id)
-                now = utcnow()
-                if link is None or (link.last_sync_attempt_at and now - link.last_sync_attempt_at < min_age):
-                    return False
-
-                # Committed before fetching, so the attempt counts towards the cooldown even if storing fails.
-                link.last_sync_attempt_at = now
-                if link.last_synced_at:
-                    start = max(link.last_synced_at - OVERLAP, now - MAX_CATCH_UP)
-                    clamped = start > link.last_synced_at - OVERLAP
-                    # Providers return only transactions dated inside the window, and a stored pending one the
-                    # fetch didn't ask about would be deleted as vanished, so reach back to the oldest of them. Only as
-                    # far as a first sync goes: older ones are stale, and a wider window costs provider requests.
-                    if (oldest := _oldest_pending(session, link_id)) is not None:
-                        start = min(start, max(oldest, now - INITIAL_HISTORY))
-                else:
-                    start, clamped = now - INITIAL_HISTORY, False
-                history_incomplete = link.history_incomplete
-                history_due = not link.history_retried_at or now - link.history_retried_at >= MISSED_HISTORY_PERIOD
-                provider_name, encrypted_credentials = link.provider, link.encrypted_credentials
-                session.commit()
+            attempt = await _in_database_thread(lambda: self._begin(link_id, min_age))
+            if attempt is None:
+                return False
+            now, start = attempt.now, attempt.start
 
             result: FetchResult | None = None
             history_issues: list[core.FetchIssue] = []
             error: str | None = None
             secrets: list[str] = []
             try:
-                credentials = json.loads(self._encryptor.decrypt(encrypted_credentials))
+                credentials = json.loads(self._encryptor.decrypt(attempt.encrypted_credentials))
                 secrets = _secrets(credentials)
-                provider = get_provider_class(provider_name)(credentials, self._client)
+                provider = get_provider_class(attempt.provider_name)(credentials, self._client)
                 deadline = asyncio.get_running_loop().time() + FETCH_TIMEOUT.total_seconds()
                 async with asyncio.timeout_at(deadline):
                     fetched = await provider.fetch(start, now)
                 if start > now - INITIAL_HISTORY:
-                    if new := self._new_accounts(link_id, fetched):
+                    if new := await _in_database_thread(lambda: self._new_accounts(link_id, fetched)):
                         fetched = await _with_initial_history(provider, fetched, new, now, deadline)
-                    elif history_incomplete and not history_due:
+                    elif attempt.history_incomplete and not attempt.history_due:
                         history_issues = [core.FetchIssue(PARTIAL_FETCH_CODE, MISSED_HISTORY_WAITING)]
-                    elif history_incomplete:
-                        self._record_history_retry(link_id, now)
+                    elif attempt.history_incomplete:
+                        await _in_database_thread(lambda: self._record_history_retry(link_id, now))
                         fetched, history_issues = await _with_missed_history(provider, fetched, now, deadline)
                 # Only now: storing new accounts after a failure above would lose their older history for good.
                 result = fetched
@@ -161,30 +182,74 @@ class SyncService:
                 logger.exception("Unexpected error syncing link %s", link_id)
                 error = UNEXPECTED_ERROR
 
-            with Session(self._engine) as session:
-                # The link may have been disconnected while fetching.
-                if result is not None and (link := session.get(Link, link_id)):
-                    try:
-                        store_result(session, link, result, now)
-                    except Exception:
-                        logger.exception("Could not store sync of link %s", link_id)
-                        session.rollback()
-                        error = UNEXPECTED_ERROR
-                    else:
-                        # An older window that failed is only refetched if the next sync starts before it, so
-                        # leave the watermark where it was until a sync gets the full history. Once the start is
-                        # clamped, anything older is out of reach anyway, so advance rather than retry forever.
-                        if clamped or not any(issue.code == PARTIAL_FETCH_CODE for issue in result.issues):
-                            link.last_synced_at = now
-                        link.last_sync_error = None
-                        issues = list(dict.fromkeys([*result.issues, *history_issues]))
-                        link.history_incomplete = _misses_history(issues, history_incomplete)
-                        link.sync_issues = [redact(issue.message, secrets)[:MAX_ISSUE_LENGTH] for issue in issues]
-                        session.commit()
-                if error is not None and (link := session.get(Link, link_id)):
-                    link.last_sync_error = error
-                    session.commit()
+            await _in_database_thread(lambda: self._finish(link_id, attempt, result, history_issues, error, secrets))
             return True
+
+    def _begin(self, link_id: int, min_age: timedelta) -> _Attempt | None:
+        """Record a sync attempt, unless the link is gone or was attempted less than ``min_age`` ago."""
+        with Session(self._engine) as session:
+            link = session.get(Link, link_id)
+            now = utcnow()
+            if link is None or (link.last_sync_attempt_at and now - link.last_sync_attempt_at < min_age):
+                return None
+
+            # Committed before fetching, so the attempt counts towards the cooldown even if storing fails.
+            link.last_sync_attempt_at = now
+            if link.last_synced_at:
+                start = max(link.last_synced_at - OVERLAP, now - MAX_CATCH_UP)
+                clamped = start > link.last_synced_at - OVERLAP
+                # Providers return only transactions dated inside the window, and a stored pending one the
+                # fetch didn't ask about would be deleted as vanished, so reach back to the oldest of them. Only as
+                # far as a first sync goes: older ones are stale, and a wider window costs provider requests.
+                if (oldest := _oldest_pending(session, link_id)) is not None:
+                    start = min(start, max(oldest, now - INITIAL_HISTORY))
+            else:
+                start, clamped = now - INITIAL_HISTORY, False
+            attempt = _Attempt(
+                provider_name=link.provider,
+                encrypted_credentials=link.encrypted_credentials,
+                now=now,
+                start=start,
+                clamped=clamped,
+                history_incomplete=link.history_incomplete,
+                history_due=not link.history_retried_at or now - link.history_retried_at >= MISSED_HISTORY_PERIOD,
+            )
+            session.commit()
+            return attempt
+
+    def _finish(
+        self,
+        link_id: int,
+        attempt: _Attempt,
+        result: FetchResult | None,
+        history_issues: list[core.FetchIssue],
+        error: str | None,
+        secrets: list[str],
+    ) -> None:
+        """Store what a sync fetched, or why it failed."""
+        with Session(self._engine) as session:
+            # The link may have been disconnected while fetching.
+            if result is not None and (link := session.get(Link, link_id)):
+                try:
+                    store_result(session, link, result, attempt.now)
+                except Exception:
+                    logger.exception("Could not store sync of link %s", link_id)
+                    session.rollback()
+                    error = UNEXPECTED_ERROR
+                else:
+                    # An older window that failed is only refetched if the next sync starts before it, so
+                    # leave the watermark where it was until a sync gets the full history. Once the start is
+                    # clamped, anything older is out of reach anyway, so advance rather than retry forever.
+                    if attempt.clamped or not any(issue.code == PARTIAL_FETCH_CODE for issue in result.issues):
+                        link.last_synced_at = attempt.now
+                    link.last_sync_error = None
+                    issues = list(dict.fromkeys([*result.issues, *history_issues]))
+                    link.history_incomplete = _misses_history(issues, attempt.history_incomplete)
+                    link.sync_issues = [redact(issue.message, secrets)[:MAX_ISSUE_LENGTH] for issue in issues]
+                    session.commit()
+            if error is not None and (link := session.get(Link, link_id)):
+                link.last_sync_error = error
+                session.commit()
 
     def _record_history_retry(self, link_id: int, now: datetime) -> None:
         """Committed before the request, so it counts towards the daily limit even if storing fails."""
@@ -255,6 +320,7 @@ async def _with_initial_history(
     longer = await _fetch_initial_history(provider, now, deadline)
     if isinstance(longer, FetchResult):
         return longer
+    new_keys = {(account.connection_id, account.id) for account in new}
     # One issue per account, so vanished pending transactions of the other accounts are still removed.
     issues = [
         core.FetchIssue(
@@ -267,7 +333,7 @@ async def _with_initial_history(
     ]
     return replace(
         result,
-        accounts=[account for account in result.accounts if account not in new],
+        accounts=[account for account in result.accounts if (account.connection_id, account.id) not in new_keys],
         issues=[*result.issues, *issues],
     )
 
@@ -356,9 +422,11 @@ def redact(message: str, secrets: Sequence[str]) -> str:
 
 
 def store_result(session: Session, link: Link, result: FetchResult, now: datetime) -> None:
+    # Before the first write, which locks SQLite for every other writer until the commit.
+    changes = _transaction_changes(session, link, result, now)
     connections = _upsert_connections(session, link, result.connections)
     accounts = _upsert_accounts(session, link, connections, result.accounts)
-    seen = _upsert_transactions(session, accounts, result.transactions, now)
+    seen = _upsert_transactions(session, accounts, changes, now)
 
     # A reported problem may mean the transaction lists it covers are incomplete: an
     # account's, every account of a connection, or, when it names neither, every account.
@@ -420,45 +488,92 @@ def _upsert_accounts(
     return rows
 
 
+@dataclass
+class _TransactionChanges:
+    """How the stored transactions differ from the fetched ones, by external (connection id, account id)."""
+
+    seen: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+    """The external ids fetched."""
+    added: dict[tuple[str, str], list[dict[str, Any]]] = field(default_factory=dict)
+    """Column values of new rows, all but the account's row id and when they were first seen."""
+    updated: list[dict[str, Any]] = field(default_factory=list)
+    """Row ids and column values of rows that changed."""
+
+
+def _transaction_changes(session: Session, link: Link, result: FetchResult, now: datetime) -> _TransactionChanges:
+    """Compares the fetched transactions with the stored ones, without writing anything."""
+    fetched: dict[tuple[str, str], dict[str, core.Transaction]] = {
+        (account.connection_id, account.id): {} for account in result.accounts
+    }
+    for transaction in result.transactions:
+        # Transactions of an account the provider did not describe are skipped.
+        if (of_account := fetched.get((transaction.connection_id, transaction.account_id))) is not None:
+            of_account[transaction.id] = transaction  # The last copy of a repeated one wins.
+
+    account_ids = {
+        (connection_id, account_id): row_id
+        for connection_id, account_id, row_id in session.execute(
+            select(Connection.external_id, Account.external_id, Account.id)
+            .join(Account, Account.connection_id == Connection.id)
+            .where(Connection.link_id == link.id)
+        )
+    }
+    changes = _TransactionChanges()
+    for key, transactions in fetched.items():
+        changes.seen[key] = set(transactions)
+        stored: set[str] = set()
+        ids = list(transactions) if key in account_ids else []
+        for start in range(0, len(ids), LOOKUP_BATCH):
+            # Only the rows being refreshed are loaded, not the account's whole history.
+            for row in session.scalars(
+                select(Transaction).where(
+                    Transaction.account_id == account_ids[key],
+                    Transaction.external_id.in_(ids[start : start + LOOKUP_BATCH]),
+                )
+            ):
+                stored.add(row.external_id)
+                values = _transaction_values(transactions[row.external_id], row.first_seen_at)
+                if any(getattr(row, column) != value for column, value in values.items()):
+                    changes.updated.append({"id": row.id, **values})
+        changes.added[key] = [
+            {"external_id": external_id, **_transaction_values(transaction, now)}
+            for external_id, transaction in transactions.items()
+            if external_id not in stored
+        ]
+    return changes
+
+
+def _transaction_values(transaction: core.Transaction, first_seen_at: datetime) -> dict[str, Any]:
+    """The columns that every sync refreshes."""
+    return {
+        "amount": transaction.amount,
+        "description": transaction.description,
+        "payee": transaction.payee,
+        "memo": transaction.memo,
+        "pending": transaction.pending,
+        "posted_at": transaction.posted_at,
+        "transacted_at": transaction.transacted_at,
+        "occurred_at": transaction.occurred_at or first_seen_at,
+        "extra": dict(transaction.extra),
+    }
+
+
 def _upsert_transactions(
-    session: Session,
-    accounts: dict[tuple[str, str], Account],
-    fetched: list[core.Transaction],
-    now: datetime,
+    session: Session, accounts: dict[tuple[str, str], Account], changes: _TransactionChanges, now: datetime
 ) -> dict[int, set[str]]:
     """Returns the external ids fetched, keyed by account row id."""
-    account_ids = [account.id for account in accounts.values()]
-    # Only the rows being refreshed are loaded, not the account's whole history.
-    fetched_ids = list({transaction.id for transaction in fetched})
-    existing: dict[tuple[int, str], Transaction] = {}
-    for start in range(0, len(fetched_ids), LOOKUP_BATCH):
-        batch = fetched_ids[start : start + LOOKUP_BATCH]
-        for row in session.scalars(
-            select(Transaction).where(Transaction.account_id.in_(account_ids), Transaction.external_id.in_(batch))
-        ):
-            existing[(row.account_id, row.external_id)] = row
-    seen: dict[int, set[str]] = {account_id: set() for account_id in account_ids}
-
-    for transaction in fetched:
-        account = accounts.get((transaction.connection_id, transaction.account_id))
-        if account is None:
-            continue
-        row = existing.get((account.id, transaction.id))
-        if row is None:
-            row = Transaction(account_id=account.id, external_id=transaction.id, first_seen_at=now)
-            existing[(account.id, transaction.id)] = row
-        row.amount = transaction.amount
-        row.description = transaction.description
-        row.payee = transaction.payee
-        row.memo = transaction.memo
-        row.pending = transaction.pending
-        row.posted_at = transaction.posted_at
-        row.transacted_at = transaction.transacted_at
-        row.occurred_at = transaction.occurred_at or row.first_seen_at
-        row.extra = dict(transaction.extra)
-        session.add(row)
-        seen[account.id].add(transaction.id)
-    return seen
+    # Bulk statements: writing this many rows through ORM objects would hold the write lock several times longer.
+    # In batches, since the event loop can't run while SQLAlchemy prepares the rows of one statement.
+    added = [
+        {"account_id": accounts[key].id, "first_seen_at": now, **values}
+        for key, rows in changes.added.items()
+        for values in rows
+    ]
+    for start in range(0, len(added), WRITE_BATCH):
+        session.execute(insert(Transaction), added[start : start + WRITE_BATCH])
+    for start in range(0, len(changes.updated), WRITE_BATCH):
+        session.execute(update(Transaction), changes.updated[start : start + WRITE_BATCH])
+    return {accounts[key].id: external_ids for key, external_ids in changes.seen.items()}
 
 
 def _oldest_pending(session: Session, link_id: int) -> datetime | None:

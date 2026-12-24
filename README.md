@@ -152,7 +152,9 @@ If a sync fails, the previous data stays visible and the problem is shown on the
 A sync is stored in a single database transaction, so a sync that fails or is
 interrupted part-way leaves the previous accounts and transactions untouched. A
 problem with one account or bank is shown on **Settings** while the rest is
-still stored. Fetching a link is limited to 5 minutes. Requests that fail
+still stored. Storing runs in a separate thread, one sync at a time, so pages keep
+loading while a large sync is stored; saving a change may wait a few seconds for
+it. Fetching a link is limited to 5 minutes. Requests that fail
 transiently (timeouts, connection errors, HTTP 5xx) are retried twice, after 2
 and 10 seconds, or after the server's `Retry-After` if that is 30 seconds or
 less. Rejected credentials, payment required and rate-limit (HTTP 429) responses
@@ -388,9 +390,8 @@ in the `transaction_data` volume (the image sets `XDG_DATA_HOME=/data`); outside
 Docker it is `transactions.db` in `$XDG_DATA_HOME/transactions-web`, or wherever
 `DATABASE_URL` points.
 
-The database runs in WAL mode with foreign keys enforced, and uses the
-defaults for `synchronous` (`FULL`) and `busy_timeout` (5 seconds, from Python's
-`sqlite3`). In WAL mode, recent commits live in `transactions.db-wal` until a
+The database runs in WAL mode with foreign keys enforced, a `busy_timeout` of 30
+seconds and the default for `synchronous` (`FULL`). In WAL mode, recent commits live in `transactions.db-wal` until a
 checkpoint, so **never copy a running app's `transactions.db` with plain `cp`,
 `docker cp` or a volume snapshot**: you get a file that is missing recent
 writes, or a torn one. Take an online backup instead, which is consistent while

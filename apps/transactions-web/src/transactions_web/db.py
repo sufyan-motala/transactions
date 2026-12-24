@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -9,6 +9,8 @@ from sqlalchemy import JSON, DateTime, Engine, MetaData, String, TypeDecorator, 
 from sqlalchemy.orm import DeclarativeBase
 
 MIGRATIONS_LOCATION = "transactions_web:migrations"
+BUSY_TIMEOUT = timedelta(seconds=30)
+"""How long a write waits for SQLite's single write lock, which storing a very large sync can hold for seconds."""
 
 
 class UTCDateTime(TypeDecorator[datetime]):
@@ -72,7 +74,11 @@ def create_db_engine(url: str) -> Engine:
 
     if database_url.database and database_url.database != ":memory:":
         Path(database_url.database).parent.mkdir(parents=True, exist_ok=True)
-    engine = create_engine(url, hide_parameters=True, connect_args={"check_same_thread": False})
+    engine = create_engine(
+        url,
+        hide_parameters=True,
+        connect_args={"check_same_thread": False, "timeout": BUSY_TIMEOUT.total_seconds()},
+    )
     event.listen(engine, "connect", _configure_sqlite)
     return engine
 
