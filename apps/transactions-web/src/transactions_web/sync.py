@@ -18,8 +18,9 @@ import httpx
 from sqlalchemy import Engine, delete, func, or_, select
 from sqlalchemy.orm import Session
 
-from transactions_core import PARTIAL_FETCH_CODE, FetchIssue, FetchResult, Provider, ProviderError, get_provider_class
+from transactions_core import PARTIAL_FETCH_CODE, FetchResult, ProviderError, get_provider_class
 from transactions_core import models as core
+from transactions_core.providers import Provider
 from transactions_core.security import DecryptionError, Encryptor
 
 from .db import utcnow
@@ -132,9 +133,11 @@ class SyncService:
                 provider = get_provider_class(provider_name)(credentials, self._client)
                 deadline = asyncio.get_running_loop().time() + FETCH_TIMEOUT.total_seconds()
                 async with asyncio.timeout_at(deadline):
-                    result = await provider.fetch(start, now)
-                if start > now - INITIAL_HISTORY and (new := self._new_accounts(link_id, result)):
-                    result = await _with_initial_history(provider, result, new, now, deadline)
+                    fetched = await provider.fetch(start, now)
+                if start > now - INITIAL_HISTORY and (new := self._new_accounts(link_id, fetched)):
+                    fetched = await _with_initial_history(provider, fetched, new, now, deadline)
+                # Only now: storing new accounts after a failure above would lose their older history for good.
+                result = fetched
             except TimeoutError:
                 error = TIMEOUT_ERROR
             except ProviderError as e:
@@ -247,7 +250,7 @@ async def _with_initial_history(
         reason = UNEXPECTED_ERROR
     # One issue per account, so vanished pending transactions of the other accounts are still removed.
     issues = [
-        FetchIssue(
+        core.FetchIssue(
             code=NEW_ACCOUNT_DELAYED_CODE,
             message=f"New accounts are added once their history can be fetched: {account.name}. {reason}",
             connection_id=account.connection_id,

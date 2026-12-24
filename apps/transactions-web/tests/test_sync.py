@@ -785,6 +785,29 @@ async def test_a_new_account_waits_if_its_history_comes_back_incomplete(
         assert session.scalars(select(Account.external_id)).all() == ["ACT-1"]
 
 
+async def test_nothing_is_stored_if_looking_up_new_accounts_fails(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, monkeypatch
+):
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+    frozen_now.value = NOW + timedelta(hours=6)
+    fake_provider.result = _with_second_account(make_result([]))
+
+    def locked(link_id, result):
+        raise RuntimeError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sync_service, "_new_accounts", locked)
+        await sync_service.sync_link(link_id)
+    link = _link(engine)
+    assert (link.last_synced_at, link.last_sync_error) == (NOW, sync_module.UNEXPECTED_ERROR)
+    with Session(engine) as session:
+        assert session.scalars(select(Account.external_id)).all() == ["ACT-1"]
+
+    await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts[-1] == frozen_now.value - INITIAL_HISTORY
+
+
 async def test_partial_history_does_not_advance_last_synced_at(
     sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction
 ):
