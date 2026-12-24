@@ -1,5 +1,6 @@
 import json
 import stat
+from dataclasses import replace
 
 import pytest
 
@@ -63,6 +64,27 @@ def test_view_json_keeps_amounts_exact(runner, configured):
     assert posted["amount"] == "-33.29"
     assert posted["posted_at"] == "2026-10-15T00:00:00+00:00"
     assert data["issues"][0]["code"] == "con.auth"
+
+
+@pytest.mark.parametrize(("command", "records"), [("accounts", "accounts"), ("view", "transactions")])
+def test_json_prints_any_extra_a_provider_can_send(runner, configured, fake_provider, monkeypatch, command, records):
+    # ``extra`` is whatever JSON the provider sent, where an integer has no size limit and Python reads NaN.
+    extra = {"reference": 123456789012345678901234567890, "rate": float("nan"), "tags": ["é", {"max": float("inf")}]}
+    fetch = fake_provider.fetch
+
+    async def fetch_with_extra(self, *args, **kwargs):
+        result = await fetch(self, *args, **kwargs)
+        return replace(result, **{records: [replace(record, extra=extra) for record in getattr(result, records)]})
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch_with_extra)
+    result = runner.invoke(app, [command, "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)[records][0]["extra"] == {
+        "reference": 123456789012345678901234567890,
+        "rate": None,
+        "tags": ["é", {"max": None}],
+    }
 
 
 def test_accounts_prints_balances(runner, configured):

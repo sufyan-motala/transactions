@@ -1,10 +1,12 @@
 import asyncio
+import json
+import math
+from dataclasses import fields, is_dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, NoReturn
 
 import httpx
-import orjson
 import typer
 from rich.console import Console
 from rich.markup import escape
@@ -141,14 +143,25 @@ def _newest_first(transaction: Transaction) -> tuple[bool, float]:
 
 
 def _print_json(data: dict[str, Any]) -> None:
-    # orjson serializes dataclasses and datetimes; Decimals become strings to stay exact.
-    print(orjson.dumps(data, default=_json_default).decode())
+    # The standard library's encoder, as a provider's ``extra`` may hold integers of any size (orjson stops at 64 bits).
+    print(json.dumps(_plain(data), ensure_ascii=False, allow_nan=False, separators=(",", ":")))
 
 
-def _json_default(value: Any) -> str:
+def _plain(value: Any) -> Any:
+    """``value`` as JSON types. Decimals become strings to stay exact; NaN and infinity, which JSON lacks, null."""
+    if is_dataclass(value):
+        return {field.name: _plain(getattr(value, field.name)) for field in fields(value)}
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_plain(item) for item in value]
     if isinstance(value, Decimal):
         return str(value)
-    raise TypeError(f"Cannot serialize {type(value).__name__}")
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 
 def _print_issues(result: FetchResult) -> None:

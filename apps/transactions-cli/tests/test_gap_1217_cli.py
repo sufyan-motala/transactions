@@ -8,7 +8,7 @@ from decimal import Decimal
 import pytest
 
 from transactions_cli import config
-from transactions_cli.main import _json_default, app
+from transactions_cli.main import _print_json, app
 from transactions_core import Account, Connection, FetchResult, ProviderUnavailableError, Transaction
 
 
@@ -176,7 +176,8 @@ def test_long_error_messages_are_not_wrapped(runner, configured, fake_provider, 
     assert message in result.output
 
 
-def test_json_output_refuses_values_it_cannot_represent_exactly():
-    assert _json_default(Decimal("1.10")) == "1.10"
-    with pytest.raises(TypeError, match="Cannot serialize float"):
-        _json_default(1.1)
+def test_json_output_keeps_decimals_exact_and_refuses_types_json_lacks(capsys):
+    _print_json({"amount": Decimal("1.10")})
+    assert capsys.readouterr().out == '{"amount":"1.10"}\n'
+    with pytest.raises(TypeError, match="set is not JSON serializable"):
+        _print_json({"tags": {"a"}})
