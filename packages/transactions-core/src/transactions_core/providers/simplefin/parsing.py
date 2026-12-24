@@ -15,8 +15,9 @@ from ...models import Account, Connection, FetchIssue, FetchResult, Transaction
 INVALID_DATA_CODE = "client.invalid_data"
 """Issue code for records skipped because they did not match the protocol."""
 
-_MALFORMED = (KeyError, TypeError, ValueError, ArithmeticError, OSError)
-"""What parsing a record that violates the protocol can raise."""
+_MALFORMED = (KeyError, TypeError, ValueError, ArithmeticError, OSError, RecursionError)
+"""What parsing a record that violates the protocol can raise. RecursionError: ``str()`` of a text field that is
+really a deeply nested list."""
 
 MAX_AMOUNT_EXPONENT = 24
 """Amounts of 1e25 or more are rejected; no real balance is that large."""
@@ -24,6 +25,10 @@ MAX_AMOUNT_EXPONENT = 24
 MIN_TIMESTAMP = -2208988800  # 1900-01-01
 MAX_TIMESTAMP = 32503680000  # 3000-01-01
 """Timestamps outside 1900-3000 are rejected, keeping local-time conversion in range."""
+
+MAX_EXTRA_DEPTH = 64
+"""Levels of nesting kept in ``extra``. Without a limit, one absurdly nested record exhausted the stack
+and failed the whole sync, every time."""
 
 
 def parse_account_set(payload: Any) -> FetchResult:
@@ -105,21 +110,25 @@ def _parse_issues(payload: dict[str, Any]) -> list[FetchIssue]:
     if payload.get("errlist") is not None:
         if not isinstance(payload["errlist"], list):
             return [_invalid_data_issue("the error list")]
-        return [
-            FetchIssue(
-                code=_text(error.get("code") or "gen."),
-                message=_text(error.get("msg") or "Unknown error"),
-                connection_id=_issue_scope(error.get("conn_id")),
-                account_id=_issue_scope(error.get("account_id")),
-            )
-            for error in payload["errlist"]
-            if isinstance(error, dict)
-        ]
+        return [_parse_error(error) for error in payload["errlist"] if isinstance(error, dict)]
     # v1 only had display-ready strings.
     errors = payload.get("errors") or []
     if not isinstance(errors, list):
         return [_invalid_data_issue("the error list")]
-    return [FetchIssue(code="gen.", message=_text(message)) for message in errors]
+    return [_parse_error({"msg": message}) for message in errors]
+
+
+def _parse_error(error: dict[str, Any]) -> FetchIssue:
+    try:
+        return FetchIssue(
+            code=_text(error.get("code") or "gen."),
+            message=_text(error.get("msg") or "Unknown error"),
+            connection_id=_issue_scope(error.get("conn_id")),
+            account_id=_issue_scope(error.get("account_id")),
+        )
+    except RecursionError:
+        # Still an issue for the whole link: what it said, and about which account, is unknown.
+        return _invalid_data_issue("an error message")
 
 
 def _parse_connection(raw: dict[str, Any]) -> Connection:
@@ -250,14 +259,19 @@ def _extra(raw: dict[str, Any]) -> dict[str, Any]:
     return _clean(extra) if isinstance(extra, dict) else {}
 
 
-def _clean(value: Any) -> Any:
-    """``value`` with lone surrogates replaced in every string, keys included."""
+def _clean(value: Any, depth: int = MAX_EXTRA_DEPTH) -> Any:
+    """``value`` with lone surrogates replaced in every string, keys included.
+
+    Lists and objects nested more than ``depth`` levels deep become None, keeping the rest of the record.
+    """
+    if depth == 0 and isinstance(value, dict | list):
+        return None
     if isinstance(value, str):
         return _text(value)
     if isinstance(value, dict):
-        return {_text(key): _clean(item) for key, item in value.items()}
+        return {_text(key): _clean(item, depth - 1) for key, item in value.items()}
     if isinstance(value, list):
-        return [_clean(item) for item in value]
+        return [_clean(item, depth - 1) for item in value]
     return value
 
 
