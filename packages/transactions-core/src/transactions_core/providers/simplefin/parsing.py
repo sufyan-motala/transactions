@@ -25,6 +25,10 @@ MIN_TIMESTAMP = -2208988800  # 1900-01-01
 MAX_TIMESTAMP = 32503680000  # 3000-01-01
 """Timestamps outside 1900-3000 are rejected, keeping local-time conversion in range."""
 
+MAX_EXTRA_DEPTH = 64
+"""Levels of nesting kept in ``extra``. Without a limit, one absurdly nested record exhausted the stack
+and failed the whole sync, every time."""
+
 
 def parse_account_set(payload: Any) -> FetchResult:
     if not isinstance(payload, dict):
@@ -250,14 +254,19 @@ def _extra(raw: dict[str, Any]) -> dict[str, Any]:
     return _clean(extra) if isinstance(extra, dict) else {}
 
 
-def _clean(value: Any) -> Any:
-    """``value`` with lone surrogates replaced in every string, keys included."""
+def _clean(value: Any, depth: int = MAX_EXTRA_DEPTH) -> Any:
+    """``value`` with lone surrogates replaced in every string, keys included.
+
+    Lists and objects nested more than ``depth`` levels deep become None, keeping the rest of the record.
+    """
+    if depth == 0 and isinstance(value, dict | list):
+        return None
     if isinstance(value, str):
         return _text(value)
     if isinstance(value, dict):
-        return {_text(key): _clean(item) for key, item in value.items()}
+        return {_text(key): _clean(item, depth - 1) for key, item in value.items()}
     if isinstance(value, list):
-        return [_clean(item) for item in value]
+        return [_clean(item, depth - 1) for item in value]
     return value
 
 

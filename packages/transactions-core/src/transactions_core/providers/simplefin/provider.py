@@ -159,7 +159,7 @@ class SimpleFinProvider(Provider):
 
         try:
             payload = json.loads(body)
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:  # RecursionError: nested deeper than the decoder allows.
             raise ProviderUnavailableError("SimpleFIN returned a response that is not valid JSON.") from e
         return parse_account_set(payload)
 
