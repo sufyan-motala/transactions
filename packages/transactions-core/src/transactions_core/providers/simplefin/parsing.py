@@ -70,11 +70,13 @@ def parse_account_set(payload: Any) -> FetchResult:
         # Issues name the narrowest scope they cover: a bad record here leaves only this account incomplete.
         connection_id, account_id = account.connection_id, account.id
         what = f"the transactions in {account.name}"
+        # Shared by every bad transaction: a copy of a long name for each could exhaust memory.
+        bad_transaction = _invalid_data_issue(f"a transaction in {account.name}", connection_id, account_id)
         for raw_transaction in _records(raw_account, "transactions", what, issues, connection_id, account_id):
             try:
                 transactions.append(_parse_transaction(raw_transaction, account))
             except _MALFORMED:
-                issues.append(_invalid_data_issue(f"a transaction in {account.name}", connection_id, account_id))
+                issues.append(bad_transaction)
 
     return FetchResult(
         connections=list(connections.values()),

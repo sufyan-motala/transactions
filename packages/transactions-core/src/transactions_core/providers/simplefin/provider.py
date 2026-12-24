@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -28,9 +29,16 @@ MAX_RETRY_AFTER = 30.0
 """Longest ``Retry-After`` honoured; a server asking for more is not retried, so a sync never stalls on it."""
 MAX_CLAIM_BYTES = 64 * 1024
 """Largest claim response read. It holds a single access URL; httpx refuses longer URLs anyway."""
-MAX_ACCOUNTS_BYTES = 64 * 1024 * 1024
-"""Largest Account Set read per request window, far above real ones. The server is whoever the setup token
-names, so without a cap an endless response would exhaust the app's memory."""
+MAX_ACCOUNTS_BYTES = 16 * 1024 * 1024
+"""Largest Account Set read per request window: over 40,000 transactions at 400 bytes each. The server is whoever
+the setup token names, so without a cap an endless response would exhaust the app's memory."""
+MAX_ACCOUNTS_VALUES = 500_000
+"""Most JSON values in an Account Set: over 30,000 transactions with 15 fields each. The size cap alone is not
+enough, since a 3-byte value can take hundreds of bytes once parsed. The costliest shapes measured at this
+limit took under 200 MB."""
+
+_parser = ThreadPoolExecutor(max_workers=1, thread_name_prefix="simplefin-parser")
+"""Parses Account Sets off the event loop. One thread for all links, so the memory of several parses never adds up."""
 
 _sleep = asyncio.sleep
 """Indirection so tests can run retries without waiting."""
@@ -157,13 +165,7 @@ class SimpleFinProvider(Provider):
         if response.is_error:
             raise ProviderUnavailableError(f"SimpleFIN returned HTTP {response.status_code}.")
 
-        try:
-            payload = json.loads(body)
-        except ValueError as e:
-            raise ProviderUnavailableError("SimpleFIN returned a response that is not valid JSON.") from e
-        except RecursionError as e:
-            raise ProviderUnavailableError("SimpleFIN returned a response that is nested too deeply.") from e
-        return parse_account_set(payload)
+        return await asyncio.get_running_loop().run_in_executor(_parser, _parse_body, body)
 
 
 class _Transient(Exception):
@@ -173,6 +175,19 @@ class _Transient(Exception):
         super().__init__(str(error))
         self.error = error
         self.retry_after = retry_after
+
+
+def _parse_body(body: bytes) -> FetchResult:
+    # Every value but the first follows one of these. Those inside strings count too, which the limit allows for.
+    if sum(body.count(mark) for mark in (b",", b"[", b"{")) > MAX_ACCOUNTS_VALUES:
+        raise ProviderUnavailableError("SimpleFIN returned a response with too many values.")
+    try:
+        payload = json.loads(body)
+    except ValueError as e:
+        raise ProviderUnavailableError("SimpleFIN returned a response that is not valid JSON.") from e
+    except RecursionError as e:
+        raise ProviderUnavailableError("SimpleFIN returned a response that is nested too deeply.") from e
+    return parse_account_set(payload)
 
 
 def _retry_after(response: httpx.Response) -> float | None:
