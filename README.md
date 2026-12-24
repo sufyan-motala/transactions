@@ -133,6 +133,10 @@ transaction (or transaction list) only holds back pending transactions of its
 own account, not the whole bank connection, and a malformed connection record
 only those of that connection's accounts.
 
+An account that appears later, such as one of a bank you add at the provider, gets
+its first 90 days too: the sync that first sees it makes a second request. If that
+request fails, the account is added by a later sync instead.
+
 If a sync fails, the previous data stays visible and the problem is shown on the
 **Settings** page.
 

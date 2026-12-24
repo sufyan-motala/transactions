@@ -846,3 +846,81 @@ async def test_connection_scoped_issue_still_prunes_when_its_connection_has_noth
     await sync_service.sync_link(_link(engine).id)
 
     assert set(_transactions(engine)) == set()
+
+
+def _with_second_account(result: FetchResult) -> FetchResult:
+    """``result`` plus a bank added on the provider's side after the link was connected."""
+    return replace(
+        result,
+        connections=[*result.connections, replace(result.connections[0], id="CON-2", name="New Bank")],
+        accounts=[*result.accounts, replace(result.accounts[0], id="ACT-2", connection_id="CON-2", name="Savings")],
+    )
+
+
+def _serve(monkeypatch, fake_provider, result: FetchResult, long_fetch_error: Exception | None = None) -> None:
+    """Serve only transactions dated inside the requested window, as real providers do."""
+
+    async def fetch(self, start: datetime, end: datetime):
+        fake_provider.fetch_starts.append(start)
+        if long_fetch_error is not None and end - start >= INITIAL_HISTORY:
+            raise long_fetch_error
+        inside = [t for t in result.transactions if t.occurred_at and start <= t.occurred_at < end]
+        return replace(result, transactions=inside)
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+
+
+async def test_an_account_added_later_gets_its_full_initial_history(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction, monkeypatch
+):
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+
+    frozen_now.value = now = NOW + timedelta(days=30)
+    old = replace(make_transaction("OLD", now - timedelta(days=60)), connection_id="CON-2", account_id="ACT-2")
+    _serve(monkeypatch, fake_provider, _with_second_account(make_result([old])))
+    # Synced recently, so the usual window is two weeks.
+    with Session(engine) as session:
+        session.get_one(Link, link_id).last_synced_at = now - timedelta(hours=6)
+        session.commit()
+    fake_provider.fetch_starts.clear()
+    await sync_service.sync_link(link_id)
+
+    assert fake_provider.fetch_starts == [now - timedelta(hours=6) - OVERLAP, now - INITIAL_HISTORY]
+    assert set(_transactions(engine)) == {"OLD"}
+
+    # Known now, so it costs no further requests.
+    frozen_now.value = now + timedelta(hours=6)
+    fake_provider.fetch_starts.clear()
+    await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts == [now - OVERLAP]
+
+
+@pytest.mark.parametrize("error", [ProviderUnavailableError("busy"), TimeoutError()])
+async def test_a_new_account_waits_for_the_next_sync_if_its_history_cannot_be_fetched(
+    sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction, monkeypatch, error
+):
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+
+    frozen_now.value = now = NOW + timedelta(hours=6)
+    known = make_transaction("KNOWN", now - timedelta(days=1))
+    old = replace(make_transaction("OLD", now - timedelta(days=60)), connection_id="CON-2", account_id="ACT-2")
+    result = _with_second_account(make_result([known, old]))
+    _serve(monkeypatch, fake_provider, result, long_fetch_error=error)
+    await sync_service.sync_link(link_id)
+
+    # The accounts already known are still updated, and the delay is reported.
+    assert set(_transactions(engine)) == {"KNOWN"}
+    link = _link(engine)
+    assert link.last_synced_at == now
+    assert link.last_sync_error is None
+    assert len(link.sync_issues) == 1 and "New accounts" in link.sync_issues[0]
+    with Session(engine) as session:
+        assert session.scalars(select(Account.external_id)).all() == ["ACT-1"]
+
+    frozen_now.value = now + timedelta(hours=6)
+    _serve(monkeypatch, fake_provider, result)
+    await sync_service.sync_link(link_id)
+    assert set(_transactions(engine)) == {"KNOWN", "OLD"}
+    assert _link(engine).sync_issues == []
