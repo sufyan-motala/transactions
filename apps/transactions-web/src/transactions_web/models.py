@@ -56,8 +56,8 @@ class Link(Base):
     sync_issues: Mapped[list[str]] = mapped_column(default=list)
     """Partial problems the provider reported on the last successful sync."""
     history_incomplete: Mapped[bool] = mapped_column(default=False, server_default=false())
-    """Whether any of those was about a bank or account, whose transactions may arrive late; the next sync looks
-    back further."""
+    """Whether a bank or account had a problem, so its transactions may arrive late, and no sync has looked back
+    further since; the next one does."""
     hidden: Mapped[bool] = mapped_column(default=False, server_default=false())
     """Hide everything from this link on the dashboard. It keeps syncing."""
 

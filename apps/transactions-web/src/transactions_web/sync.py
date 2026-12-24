@@ -119,17 +119,14 @@ class SyncService:
                     # far as a first sync goes: older ones are stale, and a wider window costs provider requests.
                     if (oldest := _oldest_pending(session, link_id)) is not None:
                         start = min(start, max(oldest, now - INITIAL_HISTORY))
-                    # A bank that needs attention can stop reporting while syncs of the link still succeed. What it
-                    # posted meanwhile arrives once it is fixed, dated before the usual window, so look back further
-                    # until a sync reports no such problem.
-                    if link.history_incomplete:
-                        start = min(start, now - INITIAL_HISTORY)
                 else:
                     start, clamped = now - INITIAL_HISTORY, False
+                history_incomplete = link.history_incomplete
                 provider_name, encrypted_credentials = link.provider, link.encrypted_credentials
                 session.commit()
 
             result: FetchResult | None = None
+            history_issues: list[core.FetchIssue] = []
             error: str | None = None
             secrets: list[str] = []
             try:
@@ -139,8 +136,11 @@ class SyncService:
                 deadline = asyncio.get_running_loop().time() + FETCH_TIMEOUT.total_seconds()
                 async with asyncio.timeout_at(deadline):
                     fetched = await provider.fetch(start, now)
-                if start > now - INITIAL_HISTORY and (new := self._new_accounts(link_id, fetched)):
-                    fetched = await _with_initial_history(provider, fetched, new, now, deadline)
+                if start > now - INITIAL_HISTORY:
+                    if new := self._new_accounts(link_id, fetched):
+                        fetched = await _with_initial_history(provider, fetched, new, now, deadline)
+                    elif history_incomplete:
+                        fetched, history_issues = await _with_missed_history(provider, fetched, now, deadline)
                 # Only now: storing new accounts after a failure above would lose their older history for good.
                 result = fetched
             except TimeoutError:
@@ -169,16 +169,9 @@ class SyncService:
                         if clamped or not any(issue.code == PARTIAL_FETCH_CODE for issue in result.issues):
                             link.last_synced_at = now
                         link.last_sync_error = None
-                        # Only problems of a bank or account. A general notice may be about the request itself, such as
-                        # its date range, and a longer one could then bring the same notice back at every sync. So
-                        # would a malformed record, holding back its account's pending cleanup all the while.
-                        link.history_incomplete = any(
-                            (issue.connection_id or issue.account_id) and issue.code != INVALID_DATA_CODE
-                            for issue in result.issues
-                        )
-                        link.sync_issues = [
-                            redact(issue.message, secrets)[:MAX_ISSUE_LENGTH] for issue in result.issues
-                        ]
+                        issues = list(dict.fromkeys([*result.issues, *history_issues]))
+                        link.history_incomplete = _misses_history(issues, history_incomplete)
+                        link.sync_issues = [redact(issue.message, secrets)[:MAX_ISSUE_LENGTH] for issue in issues]
                         session.commit()
                 if error is not None and (link := session.get(Link, link_id)):
                     link.last_sync_error = error
@@ -245,26 +238,14 @@ async def _with_initial_history(
     If that fails, ``result`` without those accounts: once stored they would no longer be new, and their
     history would never be fetched. The next sync tries again.
     """
-    try:
-        async with asyncio.timeout_at(deadline):
-            longer = await provider.fetch(now - INITIAL_HISTORY, now)
-        gap = next((issue.message for issue in longer.issues if issue.code == PARTIAL_FETCH_CODE), None)
-        if gap is None:
-            return longer
-        reason = gap
-    except TimeoutError:
-        reason = TIMEOUT_ERROR
-    except ProviderError as e:
-        reason = str(e)
-    except Exception:
-        # Handled here too: the caller would store the short result, new accounts included.
-        logger.exception("Unexpected error fetching the history of new accounts")
-        reason = UNEXPECTED_ERROR
+    longer = await _fetch_initial_history(provider, now, deadline)
+    if isinstance(longer, FetchResult):
+        return longer
     # One issue per account, so vanished pending transactions of the other accounts are still removed.
     issues = [
         core.FetchIssue(
             code=NEW_ACCOUNT_DELAYED_CODE,
-            message=f"New accounts are added once their history can be fetched: {account.name}. {reason}",
+            message=f"New accounts are added once their history can be fetched: {account.name}. {longer}",
             connection_id=account.connection_id,
             account_id=account.id,
         )
@@ -274,6 +255,59 @@ async def _with_initial_history(
         result,
         accounts=[account for account in result.accounts if account not in new],
         issues=[*result.issues, *issues],
+    )
+
+
+async def _with_missed_history(
+    provider: Provider, result: FetchResult, now: datetime, deadline: float
+) -> tuple[FetchResult, list[core.FetchIssue]]:
+    """``result`` plus what a fetch as far back as a first sync goes adds to it, and the issues of that fetch.
+
+    A bank that needs attention can stop reporting while syncs of the link still succeed. What it posted meanwhile
+    arrives once it is fixed, dated before the usual window. This is a second request, so that the link's other
+    banks still get the usual window if the longer one fails. Its issues are kept apart because they must not hold
+    back the removal of vanished pending transactions, which the usual window covers: one may be a general notice
+    that the date range is long, which would come back at every sync until the bank is fixed.
+    """
+    longer = await _fetch_initial_history(provider, now, deadline)
+    if not isinstance(longer, FetchResult):
+        return result, [core.FetchIssue(PARTIAL_FETCH_CODE, f"Transactions missed earlier were not fetched: {longer}")]
+    # Storing takes the last copy of a repeated record, so the later fetch wins.
+    merged = replace(
+        result,
+        connections=[*result.connections, *longer.connections],
+        accounts=[*result.accounts, *longer.accounts],
+        transactions=[*result.transactions, *longer.transactions],
+    )
+    return merged, longer.issues
+
+
+async def _fetch_initial_history(provider: Provider, now: datetime, deadline: float) -> FetchResult | str:
+    """Everything as far back as a first sync goes, or why it could not be fetched in full. Never raises."""
+    try:
+        async with asyncio.timeout_at(deadline):
+            result = await provider.fetch(now - INITIAL_HISTORY, now)
+    except TimeoutError:
+        return TIMEOUT_ERROR
+    except ProviderError as e:
+        return str(e)
+    except Exception:
+        logger.exception("Unexpected error fetching older history")
+        return UNEXPECTED_ERROR
+    gap = next((issue.message for issue in result.issues if issue.code == PARTIAL_FETCH_CODE), None)
+    return result if gap is None else gap
+
+
+def _misses_history(issues: Sequence[core.FetchIssue], missed_before: bool) -> bool:
+    """Whether a sync that reported ``issues`` leaves transactions missing that a longer fetch may recover."""
+    # Older history could not be fetched, so what was missing before still is.
+    if missed_before and any(issue.code in (PARTIAL_FETCH_CODE, NEW_ACCOUNT_DELAYED_CODE) for issue in issues):
+        return True
+    # Otherwise only problems of a bank or account count, not general notices. A malformed record would come back
+    # with every longer fetch, and a delayed new account gets its history when it is added.
+    return any(
+        (issue.connection_id or issue.account_id) and issue.code not in (INVALID_DATA_CODE, NEW_ACCOUNT_DELAYED_CODE)
+        for issue in issues
     )
 
 
