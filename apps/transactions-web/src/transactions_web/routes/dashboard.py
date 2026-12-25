@@ -1,4 +1,5 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from math import ceil
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -8,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from .. import queries
 from ..auth import CsrfProtected, CurrentUser
+from ..db import utcnow
 from ..dependencies import AppSettings, DbSession, RowId, Sync, UrlDatetime
 from ..models import User
 from ..months import month_bounds, month_label
@@ -64,8 +66,17 @@ async def sync(request: Request, user: CurrentUser, session: DbSession, settings
     if synced:
         notices, notice_tone = sync_status.problems, "error"
     else:
-        cooldown_minutes = int(settings.sync_cooldown.total_seconds() // 60)
-        notices, notice_tone = [f"Already synced in the last {cooldown_minutes} minutes."], "info"
+        # A failed attempt counts towards the cooldown too, so the data may not be up to date.
+        if failed := [link for link in queries.links(session, user.id) if link.last_sync_error]:
+            errors = dict.fromkeys(link.last_sync_error for link in failed)
+            attempts = [link.last_sync_attempt_at for link in failed if link.last_sync_attempt_at]
+            last_attempt = min(attempts, default=utcnow())
+            minutes_left = max(1, ceil((last_attempt + settings.sync_cooldown - utcnow()) / timedelta(minutes=1)))
+            unit = "minute" if minutes_left == 1 else "minutes"
+            notices, notice_tone = [*errors, f"You can try again in {minutes_left} {unit}."], "error"
+        else:
+            cooldown_minutes = int(settings.sync_cooldown.total_seconds() // 60)
+            notices, notice_tone = [f"Already synced in the last {cooldown_minutes} minutes."], "info"
     transaction_list = _transaction_list(session, user, settings.timezone)
     return render(
         request,

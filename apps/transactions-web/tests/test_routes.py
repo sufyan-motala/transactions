@@ -4,12 +4,14 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
-from transactions_core import FetchIssue
+from transactions_core import FetchIssue, ProviderError
 from transactions_web import auth
 from transactions_web.app import create_app
-from transactions_web.models import User
+from transactions_web.db import utcnow
+from transactions_web.models import Link, User
 from transactions_web.queries import PAGE_SIZE
 from transactions_web.sync import SyncService
 
@@ -339,6 +341,34 @@ def test_manual_sync_during_cooldown_says_so_instead_of_repeating_problems(setti
     assert "Already synced in the last 15 minutes." in response.text
     assert "Old warning" not in response.text
     assert len(fake_provider.fetch_starts) == 1
+
+
+def test_manual_sync_during_cooldown_after_a_failure_says_why_and_when_to_retry(settings, fake_provider, make_result):
+    """One connection failed and another synced later; the failed one decides when to try again."""
+    with TestClient(create_app(replace(settings, sync_cooldown=timedelta(minutes=15)))) as client:
+        csrf_pattern = r'name="csrf_token" value="([^"]+)"'
+        csrf = _find(csrf_pattern, client.get("/register").text)
+        client.post("/register", data={"username": "alice", "password": "password", "csrf_token": csrf})
+        csrf = _find(csrf_pattern, client.get("/settings").text)
+        fake_provider.result = ProviderError("The bank is unavailable.")
+        client.post("/connect/fake", data={"token": "one", "csrf_token": csrf})
+        fake_provider.result = make_result([], issues=[FetchIssue(code="gen.", message="Old warning")])
+        client.post("/connect/fake", data={"token": "two", "csrf_token": csrf})
+        engine = create_engine(settings.database_url)
+        with Session(engine) as session:
+            failed = session.scalars(select(Link).where(Link.last_sync_error.is_not(None))).one()
+            failed.last_sync_attempt_at = utcnow() - timedelta(minutes=10, seconds=30)
+            session.commit()
+        engine.dispose()
+        fetches = len(fake_provider.fetch_starts)
+
+        response = client.post("/sync", headers={"X-CSRF-Token": csrf, "HX-Request": "true"})
+
+    assert "The bank is unavailable." in response.text
+    assert "You can try again in 5 minutes." in response.text
+    assert "Already synced" not in response.text
+    assert "Old warning" not in response.text
+    assert len(fake_provider.fetch_starts) == fetches
 
 
 @pytest.mark.parametrize("sign_in_again", [False, True], ids=["signed-out", "signed-in-again"])
