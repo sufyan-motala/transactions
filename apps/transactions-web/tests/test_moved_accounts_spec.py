@@ -128,7 +128,10 @@ def _v2(connections: dict[str, list[dict]]) -> dict:
 
 @pytest.fixture
 def bridge(monkeypatch):
-    """A fake SimpleFIN server; set the ``/accounts`` answer with ``bridge(payload)``."""
+    """A fake SimpleFIN server; set the ``/accounts`` answer with ``bridge(payload)``.
+
+    Like a real one, it leaves out transactions dated outside the requested range.
+    """
     address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))  # respx intercepts every request.
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [address])
 
@@ -141,7 +144,24 @@ def bridge(monkeypatch):
         route = router.get(url__startswith="https://bridge.example/simplefin/accounts")
 
         def answer(payload: dict | None) -> None:
-            route.mock(return_value=httpx.Response(200, json=payload) if payload else httpx.Response(503))
+            def respond(request: httpx.Request) -> httpx.Response:
+                if payload is None:
+                    return httpx.Response(503)
+                start, end = (int(request.url.params[name]) for name in ("start-date", "end-date"))
+                accounts = [
+                    {
+                        **account,
+                        "transactions": [
+                            row
+                            for row in account["transactions"]
+                            if start <= (row["posted"] or row["transacted_at"]) < end
+                        ],
+                    }
+                    for account in payload["accounts"]
+                ]
+                return httpx.Response(200, json={**payload, "accounts": accounts})
+
+            route.mock(side_effect=respond)
 
         yield answer
 
@@ -218,6 +238,29 @@ async def test_hidden_data_stays_off_the_dashboard_after_v2(
         assert _shown(engine, user_id) == shown
 
 
+async def test_what_a_bank_posted_while_broken_arrives_when_it_returns_under_v2(
+    sync_service, engine, user_id, bridge, clock
+):
+    """A v1 error does not say which bank it is about, so nothing else tells that history was missed."""
+    old = _transaction("OLD", 2, "-5.00")
+    broken = {**_v1([_account(*CHEQUING, old)]), "errors": ["A bank needs your attention."]}
+    bridge(broken)
+    await sync_service.connect(user_id, "simplefin", base64.b64encode(CLAIM_URL.encode()).decode())
+    with Session(engine) as session:
+        link_id = session.scalars(select(Link.id)).one()
+    for day in range(1, 40):
+        clock.value = NOW + timedelta(days=day)
+        await sync_service.sync_link(link_id)
+
+    clock.value = NOW + timedelta(days=40)
+    missed = [_transaction(f"DAY-{day}", -day, "-1.00") for day in (4, 12, 39)]
+    bridge(_v2({"CON-A": [_account(*CHEQUING, old, *missed)]}))
+    await sync_service.sync_link(link_id)
+
+    _, connection_id, ids = _rows(engine)["ACT-1 Chequing"]
+    assert (connection_id, ids) == ("CON-A", ["DAY-12", "DAY-39", "DAY-4", "OLD"])
+
+
 async def test_an_outage_before_v2_loses_nothing_and_the_move_still_happens(
     sync_service, engine, user_id, bridge, clock
 ):
@@ -268,24 +311,26 @@ async def _connect(service, engine, user_id) -> int:
 async def test_a_move_whose_longer_fetch_fails_is_made_by_a_later_sync(
     sync_service, engine, user_id, fake_provider, before, clock, monkeypatch
 ):
-    """The moved account looks new, so its history is asked for again; nothing may be lost if that request fails."""
+    """A moved account's history is asked for again; nothing may be lost if that request fails."""
     fake_provider.result = before
     link_id = await _connect(sync_service, engine, user_id)
     rows = _rows(engine)
     _hide(engine, Connection, "BANK")
     down = True
+    failures = 0
 
     async def fetch(self, start, end=None):
+        nonlocal failures
         if down and start <= clock.value - sync_module.INITIAL_HISTORY:
+            failures += 1
             raise ProviderUnavailableError("Down.")
         return _under(before, "CON-NEW")
 
     monkeypatch.setattr(fake_provider, "fetch", fetch)
     clock.value = NOW + timedelta(hours=6)
     await sync_service.sync_link(link_id)
-    assert {key: (row, ids) for key, (row, _, ids) in _rows(engine).items()} == {
-        key: (row, ids) for key, (row, _, ids) in rows.items()
-    }
+    assert failures == 1
+    assert _rows(engine) == rows  # Not moved yet, or its history would never be asked for again.
     assert _shown(engine, user_id) == []
 
     down = False
@@ -295,6 +340,9 @@ async def test_a_move_whose_longer_fetch_fails_is_made_by_a_later_sync(
     assert _rows(engine) == {"ACT-1 Chequing": (row_id, "CON-NEW", ids)}
     assert _connections(engine) == {"CON-NEW"}
     assert _shown(engine, user_id) == []
+    with Session(engine) as session:
+        assert session.scalars(select(Connection.hidden)).one()
+        assert not session.scalars(select(Account.hidden)).one()
 
 
 async def test_an_error_while_storing_a_move_undoes_all_of_it(

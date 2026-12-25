@@ -430,7 +430,8 @@ class SyncService:
     def _new_accounts(self, link_id: int, result: FetchResult) -> list[core.Account]:
         """The fetched accounts not stored yet, such as those of a bank added to the link after connecting it.
 
-        Includes stored ones that the link's credentials did not return before, since it was reconnected.
+        Includes stored ones that the link's credentials did not return before, since it was reconnected, and ones that
+        moved to another connection id: the bank may have been broken until then, without the provider naming it.
         """
         with Session(self._engine) as session:
             stored = {
@@ -441,9 +442,6 @@ class SyncService:
                     .where(Connection.link_id == link_id, Account.uncovered.is_(False))
                 )
             }
-            # Under another connection id, but with their history.
-            moved = _moved_accounts(session, link_id, result)
-            stored |= {(new_id, account.external_id) for _, account, new_id in moved if not account.uncovered}
         return [account for account in result.accounts if (account.connection_id, account.id) not in stored]
 
     @asynccontextmanager
@@ -847,14 +845,23 @@ def _follow_moved_accounts(session: Session, link: Link, result: FetchResult) ->
 
     _lock_link(session, link)
     connections = _connections_by_key(session, link.id)
+    already_there: dict[str, list[Account]] = {}
+    for (connection_id, _), account in _accounts_by_key(session, link.id).items():
+        already_there.setdefault(connection_id, []).append(account)
     shown = {new_id for old, _, new_id in moves if not old.hidden}
     for old, account, new_id in moves:
         if (connection := connections.get(new_id)) is None:
-            # The rest is filled in when the result is stored. Hidden only if all that moves there was.
-            connection = Connection(link_id=link.id, external_id=new_id, name=old.name, hidden=new_id not in shown)
+            # The rest is filled in when the result is stored.
+            connection = Connection(link_id=link.id, external_id=new_id, name=old.name)
             session.add(connection)
-            session.flush()
             connections[new_id] = connection
+        if new_id not in already_there:  # New, or stored without its accounts while their history was unavailable.
+            connection.hidden = new_id not in shown  # Hidden only if all that moves there was.
+        elif connection.hidden and new_id in shown:
+            connection.hidden = False
+            for other in already_there[new_id]:
+                other.hidden = True
+        session.flush()
         if old.hidden and not connection.hidden:
             account.hidden = True
         account.connection_id = connection.id

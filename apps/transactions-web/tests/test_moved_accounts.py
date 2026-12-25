@@ -234,7 +234,7 @@ async def test_another_login_at_the_same_bank_is_not_taken_for_the_old_one(
     assert [row[0] for row in _stored(engine)] == ["CON-KIM", "CON-SAM"]
 
 
-async def test_a_moved_account_is_not_fetched_again_from_the_start(
+async def test_a_moved_account_is_fetched_again_from_the_start_once(
     sync_service, engine, user_id, fake_provider, before
 ):
     fake_provider.result = before
@@ -243,8 +243,30 @@ async def test_a_moved_account_is_not_fetched_again_from_the_start(
 
     fake_provider.result = _moved(before)
     await sync_service.sync_link(link_id)
+    assert fake_provider.fetch_starts == [NOW - sync_module.OVERLAP, NOW - sync_module.INITIAL_HISTORY]
 
+    fake_provider.fetch_starts.clear()
+    await sync_service.sync_link(link_id)
     assert fake_provider.fetch_starts == [NOW - sync_module.OVERLAP]
+
+
+async def test_a_shown_account_that_moves_late_to_a_hidden_connection_stays_shown(
+    sync_service, engine, user_id, fake_provider, before
+):
+    """What was hidden there stays hidden."""
+    late = replace(before.accounts[0], id="ACT-2", name="Savings")
+    fake_provider.result = replace(before, accounts=[*before.accounts, late])
+    link_id = await _connect(sync_service, engine, user_id)
+    fake_provider.result = after = _moved(before)
+    await sync_service.sync_link(link_id)
+    with Session(engine) as session:
+        session.scalars(select(Connection).where(Connection.external_id == "CON-NEW")).one().hidden = True
+        session.commit()
+
+    fake_provider.result = replace(after, accounts=[*after.accounts, replace(late, connection_id="CON-NEW")])
+    await sync_service.sync_link(link_id)
+
+    assert _stored(engine) == [("CON-NEW", "ACT-1", False, True), ("CON-NEW", "ACT-2", False, False)]
 
 
 async def test_reconnecting_does_not_merge_a_bank_the_new_token_lacks(
