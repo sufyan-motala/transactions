@@ -241,13 +241,14 @@ async def test_an_outage_before_v2_loses_nothing_and_the_move_still_happens(
 
 @pytest.fixture
 def before(make_result, make_transaction) -> FetchResult:
-    return make_result([make_transaction("T1", NOW - timedelta(days=2), amount="-20.00")])
+    result = make_result([make_transaction("T1", NOW - timedelta(days=2), amount="-20.00")])
+    return replace(result, connections=[replace(result.connections[0], institution_id="BANK")])
 
 
 def _under(result: FetchResult, connection_id: str) -> FetchResult:
     return replace(
         result,
-        connections=[core.Connection(id=connection_id, name="Big Bank")],
+        connections=[core.Connection(id=connection_id, name="Big Bank", institution_id="BANK")],
         accounts=[replace(account, connection_id=connection_id) for account in result.accounts],
         transactions=[replace(transaction, connection_id=connection_id) for transaction in result.transactions],
     )
@@ -377,7 +378,7 @@ async def test_an_unclear_move_keeps_the_old_account_and_its_history(
         twin = replace(account, connection_id="CON-2")
         fake_provider.result = replace(
             before,
-            connections=[*before.connections, core.Connection(id="CON-2", name="Other")],
+            connections=[*before.connections, core.Connection(id="CON-2", name="Other", institution_id="BANK")],
             accounts=[account, twin],
         )
     else:

@@ -28,14 +28,15 @@ def frozen_now(monkeypatch):
 
 @pytest.fixture
 def before(make_result, make_transaction) -> FetchResult:
-    return make_result([make_transaction("T1", NOW - timedelta(days=2), amount="-20.00")])
+    result = make_result([make_transaction("T1", NOW - timedelta(days=2), amount="-20.00")])
+    return replace(result, connections=[replace(result.connections[0], institution_id="BANK")])
 
 
 def _moved(result: FetchResult, connection_id: str = "CON-NEW") -> FetchResult:
     """The same data under another connection id."""
     return replace(
         result,
-        connections=[core.Connection(id=connection_id, name="Big Bank - Sam")],
+        connections=[core.Connection(id=connection_id, name="Big Bank - Sam", institution_id="BANK")],
         accounts=[replace(account, connection_id=connection_id) for account in result.accounts],
         transactions=[replace(transaction, connection_id=connection_id) for transaction in result.transactions],
     )
@@ -102,7 +103,7 @@ async def test_one_connection_split_into_two(sync_service, engine, user_id, fake
     after = _moved(before)
     fake_provider.result = replace(
         after,
-        connections=[*after.connections, core.Connection(id="CON-NEW-2", name="Big Bank - Kim")],
+        connections=[*after.connections, core.Connection(id="CON-NEW-2", name="Big Bank - Kim", institution_id="BANK")],
         accounts=[*after.accounts, replace(second, connection_id="CON-NEW-2")],
     )
     await sync_service.sync_link(link_id)
@@ -123,7 +124,9 @@ async def test_an_account_the_provider_no_longer_returns_keeps_its_connection(
     assert _stored(engine) == [("CON-1", "ACT-CLOSED", False, False), ("CON-NEW", "ACT-1", False, False)]
 
 
-@pytest.mark.parametrize("difference", ["listed", "has an issue", "other name", "other currency", "ambiguous"])
+@pytest.mark.parametrize(
+    "difference", ["listed", "has an issue", "other name", "other currency", "other bank", "ambiguous"]
+)
 async def test_accounts_that_may_be_different_stay_apart(
     sync_service, engine, user_id, fake_provider, before, difference
 ):
@@ -140,13 +143,118 @@ async def test_accounts_that_may_be_different_stay_apart(
         after = replace(after, accounts=[replace(after.accounts[0], name="Visa")])
     elif difference == "other currency":
         after = replace(after, accounts=[replace(after.accounts[0], currency="USD")])
+    elif difference == "other bank":
+        after = replace(after, connections=[replace(after.connections[0], institution_id="OTHER")])
     else:
-        after = replace(after, accounts=[*after.accounts, replace(after.accounts[0], connection_id="CON-NEW-2")])
+        twin = replace(after.connections[0], id="CON-NEW-2")
+        after = replace(
+            after,
+            connections=[*after.connections, twin],
+            accounts=[*after.accounts, replace(after.accounts[0], connection_id=twin.id)],
+        )
     fake_provider.result = after
     await sync_service.sync_link(link_id)
 
     assert ("CON-1", "ACT-1", False, False) in _stored(engine)
     assert ("CON-NEW", "ACT-1", False, False) in _stored(engine)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "same"),
+    [
+        ("bank.example", "https://www.bank.example/login", True),
+        ("https://Bank.example", "https://bank.example", True),
+        ("https://bank.example", "https://other.example", False),
+        ("https://[bad", "https://[bad", False),
+        (None, None, False),
+    ],
+)
+async def test_without_a_shared_institution_id_its_host_must_match(
+    sync_service, engine, user_id, fake_provider, before, old, new, same
+):
+    bank = replace(before.connections[0], institution_id="bank.example", institution_url=old)
+    fake_provider.result = replace(before, connections=[bank])
+    link_id = await _connect(sync_service, engine, user_id)
+
+    after = _moved(before)
+    bank = replace(after.connections[0], institution_id="INST-1", institution_url=new)
+    fake_provider.result = replace(after, connections=[bank])
+    await sync_service.sync_link(link_id)
+
+    assert [row[0] for row in _stored(engine)] == (["CON-NEW"] if same else ["CON-1", "CON-NEW"])
+
+
+@pytest.mark.parametrize("hidden", ["CON-1", "CON-2"])
+async def test_two_connections_joined_into_one_show_only_what_was_shown(
+    sync_service, engine, user_id, fake_provider, before, hidden
+):
+    second = replace(before.accounts[0], id="ACT-2", connection_id="CON-2", name="Visa")
+    fake_provider.result = replace(
+        before,
+        connections=[*before.connections, replace(before.connections[0], id="CON-2")],
+        accounts=[*before.accounts, second],
+    )
+    link_id = await _connect(sync_service, engine, user_id)
+    with Session(engine) as session:
+        session.scalars(select(Connection).where(Connection.external_id == hidden)).one().hidden = True
+        session.commit()
+
+    after = _moved(before)
+    fake_provider.result = replace(after, accounts=[*after.accounts, replace(second, connection_id="CON-NEW")])
+    await sync_service.sync_link(link_id)
+
+    assert _stored(engine) == [
+        ("CON-NEW", "ACT-1", False, hidden == "CON-1"),
+        ("CON-NEW", "ACT-2", False, hidden == "CON-2"),
+    ]
+
+
+async def test_a_moved_account_is_not_fetched_again_from_the_start(
+    sync_service, engine, user_id, fake_provider, before
+):
+    fake_provider.result = before
+    link_id = await _connect(sync_service, engine, user_id)
+    fake_provider.fetch_starts.clear()
+
+    fake_provider.result = _moved(before)
+    await sync_service.sync_link(link_id)
+
+    assert fake_provider.fetch_starts == [NOW - sync_module.OVERLAP]
+
+
+async def test_reconnecting_does_not_merge_a_bank_the_new_token_lacks(
+    sync_service, engine, user_id, fake_provider, before, monkeypatch, make_transaction
+):
+    """The new token reaches another bank whose account has the same id, name and currency."""
+    shared = core.Connection(id="CON-2", name="Shared Bank", institution_id="SHARED")
+    visa = replace(before.accounts[0], id="ACT-2", connection_id="CON-2", name="Visa")
+    other = _moved(replace(before, transactions=[make_transaction("T1", NOW, amount="-3.00")]))
+    other = replace(other, connections=[replace(other.connections[0], institution_id="OTHER")])
+    answers = {
+        "token": replace(before, connections=[*before.connections, shared], accounts=[*before.accounts, visa]),
+        "second": replace(other, connections=[*other.connections, shared], accounts=[*other.accounts, visa]),
+    }
+    revoked = False
+
+    async def fetch(self, start, end=None):
+        if revoked and self.credentials["token"] == "token":
+            raise AuthenticationError("Access was revoked.")
+        return answers[self.credentials["token"]]
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    await _connect(sync_service, engine, user_id)
+    revoked = True
+    await sync_service.connect(user_id, "fake", "second")
+
+    with Session(engine) as session:
+        assert len(session.scalars(select(Link)).all()) == 1
+        rows = session.execute(
+            select(Connection.external_id, Transaction.amount)
+            .join(Account, Account.connection_id == Connection.id)
+            .join(Transaction, Transaction.account_id == Account.id)
+            .order_by(Connection.external_id)
+        ).all()
+    assert [tuple(row) for row in rows] == [("CON-1", Decimal("-20.00")), ("CON-NEW", Decimal("-3.00"))]
 
 
 async def test_reconnecting_a_revoked_link_when_one_of_its_banks_moved(

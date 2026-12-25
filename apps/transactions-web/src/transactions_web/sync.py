@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
@@ -16,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import ColumnElement, Engine, delete, func, insert, or_, select, tuple_, update
@@ -439,6 +441,9 @@ class SyncService:
                     .where(Connection.link_id == link_id, Account.uncovered.is_(False))
                 )
             }
+            # Under another connection id, but with their history.
+            moved = _moved_accounts(session, link_id, result)
+            stored |= {(new_id, account.external_id) for _, account, new_id in moved if not account.uncovered}
         return [account for account in result.accounts if (account.connection_id, account.id) not in stored]
 
     @asynccontextmanager
@@ -767,56 +772,96 @@ def store_result(
             _delete_vanished_pending(session, account, seen[account.id])
 
 
-def _follow_moved_accounts(session: Session, link: Link, result: FetchResult) -> None:
-    """Move stored accounts that the provider now returns under another connection id to that connection.
+def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list[tuple[Connection, Account, str]]:
+    """Stored accounts that ``result`` has under another connection id: (its connection, the account, the new id).
 
-    Stored as new accounts, all their transactions would show and count twice. It happens when a SimpleFIN server
-    starts to support protocol v2: v1 had no connection ids, so the bank's id is used instead. Usually there is
-    nothing to move, and nothing is written.
+    It happens when a SimpleFIN server starts to support protocol v2: v1 had no connection ids, so the bank's id is
+    used instead.
 
-    Account ids need only be unique within a connection, so an account only moves if its old connection is gone from
-    ``result``, its name and currency are the same, and no other account matches.
+    Account ids need only be unique within a connection, and moving the wrong account would overwrite its history. So
+    one only moves if its old connection is gone from ``result``, its name, currency and institution are the same, and
+    no other account matches.
     """
     present = {connection.id for connection in result.connections}
     present |= {account.connection_id for account in result.accounts}
     present |= {issue.connection_id for issue in result.issues if issue.connection_id}
-    stored = _accounts_by_key(session, link.id)
-    gone: dict[tuple[str, str, str], list[tuple[str, Account]]] = {}
-    for (connection_id, account_id), row in stored.items():
-        if connection_id not in present:
-            gone.setdefault((account_id, row.name, row.currency), []).append((connection_id, row))
-    if not gone:
-        return
+    connections = _connections_by_key(session, link_id)
+    if connections.keys() <= present:
+        return []
+
+    stored = _accounts_by_key(session, link_id)
+    described = {connection.id: connection for connection in result.connections}
     # By key first: a provider may repeat an account.
     new = {(a.connection_id, a.id): a for a in result.accounts if (a.connection_id, a.id) not in stored}
-    found: dict[tuple[str, str, str], list[str]] = {}
+    by_identity: dict[tuple[str, str, str], list[core.Account]] = {}
     for account in new.values():
-        found.setdefault((account.id, account.name, account.currency), []).append(account.connection_id)
-    moves = [
-        (*gone[identity][0], connection_ids[0])
-        for identity, connection_ids in found.items()
-        if len(connection_ids) == 1 and len(gone.get(identity, [])) == 1
+        by_identity.setdefault((account.id, account.name, account.currency), []).append(account)
+
+    matches: list[tuple[Connection, Account, str]] = []
+    for (connection_id, account_id), row in stored.items():
+        if connection_id in present:
+            continue
+        old = connections[connection_id]
+        matches += [
+            (old, row, account.connection_id)
+            for account in by_identity.get((account_id, row.name, row.currency), [])
+            if (connection := described.get(account.connection_id)) and _same_institution(old, connection)
+        ]
+    old_uses = Counter(row.id for _, row, _ in matches)
+    new_uses = Counter((new_id, row.external_id) for _, row, new_id in matches)
+    return [
+        (old, row, new_id)
+        for old, row, new_id in matches
+        if old_uses[row.id] == 1 and new_uses[(new_id, row.external_id)] == 1
     ]
+
+
+def _same_institution(old: Connection, new: core.Connection) -> bool:
+    """Whether both name the same institution, by id or, as SimpleFIN v1 often has no id, by the host of its URL."""
+    if old.institution_id and old.institution_id == new.institution_id:
+        return True
+    host = _host(old.institution_url)
+    return host is not None and host == _host(new.institution_url)
+
+
+def _host(url: str | None) -> str | None:
+    """The host of a URL or bare domain, without ``www.``."""
+    if not url:
+        return None
+    try:
+        host = urlsplit(url if "//" in url else f"//{url}").hostname
+    except ValueError:
+        return None
+    return host.removeprefix("www.") if host else None
+
+
+def _follow_moved_accounts(session: Session, link: Link, result: FetchResult) -> None:
+    """Give stored accounts the connection that ``result`` has them under, where that changed.
+
+    Stored as new accounts, all their transactions would show and count twice. Usually none moved, and nothing is
+    written.
+    """
+    moves = _moved_accounts(session, link.id, result)
     if not moves:
         return
 
     _lock_link(session, link)
     connections = _connections_by_key(session, link.id)
-    for old_id, account, new_id in moves:
-        old = connections[old_id]
+    shown = {new_id for old, _, new_id in moves if not old.hidden}
+    for old, account, new_id in moves:
         if (connection := connections.get(new_id)) is None:
-            # The rest is filled in when the result is stored.
-            connection = Connection(link_id=link.id, external_id=new_id, name=old.name, hidden=old.hidden)
+            # The rest is filled in when the result is stored. Hidden only if all that moves there was.
+            connection = Connection(link_id=link.id, external_id=new_id, name=old.name, hidden=new_id not in shown)
             session.add(connection)
             session.flush()
             connections[new_id] = connection
-        elif old.hidden and not connection.hidden:
+        if old.hidden and not connection.hidden:
             account.hidden = True
         account.connection_id = connection.id
     session.flush()
     left = {connection_id for connection_id, _ in _accounts_by_key(session, link.id)}
-    for old_id in {old_id for old_id, _, _ in moves} - left:
-        session.delete(connections[old_id])
+    for external_id in {old.external_id for old, _, _ in moves} - left:
+        session.delete(connections[external_id])
     session.flush()
 
 
