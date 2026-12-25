@@ -775,22 +775,23 @@ def store_result(
 def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list[tuple[Connection, Account, str]]:
     """Stored accounts that ``result`` has under another connection id: (its connection, the account, the new id).
 
-    It happens when a SimpleFIN server starts to support protocol v2: v1 had no connection ids, so the bank's id is
-    used instead.
+    It happens when a SimpleFIN server starts to support protocol v2: v1 had no connection ids, so the institution's
+    id is used as one instead.
 
     Account ids need only be unique within a connection, and moving the wrong account would overwrite its history. So
-    one only moves if its old connection is gone from ``result``, its name, currency and institution are the same, and
-    no other account matches.
+    one only moves from such a stand-in id to a real one, if its old connection is gone from ``result``, its name,
+    currency and institution are the same, and no other account matches.
     """
     present = {connection.id for connection in result.connections}
     present |= {account.connection_id for account in result.accounts}
     present |= {issue.connection_id for issue in result.issues if issue.connection_id}
     connections = _connections_by_key(session, link_id)
-    if connections.keys() <= present:
+    gone = {key: row for key, row in connections.items() if key not in present and key == row.institution_id}
+    if not gone:
         return []
 
     stored = _accounts_by_key(session, link_id)
-    described = {connection.id: connection for connection in result.connections}
+    described = {row.id: row for row in result.connections if row.id != row.institution_id}
     # By key first: a provider may repeat an account.
     new = {(a.connection_id, a.id): a for a in result.accounts if (a.connection_id, a.id) not in stored}
     by_identity: dict[tuple[str, str, str], list[core.Account]] = {}
@@ -799,9 +800,8 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
 
     matches: list[tuple[Connection, Account, str]] = []
     for (connection_id, account_id), row in stored.items():
-        if connection_id in present:
+        if (old := gone.get(connection_id)) is None:
             continue
-        old = connections[connection_id]
         matches += [
             (old, row, account.connection_id)
             for account in by_identity.get((account_id, row.name, row.currency), [])
@@ -817,11 +817,11 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
 
 
 def _same_institution(old: Connection, new: core.Connection) -> bool:
-    """Whether both name the same institution, by id or, as SimpleFIN v1 often has no id, by the host of its URL."""
+    """Whether both name the same institution, by id or by host: SimpleFIN v1 often has a domain in place of an id."""
     if old.institution_id and old.institution_id == new.institution_id:
         return True
-    host = _host(old.institution_url)
-    return host is not None and host == _host(new.institution_url)
+    host = _host(new.institution_url)
+    return host is not None and host in (_host(old.institution_id), _host(old.institution_url))
 
 
 def _host(url: str | None) -> str | None:

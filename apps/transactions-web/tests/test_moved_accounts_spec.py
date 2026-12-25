@@ -242,7 +242,12 @@ async def test_an_outage_before_v2_loses_nothing_and_the_move_still_happens(
 @pytest.fixture
 def before(make_result, make_transaction) -> FetchResult:
     result = make_result([make_transaction("T1", NOW - timedelta(days=2), amount="-20.00")])
-    return replace(result, connections=[replace(result.connections[0], institution_id="BANK")])
+    return replace(
+        result,
+        connections=[replace(result.connections[0], id="BANK", institution_id="BANK")],
+        accounts=[replace(account, connection_id="BANK") for account in result.accounts],
+        transactions=[replace(transaction, connection_id="BANK") for transaction in result.transactions],
+    )
 
 
 def _under(result: FetchResult, connection_id: str) -> FetchResult:
@@ -267,7 +272,7 @@ async def test_a_move_whose_longer_fetch_fails_is_made_by_a_later_sync(
     fake_provider.result = before
     link_id = await _connect(sync_service, engine, user_id)
     rows = _rows(engine)
-    _hide(engine, Connection, "CON-1")
+    _hide(engine, Connection, "BANK")
     down = True
 
     async def fetch(self, start, end=None):
@@ -375,10 +380,13 @@ async def test_an_unclear_move_keeps_the_old_account_and_its_history(
 ):
     account = before.accounts[0]
     if reason == "two old candidates":
-        twin = replace(account, connection_id="CON-2")
+        twin = replace(account, connection_id="bank.example")
         fake_provider.result = replace(
             before,
-            connections=[*before.connections, core.Connection(id="CON-2", name="Other", institution_id="BANK")],
+            connections=[
+                *before.connections,
+                core.Connection(id="bank.example", name="Other", institution_id="bank.example"),
+            ],
             accounts=[account, twin],
         )
     else:
@@ -388,10 +396,12 @@ async def test_an_unclear_move_keeps_the_old_account_and_its_history(
         old = session.execute(select(Account.id, Account.connection_id).order_by(Account.id)).all()
 
     after = _under(before, "CON-NEW")
-    if reason == "account under it":  # Not described among the connections, but still in use.
+    if reason == "two old candidates":  # One matches by institution id, the other by host.
+        after = replace(after, connections=[replace(after.connections[0], institution_url="https://bank.example")])
+    elif reason == "account under it":  # Not described among the connections, but still in use.
         after = replace(after, accounts=[*after.accounts, replace(account, id="ACT-9", name="Loan")])
     elif reason == "issue only":
-        issue = FetchIssue("con.auth", "Sign in again.", connection_id="CON-1")
+        issue = FetchIssue("con.auth", "Sign in again.", connection_id="BANK")
         after = replace(after, issues=[issue])
     fake_provider.result = after
     for _ in range(2):
