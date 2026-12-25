@@ -311,13 +311,15 @@ class SyncService:
             new, old = _attempted_link(session, link_id, attempt), session.get(Link, old_id)
             if new is None or old is None or old.encrypted_credentials != old_credentials:
                 return False
-            old_connections = _connections_by_key(session, old_id)
-            old_accounts = _accounts_by_key(session, old_id)
+            fetched = _stored_result(session, link_id, issues)
             try:
+                _follow_moved_accounts(session, old, fetched)  # First, so what is hidden is compared by the same ids.
+                old_connections = _connections_by_key(session, old_id)
+                old_accounts = _accounts_by_key(session, old_id)
                 store_result(
                     session,
                     old,
-                    _stored_result(session, link_id, issues),
+                    fetched,
                     attempt.now,
                     first_seen=_first_seen(session, link_id),
                 )
@@ -744,6 +746,7 @@ def store_result(
     first_seen: Mapping[tuple[str, str, str], datetime] | None = None,
 ) -> None:
     """``first_seen`` is for transactions first seen before ``now``, by external (connection id, account id, id)."""
+    _follow_moved_accounts(session, link, result)
     # Before the first write, which locks SQLite for every other writer until the commit.
     changes = _transaction_changes(session, link, result, now, first_seen or {})
     _lock_link(session, link)
@@ -762,6 +765,59 @@ def store_result(
     for (connection_id, account_id), account in accounts.items():
         if account_id not in accounts_with_issues and connection_id not in connections_with_issues:
             _delete_vanished_pending(session, account, seen[account.id])
+
+
+def _follow_moved_accounts(session: Session, link: Link, result: FetchResult) -> None:
+    """Move stored accounts that the provider now returns under another connection id to that connection.
+
+    Stored as new accounts, all their transactions would show and count twice. It happens when a SimpleFIN server
+    starts to support protocol v2: v1 had no connection ids, so the bank's id is used instead. Usually there is
+    nothing to move, and nothing is written.
+
+    Account ids need only be unique within a connection, so an account only moves if its old connection is gone from
+    ``result``, its name and currency are the same, and no other account matches.
+    """
+    present = {connection.id for connection in result.connections}
+    present |= {account.connection_id for account in result.accounts}
+    present |= {issue.connection_id for issue in result.issues if issue.connection_id}
+    stored = _accounts_by_key(session, link.id)
+    gone: dict[tuple[str, str, str], list[tuple[str, Account]]] = {}
+    for (connection_id, account_id), row in stored.items():
+        if connection_id not in present:
+            gone.setdefault((account_id, row.name, row.currency), []).append((connection_id, row))
+    if not gone:
+        return
+    # By key first: a provider may repeat an account.
+    new = {(a.connection_id, a.id): a for a in result.accounts if (a.connection_id, a.id) not in stored}
+    found: dict[tuple[str, str, str], list[str]] = {}
+    for account in new.values():
+        found.setdefault((account.id, account.name, account.currency), []).append(account.connection_id)
+    moves = [
+        (*gone[identity][0], connection_ids[0])
+        for identity, connection_ids in found.items()
+        if len(connection_ids) == 1 and len(gone.get(identity, [])) == 1
+    ]
+    if not moves:
+        return
+
+    _lock_link(session, link)
+    connections = _connections_by_key(session, link.id)
+    for old_id, account, new_id in moves:
+        old = connections[old_id]
+        if (connection := connections.get(new_id)) is None:
+            # The rest is filled in when the result is stored.
+            connection = Connection(link_id=link.id, external_id=new_id, name=old.name, hidden=old.hidden)
+            session.add(connection)
+            session.flush()
+            connections[new_id] = connection
+        elif old.hidden and not connection.hidden:
+            account.hidden = True
+        account.connection_id = connection.id
+    session.flush()
+    left = {connection_id for connection_id, _ in _accounts_by_key(session, link.id)}
+    for old_id in {old_id for old_id, _, _ in moves} - left:
+        session.delete(connections[old_id])
+    session.flush()
 
 
 def _upsert_connections(session: Session, link: Link, fetched: list[core.Connection]) -> dict[str, Connection]:
