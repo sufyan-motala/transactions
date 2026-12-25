@@ -9,18 +9,26 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
 import httpx
-from sqlalchemy import Engine, delete, func, insert, or_, select, update
+from sqlalchemy import ColumnElement, Engine, delete, func, insert, or_, select, tuple_, update
 from sqlalchemy.orm import Session
 
-from transactions_core import INVALID_DATA_CODE, PARTIAL_FETCH_CODE, FetchResult, ProviderError, get_provider_class
+from transactions_core import (
+    INVALID_DATA_CODE,
+    PARTIAL_FETCH_CODE,
+    AuthenticationError,
+    FetchResult,
+    ProviderError,
+    get_provider_class,
+)
 from transactions_core import models as core
 from transactions_core.providers import Provider
 from transactions_core.security import DecryptionError, Encryptor
@@ -50,6 +58,11 @@ NEW_ACCOUNT_DELAYED_CODE = "client.new_account_delayed"
 UNEXPECTED_ERROR = "An unexpected error occurred while syncing."
 FETCH_TIMEOUT = timedelta(minutes=5)
 """Longest a provider may take to fetch one link, retries included, so a hung provider can't hold the link's lock."""
+RECONNECT_PERIOD = timedelta(days=1)
+"""How long after connecting a link each sync checks whether it reconnects a revoked one. More than once, as the
+provider may not answer the first time; not for long, as each check can cost a request."""
+REVOKED_CHECK_TIMEOUT = timedelta(seconds=30)
+"""Longest to wait for a provider to say whether an older link's credentials still work, while the user connects."""
 TIMEOUT_ERROR = "The provider took too long to respond. It will be tried again at the next sync."
 MAX_ISSUE_LENGTH = 300
 """Provider-reported issues are untrusted; longer ones are cut short before being stored."""
@@ -92,6 +105,10 @@ class _Attempt:
     """Whether ``start`` is later than the last sync calls for, because that is out of reach."""
     history_incomplete: bool
     history_due: bool
+    just_connected: bool
+    """Whether the link was connected within ``RECONNECT_PERIOD``."""
+    first_data: bool
+    """Whether no sync of the link has stored anything yet."""
 
 
 class SyncService:
@@ -117,6 +134,7 @@ class SyncService:
                     user_id=user_id,
                     provider=provider_name,
                     encrypted_credentials=self._encryptor.encrypt(json.dumps(dict(credentials))),
+                    created_at=utcnow(),
                 )
                 session.add(link)
                 session.commit()
@@ -187,6 +205,143 @@ class SyncService:
                 error = UNEXPECTED_ERROR
 
             await _in_database_thread(lambda: self._finish(link_id, attempt, result, history_issues, error, secrets))
+
+        if attempt.just_connected and result is not None:
+            # Without the lock: this may wait for another link's, whose sync may in turn wait for this one's.
+            try:
+                await self._replace_revoked_link(link_id, attempt, result.issues)
+            except Exception:
+                # The sync itself is already stored.
+                logger.exception("Could not check whether link %s reconnects another", link_id)
+        return True
+
+    async def _replace_revoked_link(self, link_id: int, attempt: _Attempt, issues: list[core.FetchIssue]) -> None:
+        """If the new link reconnects one whose credentials stopped working, continue the old one instead.
+
+        Reconnecting takes a new setup token, and so makes a new link. Next to the old one, every transaction would
+        show and count twice; disconnecting the old one would delete the history the new one can't fetch. A link whose
+        credentials still work, or may, is left alone, since it can reach accounts that the new one doesn't.
+        """
+        for old_id, old_credentials in await _in_database_thread(
+            lambda: self._links_sharing_accounts(link_id, attempt)
+        ):
+            # Right after connecting, the old link's last sync may predate the revocation, so always ask then.
+            if not attempt.first_data and await self._just_synced(old_id):
+                continue
+            if not await self._is_revoked(attempt.provider_name, old_credentials):
+                continue
+            if await _in_database_thread(
+                partial(self._merge_into, old_id, old_credentials, link_id, attempt, issues), must_run=True
+            ):
+                return
+
+    async def _just_synced(self, link_id: int) -> bool:
+        """Whether the link synced within the cooldown, which shows that its credentials work without a request."""
+
+        def check() -> bool:
+            with Session(self._engine) as session:
+                link = session.get(Link, link_id)
+                return (
+                    link is not None
+                    and link.last_sync_error is None
+                    and link.last_sync_attempt_at is not None
+                    and utcnow() - link.last_sync_attempt_at < self._cooldown
+                )
+
+        async with self._link_lock(link_id):  # Links sync side by side, so its sync may still be running.
+            return await _in_database_thread(check)
+
+    def _links_sharing_accounts(self, link_id: int, attempt: _Attempt) -> list[tuple[int, str]]:
+        """The id and encrypted credentials of the user's older links to an account of this one, last synced first.
+
+        Links that hide every account in common are left out if another shows one: continuing a link shows it, so its
+        history would show next to the other's.
+        """
+        with Session(self._engine) as session:
+            if (link := _attempted_link(session, link_id, attempt)) is None:
+                return []
+            # Ids are only unique within a provider's server, so the institution and currency must match too.
+            identity = (Connection.external_id, Connection.institution_id, Account.external_id, Account.currency)
+            accounts = select(*identity).join(Account, Account.connection_id == Connection.id)
+            visible = (Connection.hidden.is_(False), Account.hidden.is_(False))
+            own = {tuple(row) for row in session.execute(accounts.where(Connection.link_id == link_id))}
+            others = session.scalars(
+                select(Link)
+                .where(
+                    Link.user_id == link.user_id,
+                    Link.provider == link.provider,
+                    tuple_(Link.created_at, Link.id) < (link.created_at, link.id),
+                )
+                .order_by(Link.last_synced_at.desc().nulls_last(), Link.created_at.desc(), Link.id.desc())
+            )
+
+            def shares(other: Link, *criteria: ColumnElement[bool]) -> bool:
+                rows = session.execute(accounts.where(Connection.link_id == other.id, *criteria))
+                return any(tuple(row) in own for row in rows)
+
+            sharing = [other for other in others if shares(other)]
+            shown = [other for other in sharing if not other.hidden and shares(other, *visible)]
+            return [(other.id, other.encrypted_credentials) for other in shown or sharing]
+
+    async def _is_revoked(self, provider_name: str, encrypted_credentials: str) -> bool:
+        """Whether the provider rejects the credentials, or they can't be decrypted. Any other failure may pass."""
+        try:
+            credentials = json.loads(self._encryptor.decrypt(encrypted_credentials))
+            now = utcnow()
+            async with asyncio.timeout(REVOKED_CHECK_TIMEOUT.total_seconds()):
+                await get_provider_class(provider_name)(credentials, self._client).fetch(now, now)
+        except (AuthenticationError, DecryptionError):
+            return True
+        except (TimeoutError, ProviderError):
+            return False
+        except Exception:
+            logger.exception("Unexpected error checking a link's credentials")
+        return False
+
+    def _merge_into(
+        self, old_id: int, old_credentials: str, link_id: int, attempt: _Attempt, issues: list[core.FetchIssue]
+    ) -> bool:
+        """Give the old link the new one's credentials and data, and delete the new one.
+
+        Does nothing and returns ``False`` if either changed meanwhile. All in one transaction and without fetching
+        anything again, since that could fail and lose what only the new link had. ``issues`` are those of the new
+        link's last sync.
+        """
+        with Session(self._engine) as session:
+            new, old = _attempted_link(session, link_id, attempt), session.get(Link, old_id)
+            if new is None or old is None or old.encrypted_credentials != old_credentials:
+                return False
+            old_connections = _connections_by_key(session, old_id)
+            old_accounts = _accounts_by_key(session, old_id)
+            try:
+                store_result(
+                    session,
+                    old,
+                    _stored_result(session, link_id, issues),
+                    attempt.now,
+                    first_seen=_first_seen(session, link_id),
+                )
+            except LinkGoneError:
+                session.rollback()
+                return False
+            _merge_hidden(session, old, new, old_connections, old_accounts, new_is_unseen=attempt.first_data)
+            new_accounts = _accounts_by_key(session, link_id)
+            for key, account in _accounts_by_key(session, old_id).items():
+                account.uncovered = key not in new_accounts or new_accounts[key].uncovered
+
+            old.encrypted_credentials = new.encrypted_credentials
+            old.last_sync_attempt_at = new.last_sync_attempt_at
+            if old.last_synced_at and old.last_synced_at < new.created_at - INITIAL_HISTORY + OVERLAP:
+                # The new link's first sync didn't reach back to this one's last, so make it due to fetch the rest.
+                old.last_sync_attempt_at = None
+            else:
+                old.last_synced_at = new.last_synced_at
+            old.last_sync_error = new.last_sync_error
+            old.sync_issues = new.sync_issues
+            old.history_incomplete = new.history_incomplete
+            old.history_retried_at = new.history_retried_at
+            session.delete(new)
+            session.commit()
             return True
 
     def _begin(self, link_id: int, min_age: timedelta) -> _Attempt | None:
@@ -216,6 +371,8 @@ class SyncService:
                 start=start,
                 clamped=clamped,
                 history_incomplete=link.history_incomplete,
+                just_connected=now - link.created_at < RECONNECT_PERIOD,
+                first_data=link.last_synced_at is None and not link.sync_issues,
                 history_due=not link.history_retried_at or now - link.history_retried_at >= MISSED_HISTORY_PERIOD,
             )
             session.commit()
@@ -267,14 +424,17 @@ class SyncService:
             session.commit()
 
     def _new_accounts(self, link_id: int, result: FetchResult) -> list[core.Account]:
-        """The fetched accounts not stored yet, such as those of a bank added to the link after connecting it."""
+        """The fetched accounts not stored yet, such as those of a bank added to the link after connecting it.
+
+        Includes stored ones that the link's credentials did not return before, since it was reconnected.
+        """
         with Session(self._engine) as session:
             stored = {
                 (connection_id, account_id)
                 for connection_id, account_id in session.execute(
                     select(Connection.external_id, Account.external_id)
                     .join(Account, Account.connection_id == Connection.id)
-                    .where(Connection.link_id == link_id)
+                    .where(Connection.link_id == link_id, Account.uncovered.is_(False))
                 )
             }
         return [account for account in result.accounts if (account.connection_id, account.id) not in stored]
@@ -445,6 +605,121 @@ def _attempted_link(session: Session, link_id: int, attempt: _Attempt) -> Link |
     ).one_or_none()
 
 
+def _connections_by_key(session: Session, link_id: int) -> dict[str, Connection]:
+    """The link's stored connections by external id."""
+    return {row.external_id: row for row in session.scalars(select(Connection).where(Connection.link_id == link_id))}
+
+
+def _accounts_by_key(session: Session, link_id: int) -> dict[tuple[str, str], Account]:
+    """The link's stored accounts by external (connection id, account id)."""
+    rows = session.execute(
+        select(Connection.external_id, Account)
+        .join(Account, Account.connection_id == Connection.id)
+        .where(Connection.link_id == link_id)
+    )
+    return {(connection_id, account.external_id): account for connection_id, account in rows}
+
+
+def _merge_hidden(
+    session: Session,
+    old: Link,
+    new: Link,
+    old_connections: dict[str, Connection],
+    old_accounts: dict[tuple[str, str], Account],
+    *,
+    new_is_unseen: bool,
+) -> None:
+    """Set what is hidden on ``old``, which now also holds everything of ``new``, so that the same accounts show.
+
+    ``old_connections`` and ``old_accounts`` are those that ``old`` had by itself. What both links have is hidden only
+    if it is on both, since one copy may be hidden as a duplicate of the other. A link or connection that is shown
+    for the other link's sake passes its hiding on to what is below it.
+
+    If the user has not seen the new link yet (``new_is_unseen``), its copies being shown is not their choice, so the
+    old connections' and accounts' own settings stay. The link itself is shown, as they just connected it.
+    """
+    new_connections, new_accounts = _connections_by_key(session, new.id), _accounts_by_key(session, new.id)
+    hidden = old.hidden and new.hidden
+    in_old = {key: row.hidden or (old.hidden and not hidden) for key, row in old_connections.items()}
+    in_new = {key: row.hidden or (new.hidden and not hidden) for key, row in new_connections.items()}
+    if new_is_unseen:
+        in_new |= {key: row.hidden for key, row in old_connections.items() if key in new_connections}
+    old.hidden = hidden
+    connections = _connections_by_key(session, old.id)
+    for key, connection in connections.items():
+        connection.hidden = in_old.get(key, True) and in_new.get(key, True)
+
+    def hidden_in(accounts: dict[tuple[str, str], Account], above: dict[str, bool]) -> dict[tuple[str, str], bool]:
+        return {key: row.hidden or (above[key[0]] and not connections[key[0]].hidden) for key, row in accounts.items()}
+
+    account_in_old, account_in_new = hidden_in(old_accounts, in_old), hidden_in(new_accounts, in_new)
+    if new_is_unseen:
+        account_in_new |= {key: row.hidden for key, row in old_accounts.items() if key in new_accounts}
+    for key, account in _accounts_by_key(session, old.id).items():
+        account.hidden = account_in_old.get(key, True) and account_in_new.get(key, True)
+
+
+def _first_seen(session: Session, link_id: int) -> dict[tuple[str, str, str], datetime]:
+    """When each of the link's transactions was first seen, by external (connection id, account id, id)."""
+    rows = session.execute(
+        select(Connection.external_id, Account.external_id, Transaction.external_id, Transaction.first_seen_at)
+        .join(Account, Account.connection_id == Connection.id)
+        .join(Transaction, Transaction.account_id == Account.id)
+        .where(Connection.link_id == link_id)
+    )
+    return {
+        (connection_id, account_id, external_id): seen_at for connection_id, account_id, external_id, seen_at in rows
+    }
+
+
+def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
+    """Everything stored for a link, as if it had just been fetched with ``issues``."""
+    transactions = session.execute(
+        select(Connection.external_id, Account.external_id, Transaction)
+        .join(Account, Account.connection_id == Connection.id)
+        .join(Transaction, Transaction.account_id == Account.id)
+        .where(Connection.link_id == link_id)
+    )
+    return FetchResult(
+        connections=[
+            core.Connection(
+                id=key, name=row.name, institution_id=row.institution_id, institution_url=row.institution_url
+            )
+            for key, row in _connections_by_key(session, link_id).items()
+        ],
+        accounts=[
+            core.Account(
+                id=account_id,
+                connection_id=connection_id,
+                name=row.name,
+                currency=row.currency,
+                balance=row.balance,
+                balance_date=row.balance_date,
+                available_balance=row.available_balance,
+                extra=row.extra,
+            )
+            for (connection_id, account_id), row in _accounts_by_key(session, link_id).items()
+        ],
+        transactions=[
+            core.Transaction(
+                id=row.external_id,
+                connection_id=connection_id,
+                account_id=account_id,
+                amount=row.amount,
+                description=row.description,
+                posted_at=row.posted_at,
+                transacted_at=row.transacted_at,
+                pending=row.pending,
+                payee=row.payee,
+                memo=row.memo,
+                extra=row.extra,
+            )
+            for connection_id, account_id, row in transactions
+        ],
+        issues=issues,
+    )
+
+
 def _lock_link(session: Session, link: Link) -> None:
     """Take the write lock with a write that changes nothing, so the link can't be disconnected before the commit.
 
@@ -461,13 +736,20 @@ def _lock_link(session: Session, link: Link) -> None:
         raise LinkGoneError
 
 
-def store_result(session: Session, link: Link, result: FetchResult, now: datetime) -> None:
+def store_result(
+    session: Session,
+    link: Link,
+    result: FetchResult,
+    now: datetime,
+    first_seen: Mapping[tuple[str, str, str], datetime] | None = None,
+) -> None:
+    """``first_seen`` is for transactions first seen before ``now``, by external (connection id, account id, id)."""
     # Before the first write, which locks SQLite for every other writer until the commit.
-    changes = _transaction_changes(session, link, result, now)
+    changes = _transaction_changes(session, link, result, now, first_seen or {})
     _lock_link(session, link)
     connections = _upsert_connections(session, link, result.connections)
     accounts = _upsert_accounts(session, link, connections, result.accounts)
-    seen = _upsert_transactions(session, accounts, changes, now)
+    seen = _upsert_transactions(session, accounts, changes)
 
     # A reported problem may mean the transaction lists it covers are incomplete: an
     # account's, every account of a connection, or, when it names neither, every account.
@@ -523,6 +805,7 @@ def _upsert_accounts(
         row.available_balance = account.available_balance
         row.balance_date = account.balance_date
         row.extra = dict(account.extra)
+        row.uncovered = False
         session.add(row)
         rows[(account.connection_id, account.id)] = row
     session.flush()
@@ -536,12 +819,18 @@ class _TransactionChanges:
     seen: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     """The external ids fetched."""
     added: dict[tuple[str, str], list[dict[str, Any]]] = field(default_factory=dict)
-    """Column values of new rows, all but the account's row id and when they were first seen."""
+    """Column values of new rows, all but the account's row id."""
     updated: list[dict[str, Any]] = field(default_factory=list)
     """Row ids and column values of rows that changed."""
 
 
-def _transaction_changes(session: Session, link: Link, result: FetchResult, now: datetime) -> _TransactionChanges:
+def _transaction_changes(
+    session: Session,
+    link: Link,
+    result: FetchResult,
+    now: datetime,
+    first_seen: Mapping[tuple[str, str, str], datetime],
+) -> _TransactionChanges:
     """Compares the fetched transactions with the stored ones, without writing anything."""
     fetched: dict[tuple[str, str], dict[str, core.Transaction]] = {
         (account.connection_id, account.id): {} for account in result.accounts
@@ -577,9 +866,10 @@ def _transaction_changes(session: Session, link: Link, result: FetchResult, now:
                 if any(getattr(row, column) != value for column, value in values.items()):
                     changes.updated.append({"id": row.id, **values})
         changes.added[key] = [
-            {"external_id": external_id, **_transaction_values(transaction, now)}
+            {"external_id": external_id, "first_seen_at": seen_at, **_transaction_values(transaction, seen_at)}
             for external_id, transaction in transactions.items()
             if external_id not in stored
+            for seen_at in [first_seen.get((*key, external_id), now)]
         ]
     return changes
 
@@ -600,16 +890,12 @@ def _transaction_values(transaction: core.Transaction, first_seen_at: datetime) 
 
 
 def _upsert_transactions(
-    session: Session, accounts: dict[tuple[str, str], Account], changes: _TransactionChanges, now: datetime
+    session: Session, accounts: dict[tuple[str, str], Account], changes: _TransactionChanges
 ) -> dict[int, set[str]]:
     """Returns the external ids fetched, keyed by account row id."""
     # Bulk statements: writing this many rows through ORM objects would hold the write lock several times longer.
     # In batches, to keep memory use and pauses of the event loop down.
-    added = [
-        {"account_id": accounts[key].id, "first_seen_at": now, **values}
-        for key, rows in changes.added.items()
-        for values in rows
-    ]
+    added = [{"account_id": accounts[key].id, **values} for key, rows in changes.added.items() for values in rows]
     for start in range(0, len(added), WRITE_BATCH):
         session.execute(insert(Transaction), added[start : start + WRITE_BATCH])
     for start in range(0, len(changes.updated), WRITE_BATCH):

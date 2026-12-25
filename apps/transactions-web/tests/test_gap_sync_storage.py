@@ -161,12 +161,13 @@ async def test_an_unexpected_crash_syncing_one_link_is_logged_and_the_others_sti
         return await original(self, link_id, min_age=min_age)
 
     monkeypatch.setattr(SyncService, "sync_link", crash_first)
-    frozen_now.value = NOW + timedelta(hours=1)  # past the cooldown
+    frozen_now.value = NOW + timedelta(days=1)  # past the cooldown and the check for reconnected links
+    fake_provider.fetch_starts.clear()
 
     with caplog.at_level(logging.ERROR, logger=sync_module.__name__):
         assert await sync_service.sync_user(user_id) is True
 
-    assert len(fake_provider.fetch_starts) == 3  # two connects, then only the second link
+    assert len(fake_provider.fetch_starts) == 1  # only the second link
     assert any(f"Could not save sync of link {first}" in r.getMessage() for r in caplog.records)
     assert not any(f"link {second}" in r.getMessage() for r in caplog.records)
 
