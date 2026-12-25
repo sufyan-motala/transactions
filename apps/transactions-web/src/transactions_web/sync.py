@@ -60,8 +60,7 @@ FETCH_TIMEOUT = timedelta(minutes=5)
 """Longest a provider may take to fetch one link, retries included, so a hung provider can't hold the link's lock."""
 RECONNECT_PERIOD = timedelta(days=1)
 """How long after connecting a link each sync checks whether it reconnects a revoked one. More than once, as the
-provider may not answer the first time; not for long, as each check costs a request, and what the link stored by then
-can be fetched again."""
+provider may not answer the first time; not for long, as each check can cost a request."""
 REVOKED_CHECK_TIMEOUT = timedelta(seconds=30)
 """Longest to wait for a provider to say whether an older link's credentials still work, while the user connects."""
 TIMEOUT_ERROR = "The provider took too long to respond. It will be tried again at the next sync."
@@ -108,6 +107,8 @@ class _Attempt:
     history_due: bool
     just_connected: bool
     """Whether the link was connected within ``RECONNECT_PERIOD``."""
+    first_data: bool
+    """Whether no sync of the link has stored anything yet."""
 
 
 class SyncService:
@@ -206,15 +207,15 @@ class SyncService:
             await _in_database_thread(lambda: self._finish(link_id, attempt, result, history_issues, error, secrets))
 
         if attempt.just_connected and result is not None:
-            # Without the lock: this syncs another link, and deletes this one if it was a reconnection.
+            # Without the lock: this may wait for another link's, whose sync may in turn wait for this one's.
             try:
-                await self._replace_revoked_link(link_id, attempt)
+                await self._replace_revoked_link(link_id, attempt, result.issues)
             except Exception:
                 # The sync itself is already stored.
                 logger.exception("Could not check whether link %s reconnects another", link_id)
         return True
 
-    async def _replace_revoked_link(self, link_id: int, attempt: _Attempt) -> None:
+    async def _replace_revoked_link(self, link_id: int, attempt: _Attempt, issues: list[core.FetchIssue]) -> None:
         """If the new link reconnects one whose credentials stopped working, continue the old one instead.
 
         Reconnecting takes a new setup token, and so makes a new link. Next to the old one, every transaction would
@@ -224,11 +225,31 @@ class SyncService:
         for old_id, old_credentials in await _in_database_thread(
             lambda: self._links_sharing_accounts(link_id, attempt)
         ):
+            # Right after connecting, the old link's last sync may predate the revocation, so always ask then.
+            if not attempt.first_data and await self._just_synced(old_id):
+                continue
             if not await self._is_revoked(attempt.provider_name, old_credentials):
                 continue
-            if await _in_database_thread(partial(self._move_credentials, link_id, attempt, old_id, old_credentials)):
-                await self.sync_link(old_id)
+            if await _in_database_thread(
+                partial(self._merge_into, old_id, old_credentials, link_id, attempt, issues), must_run=True
+            ):
                 return
+
+    async def _just_synced(self, link_id: int) -> bool:
+        """Whether the link synced within the cooldown, which shows that its credentials work without a request."""
+
+        def check() -> bool:
+            with Session(self._engine) as session:
+                link = session.get(Link, link_id)
+                return (
+                    link is not None
+                    and link.last_sync_error is None
+                    and link.last_sync_attempt_at is not None
+                    and utcnow() - link.last_sync_attempt_at < self._cooldown
+                )
+
+        async with self._link_lock(link_id):  # Links sync side by side, so its sync may still be running.
+            return await _in_database_thread(check)
 
     def _links_sharing_accounts(self, link_id: int, attempt: _Attempt) -> list[tuple[int, str]]:
         """The id and encrypted credentials of the user's older links to an account of this one, oldest first."""
@@ -269,38 +290,53 @@ class SyncService:
             logger.exception("Unexpected error checking a link's credentials")
         return False
 
-    def _move_credentials(self, link_id: int, attempt: _Attempt, old_id: int, old_credentials: str) -> bool:
-        """Give the old link the new one's credentials and delete the new one, unless either changed meanwhile.
+    def _merge_into(
+        self, old_id: int, old_credentials: str, link_id: int, attempt: _Attempt, issues: list[core.FetchIssue]
+    ) -> bool:
+        """Give the old link the new one's credentials and data, and delete the new one.
 
-        The old link's next sync then fetches everything the new one had, however many attempts it takes.
+        Does nothing and returns ``False`` if either changed meanwhile. All in one transaction and without fetching
+        anything again, since that could fail and lose what only the new link had. ``issues`` are those of the new
+        link's last sync.
         """
         with Session(self._engine) as session:
             new, old = _attempted_link(session, link_id, attempt), session.get(Link, old_id)
-            if new is None or old is None:
+            if new is None or old is None or old.encrypted_credentials != old_credentials:
                 return False
-            # The old link may have synced since without some account, so its own last sync can be too recent.
-            covered = new.created_at - INITIAL_HISTORY + OVERLAP
-            synced_at = min(old.last_synced_at or covered, covered)
-            deleted = session.scalars(
-                delete(Link)
-                .where(Link.id == link_id, Link.encrypted_credentials == attempt.encrypted_credentials)
-                .returning(Link.id)
-            ).all()
-            moved = session.scalars(
-                update(Link)
-                .where(Link.id == old_id, Link.encrypted_credentials == old_credentials)
-                # Shown again if it was hidden, as a new link would be: the user just connected it.
-                .values(
-                    encrypted_credentials=attempt.encrypted_credentials,
-                    last_synced_at=synced_at,
-                    last_sync_error=None,
-                    hidden=False,
-                )
-                .returning(Link.id)
-            ).all()
-            if not deleted or not moved:
+            old_accounts = _accounts_by_key(session, old_id).keys()
+            old_connections = _connections_by_key(session, old_id).keys()
+            try:
+                store_result(session, old, _stored_result(session, link_id, issues), attempt.now)
+            except LinkGoneError:
                 session.rollback()
                 return False
+
+            # What both links have keeps the old link's setting: the new one's copy may be hidden as a duplicate.
+            hidden_by_link = new.hidden and not old.hidden
+            new_connections = _connections_by_key(session, link_id)
+            for key, connection in _connections_by_key(session, old_id).items():
+                if key not in old_connections:
+                    connection.hidden = new_connections[key].hidden or hidden_by_link
+            new_accounts = _accounts_by_key(session, link_id)
+            for key, account in _accounts_by_key(session, old_id).items():
+                if key not in old_accounts:
+                    hidden_above = key[0] in old_connections and (new_connections[key[0]].hidden or hidden_by_link)
+                    account.hidden = new_accounts[key].hidden or hidden_above
+            # Shown again if only the old link was hidden: the user just connected it.
+            old.hidden = old.hidden and new.hidden
+
+            old.encrypted_credentials = new.encrypted_credentials
+            old.last_sync_attempt_at = new.last_sync_attempt_at
+            if old.last_synced_at and old.last_synced_at < new.created_at - INITIAL_HISTORY + OVERLAP:
+                # The new link's first sync didn't reach back to this one's last, so make it due to fetch the rest.
+                old.last_sync_attempt_at = None
+            else:
+                old.last_synced_at = new.last_synced_at
+            old.last_sync_error = new.last_sync_error
+            old.sync_issues = new.sync_issues
+            old.history_incomplete = new.history_incomplete
+            old.history_retried_at = new.history_retried_at
+            session.delete(new)
             session.commit()
             return True
 
@@ -332,6 +368,7 @@ class SyncService:
                 clamped=clamped,
                 history_incomplete=link.history_incomplete,
                 just_connected=now - link.created_at < RECONNECT_PERIOD,
+                first_data=link.last_synced_at is None and not link.sync_issues,
                 history_due=not link.history_retried_at or now - link.history_retried_at >= MISSED_HISTORY_PERIOD,
             )
             session.commit()
@@ -559,6 +596,69 @@ def _attempted_link(session: Session, link_id: int, attempt: _Attempt) -> Link |
     return session.scalars(
         select(Link).where(Link.id == link_id, Link.encrypted_credentials == attempt.encrypted_credentials)
     ).one_or_none()
+
+
+def _connections_by_key(session: Session, link_id: int) -> dict[str, Connection]:
+    """The link's stored connections by external id."""
+    return {row.external_id: row for row in session.scalars(select(Connection).where(Connection.link_id == link_id))}
+
+
+def _accounts_by_key(session: Session, link_id: int) -> dict[tuple[str, str], Account]:
+    """The link's stored accounts by external (connection id, account id)."""
+    rows = session.execute(
+        select(Connection.external_id, Account)
+        .join(Account, Account.connection_id == Connection.id)
+        .where(Connection.link_id == link_id)
+    )
+    return {(connection_id, account.external_id): account for connection_id, account in rows}
+
+
+def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
+    """Everything stored for a link, as if it had just been fetched with ``issues``."""
+    transactions = session.execute(
+        select(Connection.external_id, Account.external_id, Transaction)
+        .join(Account, Account.connection_id == Connection.id)
+        .join(Transaction, Transaction.account_id == Account.id)
+        .where(Connection.link_id == link_id)
+    )
+    return FetchResult(
+        connections=[
+            core.Connection(
+                id=key, name=row.name, institution_id=row.institution_id, institution_url=row.institution_url
+            )
+            for key, row in _connections_by_key(session, link_id).items()
+        ],
+        accounts=[
+            core.Account(
+                id=account_id,
+                connection_id=connection_id,
+                name=row.name,
+                currency=row.currency,
+                balance=row.balance,
+                balance_date=row.balance_date,
+                available_balance=row.available_balance,
+                extra=row.extra,
+            )
+            for (connection_id, account_id), row in _accounts_by_key(session, link_id).items()
+        ],
+        transactions=[
+            core.Transaction(
+                id=row.external_id,
+                connection_id=connection_id,
+                account_id=account_id,
+                amount=row.amount,
+                description=row.description,
+                posted_at=row.posted_at,
+                transacted_at=row.transacted_at,
+                pending=row.pending,
+                payee=row.payee,
+                memo=row.memo,
+                extra=row.extra,
+            )
+            for connection_id, account_id, row in transactions
+        ],
+        issues=issues,
+    )
 
 
 def _lock_link(session: Session, link: Link) -> None:

@@ -11,12 +11,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from transactions_core import AuthenticationError, FetchResult, ProviderUnavailableError
+from transactions_core import AuthenticationError, FetchIssue, FetchResult, ProviderUnavailableError
 from transactions_core.providers.registry import PROVIDERS
 from transactions_core.security import Encryptor
 from transactions_web import queries
 from transactions_web import sync as sync_module
-from transactions_web.models import Account, Link, Transaction, User
+from transactions_web.models import Account, Connection, Link, Transaction, User
 
 pytestmark = pytest.mark.anyio
 
@@ -204,22 +204,163 @@ async def test_two_reconnections_at_once_keep_both_tokens(sync_service, engine, 
     assert sorted(_tokens(engine, sync_service)) == ['{"token": "second"}', '{"token": "third"}']
 
 
-async def test_a_failed_sync_after_reconnecting_keeps_the_history(sync_service, engine, user_id, bank, monkeypatch):
+def _with_second_account(result: FetchResult, *transactions) -> FetchResult:
+    """``result`` plus ACT-2, holding ``transactions``."""
+    return replace(
+        result,
+        accounts=[*result.accounts, replace(result.accounts[0], id="ACT-2")],
+        transactions=[*result.transactions, *(replace(t, account_id="ACT-2") for t in transactions)],
+    )
+
+
+@pytest.mark.parametrize("answer", ["down", "con.auth"])
+async def test_a_failed_sync_after_reconnecting_loses_nothing(
+    sync_service, engine, user_id, bank, frozen_now, make_transaction, answer
+):
     await sync_service.connect(user_id, "fake", "first")
     bank.failures["first"] = REVOKED
-    move = sync_service._move_credentials
+    both = _with_second_account(bank.result, make_transaction("ONLY-SECOND", NOW - timedelta(days=60)))
+    bank.fetched.clear()
+    bank.results["second"] = both
+    # From the second request with the new token on, the bank gives nothing.
+    original = bank.fetch
 
-    def move_then_fail(*args):
-        bank.failures["second"] = ProviderUnavailableError("Down.")
-        return move(*args)
+    async def fetch_once(self, start, end=None):
+        if bank.fetched.count("second") == 1 and self.credentials["token"] == "second":
+            if answer == "down":
+                bank.failures["second"] = ProviderUnavailableError("Down.")
+            else:
+                issue = FetchIssue("con.auth", "Sign in again.", connection_id="CON-1")
+                bank.results["second"] = replace(both, accounts=[], transactions=[], issues=[issue])
+        return await original(self, start, end)
 
-    monkeypatch.setattr(sync_service, "_move_credentials", move_then_fail)
+    bank.fetch = fetch_once
+    await sync_service.connect(user_id, "fake", "second")
+    assert _tokens(engine, sync_service) == ['{"token": "second"}']
+    assert _transactions(engine) == ["NEW", "OLD", "ONLY-SECOND"]
+
+    frozen_now.value = NOW + timedelta(hours=6)
+    await sync_service.sync_user(user_id)
+
+    assert bank.fetched.count("second") >= 2
+    assert _transactions(engine) == ["NEW", "OLD", "ONLY-SECOND"]
+    with Session(engine) as session:
+        link = session.scalars(select(Link)).one()
+        assert (link.last_sync_error, link.sync_issues) == (
+            ("Down.", []) if answer == "down" else (None, ["Sign in again."])
+        )
+
+
+async def test_an_error_while_merging_leaves_both_links(sync_service, engine, user_id, bank, monkeypatch):
+    await sync_service.connect(user_id, "fake", "first")
+    bank.failures["first"] = REVOKED
+
+    def fail(*args):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(sync_module, "_stored_result", fail)
+    await sync_service.connect(user_id, "fake", "second")
+
+    assert _tokens(engine, sync_service) == ['{"token": "first"}', '{"token": "second"}']
+    assert _transactions(engine) == ["NEW", "NEW", "OLD", "OLD"]
+
+
+async def test_a_pending_transaction_that_posted_meanwhile_is_replaced(
+    sync_service, engine, user_id, bank, make_transaction
+):
+    pending = replace(make_transaction("PENDING", NOW), pending=True)
+    bank.results["first"] = replace(bank.result, transactions=[pending])
+    await sync_service.connect(user_id, "fake", "first")
+    assert _transactions(engine) == ["PENDING"]
+    bank.failures["first"] = REVOKED
+
     await sync_service.connect(user_id, "fake", "second")
 
     assert _transactions(engine) == ["NEW", "OLD"]
+
+
+async def test_history_older_than_the_new_link_reaches_is_fetched_soon(
+    sync_service, engine, user_id, bank, frozen_now, make_transaction
+):
+    await sync_service.connect(user_id, "fake", "first")
+    bank.failures["first"] = REVOKED
+    frozen_now.value = NOW + timedelta(days=120)
+    gap = make_transaction("GAP", NOW + timedelta(days=5))
+    bank.result = replace(bank.result, transactions=[*bank.result.transactions, gap])
+
+    await sync_service.connect(user_id, "fake", "second")
+    await sync_service.sync_due(timedelta(hours=6))
+
+    assert _transactions(engine) == ["GAP", "NEW", "OLD"]
+
+
+@pytest.mark.parametrize("hide", ["account", "connection", "link"])
+async def test_a_late_reconnection_keeps_what_was_hidden_on_the_new_link(
+    sync_service, engine, user_id, bank, frozen_now, make_transaction, hide
+):
+    await sync_service.connect(user_id, "fake", "first")
+    bank.failures["first"] = ProviderUnavailableError("Down.")
+    bank.results["second"] = _with_second_account(bank.result, make_transaction("ONLY-SECOND", NOW))
+    await sync_service.connect(user_id, "fake", "second")
+    with Session(engine) as session:
+        account = session.scalars(select(Account).where(Account.external_id == "ACT-2")).one()
+        connection = session.get_one(Connection, account.connection_id)
+        row = {"account": account, "connection": connection, "link": session.get_one(Link, connection.link_id)}[hide]
+        row.hidden = True
+        session.commit()
+    bank.failures["first"] = REVOKED
+    frozen_now.value = NOW + timedelta(hours=6)
+
+    await sync_service.sync_user(user_id)
+
     assert _tokens(engine, sync_service) == ['{"token": "second"}']
     with Session(engine) as session:
-        assert session.scalars(select(Link.last_sync_error)).one() == "Down."
+        # ACT-1 was still visible through the old link.
+        assert {row.external_id: row.hidden for row in session.scalars(select(Account))} == {
+            "ACT-1": False,
+            "ACT-2": True,
+        }
+        assert session.scalars(select(Connection.hidden)).all() == [False]
+        assert session.scalars(select(Link.hidden)).all() == [False]
+
+
+async def test_a_late_reconnection_keeps_a_hidden_bank_that_only_the_new_link_has(
+    sync_service, engine, user_id, bank, frozen_now
+):
+    await sync_service.connect(user_id, "fake", "first")
+    bank.failures["first"] = ProviderUnavailableError("Down.")
+    bank.results["second"] = replace(
+        bank.result,
+        connections=[*bank.result.connections, replace(bank.result.connections[0], id="CON-2")],
+        accounts=[*bank.result.accounts, replace(bank.result.accounts[0], connection_id="CON-2")],
+    )
+    await sync_service.connect(user_id, "fake", "second")
+    with Session(engine) as session:
+        session.scalars(select(Connection).where(Connection.external_id == "CON-2")).one().hidden = True
+        session.commit()
+    bank.failures["first"] = REVOKED
+    frozen_now.value = NOW + timedelta(hours=6)
+
+    await sync_service.sync_user(user_id)
+
+    with Session(engine) as session:
+        assert {row.external_id: row.hidden for row in session.scalars(select(Connection))} == {
+            "CON-1": False,
+            "CON-2": True,
+        }
+
+
+async def test_checking_a_healthy_link_does_not_double_its_requests(sync_service, user_id, bank, frozen_now):
+    sync_service._cooldown = timedelta(hours=1)
+    await sync_service.connect(user_id, "fake", "first")
+    await sync_service.connect(user_id, "fake", "second")
+    bank.fetched.clear()
+
+    for hour in range(1, 24):
+        frozen_now.value = NOW + timedelta(hours=hour)
+        await sync_service.sync_user(user_id)
+
+    assert (bank.fetched.count("first"), bank.fetched.count("second")) == (23, 23)
 
 
 async def test_a_reconnection_whose_first_sync_failed_is_recognised_later(sync_service, engine, user_id, bank):
@@ -279,10 +420,7 @@ async def test_a_failing_check_does_not_fail_the_connection(sync_service, engine
     assert "Could not check whether link" in caplog.text
 
 
-@pytest.mark.parametrize("followup_fails", [False, True])
-async def test_history_the_old_link_missed_is_kept(
-    sync_service, engine, user_id, bank, frozen_now, make_transaction, monkeypatch, followup_fails
-):
+async def test_history_the_old_link_missed_is_kept(sync_service, engine, user_id, bank, frozen_now, make_transaction):
     # ACT-2 silently dropped out of the old link's later syncs, which still succeeded.
     both = replace(bank.result, accounts=[*bank.result.accounts, replace(bank.result.accounts[0], id="ACT-2")])
     missed = replace(make_transaction("MISSED", NOW + timedelta(days=10)), account_id="ACT-2")
@@ -293,20 +431,8 @@ async def test_history_the_old_link_missed_is_kept(
     await sync_service.sync_user(user_id)
     bank.failures["first"] = REVOKED
     bank.results["second"] = replace(both, transactions=[*both.transactions, missed])
-    if followup_fails:
-        move = sync_service._move_credentials
-
-        def move_then_fail(*args):
-            bank.failures["second"] = ProviderUnavailableError("Down.")
-            return move(*args)
-
-        monkeypatch.setattr(sync_service, "_move_credentials", move_then_fail)
 
     await sync_service.connect(user_id, "fake", "second")
-    if followup_fails:
-        del bank.failures["second"]
-        frozen_now.value += timedelta(hours=6)
-        await sync_service.sync_user(user_id)
 
     assert _transactions(engine) == ["MISSED", "NEW", "OLD"]
 
