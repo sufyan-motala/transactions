@@ -621,8 +621,8 @@ async def test_failure_midway_through_storing_rolls_everything_back(
 
     real = sync_module._upsert_transactions
 
-    def write_then_fail(session, accounts, fetched, now):
-        real(session, accounts, fetched, now)  # Accounts, connections and transactions are all written...
+    def write_then_fail(session, accounts, fetched):
+        real(session, accounts, fetched)  # Accounts, connections and transactions are all written...
         session.flush()
         raise RuntimeError("disk full")  # ...and then the write dies.
 
@@ -671,8 +671,8 @@ async def test_an_interrupted_sync_leaves_previous_data_intact(
 
     real = sync_module._upsert_transactions
 
-    def write_then_interrupt(session, accounts, fetched, now):
-        real(session, accounts, fetched, now)
+    def write_then_interrupt(session, accounts, fetched):
+        real(session, accounts, fetched)
         session.flush()
         raise Interrupted
 

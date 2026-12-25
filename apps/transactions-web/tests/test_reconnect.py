@@ -350,6 +350,121 @@ async def test_a_late_reconnection_keeps_a_hidden_bank_that_only_the_new_link_ha
         }
 
 
+def _shown(engine, user_id) -> list[str]:
+    """The external ids of the transactions on the dashboard."""
+    with Session(engine) as session:
+        page = queries.transaction_page(session, session.get_one(User, user_id))
+        return sorted(row.transaction.external_id for row in page.rows)
+
+
+def _hide(engine, level: str, link_index: int) -> None:
+    """Hide ACT-1 of the first or second link, or the connection or link above it."""
+    with Session(engine) as session:
+        link = session.scalars(select(Link).order_by(Link.id)).all()[link_index]
+        connection = session.scalars(select(Connection).where(Connection.link_id == link.id)).one()
+        account = session.scalars(
+            select(Account).where(Account.connection_id == connection.id, Account.external_id == "ACT-1")
+        ).one()
+        {"account": account, "connection": connection, "link": link}[level].hidden = True
+        session.commit()
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_accounts_only_a_hidden_old_link_has_stay_hidden(
+    sync_service, engine, user_id, bank, frozen_now, make_transaction, late
+):
+    bank.results["first"] = _with_second_account(bank.result, make_transaction("ONLY-FIRST", NOW))
+    await sync_service.connect(user_id, "fake", "first")
+    _hide(engine, "link", 0)
+    bank.failures["first"] = ProviderUnavailableError("Down.") if late else REVOKED
+    await sync_service.connect(user_id, "fake", "second")
+    if late:
+        bank.failures["first"] = REVOKED
+        frozen_now.value = NOW + timedelta(hours=6)
+        await sync_service.sync_user(user_id)
+
+    assert _tokens(engine, sync_service) == ['{"token": "second"}']
+    assert _transactions(engine) == ["NEW", "OLD", "ONLY-FIRST"]
+    assert _shown(engine, user_id) == ["NEW", "OLD"]
+
+
+async def test_reconnecting_keeps_a_hidden_bank_hidden(sync_service, engine, user_id, bank, make_transaction):
+    await sync_service.connect(user_id, "fake", "first")
+    _hide(engine, "connection", 0)
+    bank.failures["first"] = REVOKED
+    bank.results["second"] = _with_second_account(bank.result, make_transaction("ONLY-SECOND", NOW))
+
+    await sync_service.connect(user_id, "fake", "second")
+
+    assert _tokens(engine, sync_service) == ['{"token": "second"}']
+    assert _shown(engine, user_id) == []
+
+
+@pytest.mark.parametrize("hide", ["account", "connection", "link"])
+async def test_a_late_reconnection_still_shows_an_account_whose_old_copy_was_hidden(
+    sync_service, engine, user_id, bank, frozen_now, make_transaction, hide
+):
+    bank.results["first"] = _with_second_account(bank.result, make_transaction("ONLY-FIRST", NOW))
+    await sync_service.connect(user_id, "fake", "first")
+    bank.failures["first"] = ProviderUnavailableError("Down.")
+    await sync_service.connect(user_id, "fake", "second")
+    _hide(engine, hide, 0)
+    before = _shown(engine, user_id)
+    bank.failures["first"] = REVOKED
+    frozen_now.value = NOW + timedelta(hours=6)
+
+    await sync_service.sync_user(user_id)
+
+    assert _tokens(engine, sync_service) == ['{"token": "second"}']
+    assert _shown(engine, user_id) == before == (["NEW", "OLD", "ONLY-FIRST"] if hide == "account" else ["NEW", "OLD"])
+
+
+@pytest.mark.parametrize("hide", ["account", "connection", "link"])
+async def test_a_late_reconnection_keeps_an_account_hidden_on_both_links_hidden(
+    sync_service, engine, user_id, bank, frozen_now, hide
+):
+    await sync_service.connect(user_id, "fake", "first")
+    bank.failures["first"] = ProviderUnavailableError("Down.")
+    await sync_service.connect(user_id, "fake", "second")
+    _hide(engine, hide, 0)
+    _hide(engine, "account", 1)
+    bank.failures["first"] = REVOKED
+    frozen_now.value = NOW + timedelta(hours=6)
+
+    await sync_service.sync_user(user_id)
+
+    assert _tokens(engine, sync_service) == ['{"token": "second"}']
+    assert _shown(engine, user_id) == []
+
+
+async def test_a_late_reconnection_keeps_when_an_undated_transaction_was_first_seen(
+    sync_service, engine, user_id, bank, frozen_now, make_transaction
+):
+    await sync_service.connect(user_id, "fake", "first")
+    bank.failures["first"] = ProviderUnavailableError("Down.")
+    undated = make_transaction("UNDATED", None)
+    # Unlike the bank fixture's filter, providers return undated transactions whatever the window.
+    original = bank.fetch
+
+    async def fetch(self, start, end=None):
+        result = await original(self, start, end)
+        if self.credentials["token"] == "second":
+            return replace(result, transactions=[*result.transactions, undated])
+        return result
+
+    bank.fetch = fetch
+    await sync_service.connect(user_id, "fake", "second")
+    bank.failures["first"] = REVOKED
+    frozen_now.value = NOW + timedelta(hours=19)
+
+    await sync_service.sync_user(user_id)
+
+    assert _tokens(engine, sync_service) == ['{"token": "second"}']
+    with Session(engine) as session:
+        row = session.scalars(select(Transaction).where(Transaction.external_id == "UNDATED")).one()
+        assert (row.first_seen_at, row.occurred_at) == (NOW, NOW)
+
+
 async def test_checking_a_healthy_link_does_not_double_its_requests(sync_service, user_id, bank, frozen_now):
     sync_service._cooldown = timedelta(hours=1)
     await sync_service.connect(user_id, "fake", "first")

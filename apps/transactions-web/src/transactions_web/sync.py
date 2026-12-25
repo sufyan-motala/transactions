@@ -9,7 +9,7 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -303,27 +303,20 @@ class SyncService:
             new, old = _attempted_link(session, link_id, attempt), session.get(Link, old_id)
             if new is None or old is None or old.encrypted_credentials != old_credentials:
                 return False
-            old_accounts = _accounts_by_key(session, old_id).keys()
-            old_connections = _connections_by_key(session, old_id).keys()
+            old_connections = _connections_by_key(session, old_id)
+            old_accounts = _accounts_by_key(session, old_id)
             try:
-                store_result(session, old, _stored_result(session, link_id, issues), attempt.now)
+                store_result(
+                    session,
+                    old,
+                    _stored_result(session, link_id, issues),
+                    attempt.now,
+                    first_seen=_first_seen(session, link_id),
+                )
             except LinkGoneError:
                 session.rollback()
                 return False
-
-            # What both links have keeps the old link's setting: the new one's copy may be hidden as a duplicate.
-            hidden_by_link = new.hidden and not old.hidden
-            new_connections = _connections_by_key(session, link_id)
-            for key, connection in _connections_by_key(session, old_id).items():
-                if key not in old_connections:
-                    connection.hidden = new_connections[key].hidden or hidden_by_link
-            new_accounts = _accounts_by_key(session, link_id)
-            for key, account in _accounts_by_key(session, old_id).items():
-                if key not in old_accounts:
-                    hidden_above = key[0] in old_connections and (new_connections[key[0]].hidden or hidden_by_link)
-                    account.hidden = new_accounts[key].hidden or hidden_above
-            # Shown again if only the old link was hidden: the user just connected it.
-            old.hidden = old.hidden and new.hidden
+            _merge_hidden(session, old, new, old_connections, old_accounts, new_is_unseen=attempt.first_data)
 
             old.encrypted_credentials = new.encrypted_credentials
             old.last_sync_attempt_at = new.last_sync_attempt_at
@@ -613,6 +606,58 @@ def _accounts_by_key(session: Session, link_id: int) -> dict[tuple[str, str], Ac
     return {(connection_id, account.external_id): account for connection_id, account in rows}
 
 
+def _merge_hidden(
+    session: Session,
+    old: Link,
+    new: Link,
+    old_connections: dict[str, Connection],
+    old_accounts: dict[tuple[str, str], Account],
+    *,
+    new_is_unseen: bool,
+) -> None:
+    """Set what is hidden on ``old``, which now also holds everything of ``new``, so that the same accounts show.
+
+    ``old_connections`` and ``old_accounts`` are those that ``old`` had by itself. What both links have is hidden only
+    if it is on both, since one copy may be hidden as a duplicate of the other. A link or connection that is shown
+    for the other link's sake passes its hiding on to what is below it.
+
+    If the user has not seen the new link yet (``new_is_unseen``), its copies being shown is not their choice, so the
+    old connections' and accounts' own settings stay. The link itself is shown, as they just connected it.
+    """
+    new_connections, new_accounts = _connections_by_key(session, new.id), _accounts_by_key(session, new.id)
+    hidden = old.hidden and new.hidden
+    in_old = {key: row.hidden or (old.hidden and not hidden) for key, row in old_connections.items()}
+    in_new = {key: row.hidden or (new.hidden and not hidden) for key, row in new_connections.items()}
+    if new_is_unseen:
+        in_new |= {key: row.hidden for key, row in old_connections.items() if key in new_connections}
+    old.hidden = hidden
+    connections = _connections_by_key(session, old.id)
+    for key, connection in connections.items():
+        connection.hidden = in_old.get(key, True) and in_new.get(key, True)
+
+    def hidden_in(accounts: dict[tuple[str, str], Account], above: dict[str, bool]) -> dict[tuple[str, str], bool]:
+        return {key: row.hidden or (above[key[0]] and not connections[key[0]].hidden) for key, row in accounts.items()}
+
+    account_in_old, account_in_new = hidden_in(old_accounts, in_old), hidden_in(new_accounts, in_new)
+    if new_is_unseen:
+        account_in_new |= {key: row.hidden for key, row in old_accounts.items() if key in new_accounts}
+    for key, account in _accounts_by_key(session, old.id).items():
+        account.hidden = account_in_old.get(key, True) and account_in_new.get(key, True)
+
+
+def _first_seen(session: Session, link_id: int) -> dict[tuple[str, str, str], datetime]:
+    """When each of the link's transactions was first seen, by external (connection id, account id, id)."""
+    rows = session.execute(
+        select(Connection.external_id, Account.external_id, Transaction.external_id, Transaction.first_seen_at)
+        .join(Account, Account.connection_id == Connection.id)
+        .join(Transaction, Transaction.account_id == Account.id)
+        .where(Connection.link_id == link_id)
+    )
+    return {
+        (connection_id, account_id, external_id): seen_at for connection_id, account_id, external_id, seen_at in rows
+    }
+
+
 def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
     """Everything stored for a link, as if it had just been fetched with ``issues``."""
     transactions = session.execute(
@@ -677,13 +722,20 @@ def _lock_link(session: Session, link: Link) -> None:
         raise LinkGoneError
 
 
-def store_result(session: Session, link: Link, result: FetchResult, now: datetime) -> None:
+def store_result(
+    session: Session,
+    link: Link,
+    result: FetchResult,
+    now: datetime,
+    first_seen: Mapping[tuple[str, str, str], datetime] | None = None,
+) -> None:
+    """``first_seen`` is for transactions first seen before ``now``, by external (connection id, account id, id)."""
     # Before the first write, which locks SQLite for every other writer until the commit.
-    changes = _transaction_changes(session, link, result, now)
+    changes = _transaction_changes(session, link, result, now, first_seen or {})
     _lock_link(session, link)
     connections = _upsert_connections(session, link, result.connections)
     accounts = _upsert_accounts(session, link, connections, result.accounts)
-    seen = _upsert_transactions(session, accounts, changes, now)
+    seen = _upsert_transactions(session, accounts, changes)
 
     # A reported problem may mean the transaction lists it covers are incomplete: an
     # account's, every account of a connection, or, when it names neither, every account.
@@ -752,12 +804,18 @@ class _TransactionChanges:
     seen: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     """The external ids fetched."""
     added: dict[tuple[str, str], list[dict[str, Any]]] = field(default_factory=dict)
-    """Column values of new rows, all but the account's row id and when they were first seen."""
+    """Column values of new rows, all but the account's row id."""
     updated: list[dict[str, Any]] = field(default_factory=list)
     """Row ids and column values of rows that changed."""
 
 
-def _transaction_changes(session: Session, link: Link, result: FetchResult, now: datetime) -> _TransactionChanges:
+def _transaction_changes(
+    session: Session,
+    link: Link,
+    result: FetchResult,
+    now: datetime,
+    first_seen: Mapping[tuple[str, str, str], datetime],
+) -> _TransactionChanges:
     """Compares the fetched transactions with the stored ones, without writing anything."""
     fetched: dict[tuple[str, str], dict[str, core.Transaction]] = {
         (account.connection_id, account.id): {} for account in result.accounts
@@ -793,9 +851,10 @@ def _transaction_changes(session: Session, link: Link, result: FetchResult, now:
                 if any(getattr(row, column) != value for column, value in values.items()):
                     changes.updated.append({"id": row.id, **values})
         changes.added[key] = [
-            {"external_id": external_id, **_transaction_values(transaction, now)}
+            {"external_id": external_id, "first_seen_at": seen_at, **_transaction_values(transaction, seen_at)}
             for external_id, transaction in transactions.items()
             if external_id not in stored
+            for seen_at in [first_seen.get((*key, external_id), now)]
         ]
     return changes
 
@@ -816,16 +875,12 @@ def _transaction_values(transaction: core.Transaction, first_seen_at: datetime) 
 
 
 def _upsert_transactions(
-    session: Session, accounts: dict[tuple[str, str], Account], changes: _TransactionChanges, now: datetime
+    session: Session, accounts: dict[tuple[str, str], Account], changes: _TransactionChanges
 ) -> dict[int, set[str]]:
     """Returns the external ids fetched, keyed by account row id."""
     # Bulk statements: writing this many rows through ORM objects would hold the write lock several times longer.
     # In batches, to keep memory use and pauses of the event loop down.
-    added = [
-        {"account_id": accounts[key].id, "first_seen_at": now, **values}
-        for key, rows in changes.added.items()
-        for values in rows
-    ]
+    added = [{"account_id": accounts[key].id, **values} for key, rows in changes.added.items() for values in rows]
     for start in range(0, len(added), WRITE_BATCH):
         session.execute(insert(Transaction), added[start : start + WRITE_BATCH])
     for start in range(0, len(changes.updated), WRITE_BATCH):

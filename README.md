@@ -150,7 +150,8 @@ If a provider rejects a connection's credentials, for example because you revoke
 access, connect again with a new setup token. If the new connection has an account in
 common with one whose credentials no longer work, it continues that one, keeping its
 history and which of its banks and accounts are hidden, instead of showing everything
-twice. This is checked at each sync during the first day. Accounts that the new token
+twice. This is checked at each sync during the first day; if it only succeeds at a later
+one, an account that either connection was showing by then stays shown. Accounts that the new token
 doesn't cover keep their history but stop updating. A connection that still works is
 never replaced, so connecting the same accounts twice does show them twice. If several
 connections to an account have stopped working, only the oldest is continued;
