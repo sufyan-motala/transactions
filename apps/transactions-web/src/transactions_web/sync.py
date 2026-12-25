@@ -14,13 +14,21 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
 import httpx
-from sqlalchemy import Engine, delete, func, insert, or_, select, update
+from sqlalchemy import Engine, delete, func, insert, or_, select, tuple_, update
 from sqlalchemy.orm import Session
 
-from transactions_core import INVALID_DATA_CODE, PARTIAL_FETCH_CODE, FetchResult, ProviderError, get_provider_class
+from transactions_core import (
+    INVALID_DATA_CODE,
+    PARTIAL_FETCH_CODE,
+    AuthenticationError,
+    FetchResult,
+    ProviderError,
+    get_provider_class,
+)
 from transactions_core import models as core
 from transactions_core.providers import Provider
 from transactions_core.security import DecryptionError, Encryptor
@@ -50,6 +58,12 @@ NEW_ACCOUNT_DELAYED_CODE = "client.new_account_delayed"
 UNEXPECTED_ERROR = "An unexpected error occurred while syncing."
 FETCH_TIMEOUT = timedelta(minutes=5)
 """Longest a provider may take to fetch one link, retries included, so a hung provider can't hold the link's lock."""
+RECONNECT_PERIOD = timedelta(days=1)
+"""How long after connecting a link each sync checks whether it reconnects a revoked one. More than once, as the
+provider may not answer the first time; not for long, as each check costs a request, and what the link stored by then
+can be fetched again."""
+REVOKED_CHECK_TIMEOUT = timedelta(seconds=30)
+"""Longest to wait for a provider to say whether an older link's credentials still work, while the user connects."""
 TIMEOUT_ERROR = "The provider took too long to respond. It will be tried again at the next sync."
 MAX_ISSUE_LENGTH = 300
 """Provider-reported issues are untrusted; longer ones are cut short before being stored."""
@@ -92,6 +106,8 @@ class _Attempt:
     """Whether ``start`` is later than the last sync calls for, because that is out of reach."""
     history_incomplete: bool
     history_due: bool
+    just_connected: bool
+    """Whether the link was connected within ``RECONNECT_PERIOD``."""
 
 
 class SyncService:
@@ -117,6 +133,7 @@ class SyncService:
                     user_id=user_id,
                     provider=provider_name,
                     encrypted_credentials=self._encryptor.encrypt(json.dumps(dict(credentials))),
+                    created_at=utcnow(),
                 )
                 session.add(link)
                 session.commit()
@@ -187,6 +204,104 @@ class SyncService:
                 error = UNEXPECTED_ERROR
 
             await _in_database_thread(lambda: self._finish(link_id, attempt, result, history_issues, error, secrets))
+
+        if attempt.just_connected and result is not None:
+            # Without the lock: this syncs another link, and deletes this one if it was a reconnection.
+            try:
+                await self._replace_revoked_link(link_id, attempt)
+            except Exception:
+                # The sync itself is already stored.
+                logger.exception("Could not check whether link %s reconnects another", link_id)
+        return True
+
+    async def _replace_revoked_link(self, link_id: int, attempt: _Attempt) -> None:
+        """If the new link reconnects one whose credentials stopped working, continue the old one instead.
+
+        Reconnecting takes a new setup token, and so makes a new link. Next to the old one, every transaction would
+        show and count twice; disconnecting the old one would delete the history the new one can't fetch. A link whose
+        credentials still work, or may, is left alone, since it can reach accounts that the new one doesn't.
+        """
+        for old_id, old_credentials in await _in_database_thread(
+            lambda: self._links_sharing_accounts(link_id, attempt)
+        ):
+            if not await self._is_revoked(attempt.provider_name, old_credentials):
+                continue
+            if await _in_database_thread(partial(self._move_credentials, link_id, attempt, old_id, old_credentials)):
+                await self.sync_link(old_id)
+                return
+
+    def _links_sharing_accounts(self, link_id: int, attempt: _Attempt) -> list[tuple[int, str]]:
+        """The id and encrypted credentials of the user's older links to an account of this one, oldest first."""
+        with Session(self._engine) as session:
+            if (link := _attempted_link(session, link_id, attempt)) is None:
+                return []
+            # Ids are only unique within a provider's server, so the institution and currency must match too.
+            identity = (Connection.external_id, Connection.institution_id, Account.external_id, Account.currency)
+            accounts = select(*identity).join(Account, Account.connection_id == Connection.id)
+            own = {tuple(row) for row in session.execute(accounts.where(Connection.link_id == link_id))}
+            others = session.scalars(
+                select(Link)
+                .where(
+                    Link.user_id == link.user_id,
+                    Link.provider == link.provider,
+                    tuple_(Link.created_at, Link.id) < (link.created_at, link.id),
+                )
+                .order_by(Link.created_at, Link.id)
+            )
+            return [
+                (other.id, other.encrypted_credentials)
+                for other in others
+                if any(tuple(row) in own for row in session.execute(accounts.where(Connection.link_id == other.id)))
+            ]
+
+    async def _is_revoked(self, provider_name: str, encrypted_credentials: str) -> bool:
+        """Whether the provider rejects the credentials, or they can't be decrypted. Any other failure may pass."""
+        try:
+            credentials = json.loads(self._encryptor.decrypt(encrypted_credentials))
+            now = utcnow()
+            async with asyncio.timeout(REVOKED_CHECK_TIMEOUT.total_seconds()):
+                await get_provider_class(provider_name)(credentials, self._client).fetch(now, now)
+        except (AuthenticationError, DecryptionError):
+            return True
+        except (TimeoutError, ProviderError):
+            return False
+        except Exception:
+            logger.exception("Unexpected error checking a link's credentials")
+        return False
+
+    def _move_credentials(self, link_id: int, attempt: _Attempt, old_id: int, old_credentials: str) -> bool:
+        """Give the old link the new one's credentials and delete the new one, unless either changed meanwhile.
+
+        The old link's next sync then fetches everything the new one had, however many attempts it takes.
+        """
+        with Session(self._engine) as session:
+            new, old = _attempted_link(session, link_id, attempt), session.get(Link, old_id)
+            if new is None or old is None:
+                return False
+            # The old link may have synced since without some account, so its own last sync can be too recent.
+            covered = new.created_at - INITIAL_HISTORY + OVERLAP
+            synced_at = min(old.last_synced_at or covered, covered)
+            deleted = session.scalars(
+                delete(Link)
+                .where(Link.id == link_id, Link.encrypted_credentials == attempt.encrypted_credentials)
+                .returning(Link.id)
+            ).all()
+            moved = session.scalars(
+                update(Link)
+                .where(Link.id == old_id, Link.encrypted_credentials == old_credentials)
+                # Shown again if it was hidden, as a new link would be: the user just connected it.
+                .values(
+                    encrypted_credentials=attempt.encrypted_credentials,
+                    last_synced_at=synced_at,
+                    last_sync_error=None,
+                    hidden=False,
+                )
+                .returning(Link.id)
+            ).all()
+            if not deleted or not moved:
+                session.rollback()
+                return False
+            session.commit()
             return True
 
     def _begin(self, link_id: int, min_age: timedelta) -> _Attempt | None:
@@ -216,6 +331,7 @@ class SyncService:
                 start=start,
                 clamped=clamped,
                 history_incomplete=link.history_incomplete,
+                just_connected=now - link.created_at < RECONNECT_PERIOD,
                 history_due=not link.history_retried_at or now - link.history_retried_at >= MISSED_HISTORY_PERIOD,
             )
             session.commit()

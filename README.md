@@ -146,6 +146,16 @@ An account that appears later, such as one of a bank you add at the provider, ge
 its first 90 days too: the sync that first sees it makes a second request. If that
 request fails, the account is added by a later sync instead.
 
+If a provider rejects a connection's credentials, for example because you revoked its
+access, connect again with a new setup token. If the new connection has an account in
+common with one whose credentials no longer work, it continues that one, keeping its
+history and which of its banks and accounts are hidden, instead of showing everything
+twice. This is checked at each sync during the first day. Accounts that the new token
+doesn't cover keep their history but stop updating. A connection that still works is
+never replaced, so connecting the same accounts twice does show them twice. If several
+connections to an account have stopped working, only the oldest is continued;
+disconnect the others.
+
 If a sync fails, the previous data stays visible and the problem is shown on the
 **Settings** page.
 
