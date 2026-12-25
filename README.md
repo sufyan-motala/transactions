@@ -148,7 +148,7 @@ request fails, the account is added by a later sync instead.
 
 If a provider rejects a connection's credentials, for example because you revoked its
 access, connect again with a new setup token. If the new connection has an account in
-common with one whose credentials no longer work, it continues that one, keeping its
+common with one whose credentials no longer work, even under a new connection id, it continues that one, keeping its
 history and which of its banks and accounts are hidden, instead of showing everything
 twice. This is checked at each sync during the first day; if it only succeeds at a later
 one, an account that either connection was showing by then stays shown. Accounts that the new token
