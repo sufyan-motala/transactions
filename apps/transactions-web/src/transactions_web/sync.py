@@ -815,11 +815,30 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
 
 
 def _same_institution(old: Connection, new: core.Connection) -> bool:
-    """Whether both name the same institution, by id or by host: SimpleFIN v1 often has a domain in place of an id."""
+    """Whether both name the same institution, by id or by host: SimpleFIN v1 often has a domain in place of an id.
+
+    Banks can share a host, so URLs that both go past it must then agree.
+    """
     if old.institution_id and old.institution_id == new.institution_id:
         return True
     host = _host(new.institution_url)
-    return host is not None and host in (_host(old.institution_id), _host(old.institution_url))
+    # An id that is a URL is the v1 ``sfin-url``, which names the SimpleFIN server and not the bank.
+    domain = None if "//" in (old.institution_id or "") else old.institution_id
+    if host is None or host not in (_host(domain), _host(old.institution_url)):
+        return False
+    pages = {_page(old.institution_url), _page(new.institution_url)} - {""}
+    return len(pages) <= 1
+
+
+def _page(url: str | None) -> str:
+    """What a URL or bare domain says beyond its host: path and query."""
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url if "//" in url else f"//{url}")
+    except ValueError:
+        return ""
+    return parts.path.rstrip("/") + (f"?{parts.query}" if parts.query else "")
 
 
 def _host(url: str | None) -> str | None:
