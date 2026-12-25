@@ -564,7 +564,9 @@ async def test_a_working_link_is_not_moved_into_a_newer_revoked_one(sync_service
     assert _tokens(engine, sync_service) == ['{"token": "first"}', '{"token": "second"}']
 
 
-async def test_only_the_oldest_of_several_revoked_links_is_continued(sync_service, engine, user_id, bank, frozen_now):
+async def test_only_the_last_synced_of_several_revoked_links_is_continued(
+    sync_service, engine, user_id, bank, frozen_now
+):
     for hours, token in enumerate(["first", "second"]):
         frozen_now.value = NOW + timedelta(hours=hours)
         await sync_service.connect(user_id, "fake", token)
@@ -573,4 +575,100 @@ async def test_only_the_oldest_of_several_revoked_links_is_continued(sync_servic
 
     await sync_service.connect(user_id, "fake", "third")
 
-    assert _tokens(engine, sync_service) == ['{"token": "third"}', '{"token": "second"}']
+    assert _tokens(engine, sync_service) == ['{"token": "first"}', '{"token": "third"}']
+
+
+@pytest.mark.parametrize("successor_works", [False, True])
+@pytest.mark.parametrize("hide", ["account", "connection", "link"])
+async def test_a_hidden_revoked_link_is_not_shown_again_next_to_its_successor(
+    sync_service, engine, user_id, bank, frozen_now, make_transaction, hide, successor_works
+):
+    # The first link was hidden once a second one replaced it, and both have history of their own.
+    await sync_service.connect(user_id, "fake", "first")
+    frozen_now.value = NOW + timedelta(days=30)
+    await sync_service.connect(user_id, "fake", "second")
+    _hide(engine, hide, 0)
+    # Even if the hidden one synced last.
+    frozen_now.value = NOW + timedelta(days=31)
+    with Session(engine) as session:
+        first_id = session.scalars(select(Link.id).order_by(Link.id)).first()
+    assert first_id is not None
+    await sync_service.sync_link(first_id)
+    assert _shown(engine, user_id) == ["NEW"]
+    bank.failures["first"] = REVOKED
+    if not successor_works:
+        bank.failures["second"] = REVOKED
+
+    await sync_service.connect(user_id, "fake", "third")
+
+    if successor_works:
+        assert _tokens(engine, sync_service) == [f'{{"token": "{token}"}}' for token in ("first", "second", "third")]
+        assert _shown(engine, user_id) == ["NEW", "NEW"]  # Connected twice, both working.
+    else:
+        assert _tokens(engine, sync_service) == ['{"token": "first"}', '{"token": "third"}']
+        assert _shown(engine, user_id) == ["NEW"]
+
+
+async def test_an_account_the_new_token_covers_only_later_gets_what_it_missed(
+    sync_service, engine, user_id, bank, frozen_now, make_transaction
+):
+    only_first = bank.result
+    bank.results["first"] = _with_second_account(only_first)
+    await sync_service.connect(user_id, "fake", "first")
+    bank.failures["first"] = REVOKED
+    frozen_now.value = NOW + timedelta(days=40)
+    await sync_service.connect(user_id, "fake", "second")
+    assert _tokens(engine, sync_service) == ['{"token": "second"}']
+
+    # Dated before the usual window of a later sync.
+    missed = make_transaction("MISSED", NOW + timedelta(days=10))
+    bank.results["second"] = _with_second_account(only_first, missed)
+    original = bank.fetch
+    starts = []
+
+    async def fetch(self, start, end=None):
+        starts.append(start)
+        if len(starts) == 2:
+            raise ProviderUnavailableError("Down.")
+        return await original(self, start, end)
+
+    bank.fetch = fetch
+    frozen_now.value = NOW + timedelta(days=41)
+    await sync_service.sync_user(user_id)
+    assert _transactions(engine) == ["NEW", "OLD"]  # The request for its history failed, so it is tried again.
+
+    frozen_now.value = NOW + timedelta(days=42)
+    await sync_service.sync_user(user_id)
+    assert _transactions(engine) == ["MISSED", "NEW", "OLD"]
+    assert len(starts) == 4
+
+    frozen_now.value = NOW + timedelta(days=43)
+    await sync_service.sync_user(user_id)
+    assert len(starts) == 5  # Only once.
+
+
+async def test_an_account_missing_from_two_tokens_in_a_row_still_gets_what_it_missed(
+    sync_service, engine, user_id, bank, frozen_now, make_transaction
+):
+    only_first = bank.result
+    bank.results["first"] = _with_second_account(only_first)
+    await sync_service.connect(user_id, "fake", "first")
+    # The second link can't be merged at first, so the third is merged into it and that into the first.
+    bank.failures["first"] = ProviderUnavailableError("Down.")
+    bank.results["second"] = _with_second_account(only_first)
+    frozen_now.value = NOW + timedelta(days=40)
+    await sync_service.connect(user_id, "fake", "second")
+    bank.failures["second"] = REVOKED
+    frozen_now.value += timedelta(hours=1)
+    await sync_service.connect(user_id, "fake", "third")
+    assert _tokens(engine, sync_service) == ['{"token": "first"}', '{"token": "third"}']
+    bank.failures["first"] = REVOKED
+    frozen_now.value += timedelta(hours=6)
+    await sync_service.sync_user(user_id)
+    assert _tokens(engine, sync_service) == ['{"token": "third"}']
+
+    bank.results["third"] = _with_second_account(only_first, make_transaction("MISSED", NOW + timedelta(days=10)))
+    frozen_now.value += timedelta(days=1)
+    await sync_service.sync_user(user_id)
+
+    assert _transactions(engine) == ["MISSED", "NEW", "OLD"]

@@ -95,6 +95,9 @@ class Account(Base):
     extra: Mapped[dict[str, Any]] = mapped_column(default=dict)
     hidden: Mapped[bool] = mapped_column(default=False, server_default=false())
     """Hide this account's transactions on the dashboard. It keeps syncing."""
+    uncovered: Mapped[bool] = mapped_column(default=False, server_default=false())
+    """Whether the link was reconnected with credentials that have not returned this account yet. If they do, it gets
+    its first history again, like a new account, as it may have missed transactions since."""
 
 
 class Transaction(Base):

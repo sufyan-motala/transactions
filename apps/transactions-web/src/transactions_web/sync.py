@@ -18,7 +18,7 @@ from functools import partial
 from typing import Any
 
 import httpx
-from sqlalchemy import Engine, delete, func, insert, or_, select, tuple_, update
+from sqlalchemy import ColumnElement, Engine, delete, func, insert, or_, select, tuple_, update
 from sqlalchemy.orm import Session
 
 from transactions_core import (
@@ -252,13 +252,18 @@ class SyncService:
             return await _in_database_thread(check)
 
     def _links_sharing_accounts(self, link_id: int, attempt: _Attempt) -> list[tuple[int, str]]:
-        """The id and encrypted credentials of the user's older links to an account of this one, oldest first."""
+        """The id and encrypted credentials of the user's older links to an account of this one, last synced first.
+
+        Links that hide every account in common are left out if another shows one: continuing a link shows it, so its
+        history would show next to the other's.
+        """
         with Session(self._engine) as session:
             if (link := _attempted_link(session, link_id, attempt)) is None:
                 return []
             # Ids are only unique within a provider's server, so the institution and currency must match too.
             identity = (Connection.external_id, Connection.institution_id, Account.external_id, Account.currency)
             accounts = select(*identity).join(Account, Account.connection_id == Connection.id)
+            visible = (Connection.hidden.is_(False), Account.hidden.is_(False))
             own = {tuple(row) for row in session.execute(accounts.where(Connection.link_id == link_id))}
             others = session.scalars(
                 select(Link)
@@ -267,13 +272,16 @@ class SyncService:
                     Link.provider == link.provider,
                     tuple_(Link.created_at, Link.id) < (link.created_at, link.id),
                 )
-                .order_by(Link.created_at, Link.id)
+                .order_by(Link.last_synced_at.desc().nulls_last(), Link.created_at.desc(), Link.id.desc())
             )
-            return [
-                (other.id, other.encrypted_credentials)
-                for other in others
-                if any(tuple(row) in own for row in session.execute(accounts.where(Connection.link_id == other.id)))
-            ]
+
+            def shares(other: Link, *criteria: ColumnElement[bool]) -> bool:
+                rows = session.execute(accounts.where(Connection.link_id == other.id, *criteria))
+                return any(tuple(row) in own for row in rows)
+
+            sharing = [other for other in others if shares(other)]
+            shown = [other for other in sharing if not other.hidden and shares(other, *visible)]
+            return [(other.id, other.encrypted_credentials) for other in shown or sharing]
 
     async def _is_revoked(self, provider_name: str, encrypted_credentials: str) -> bool:
         """Whether the provider rejects the credentials, or they can't be decrypted. Any other failure may pass."""
@@ -317,6 +325,9 @@ class SyncService:
                 session.rollback()
                 return False
             _merge_hidden(session, old, new, old_connections, old_accounts, new_is_unseen=attempt.first_data)
+            new_accounts = _accounts_by_key(session, link_id)
+            for key, account in _accounts_by_key(session, old_id).items():
+                account.uncovered = key not in new_accounts or new_accounts[key].uncovered
 
             old.encrypted_credentials = new.encrypted_credentials
             old.last_sync_attempt_at = new.last_sync_attempt_at
@@ -413,14 +424,17 @@ class SyncService:
             session.commit()
 
     def _new_accounts(self, link_id: int, result: FetchResult) -> list[core.Account]:
-        """The fetched accounts not stored yet, such as those of a bank added to the link after connecting it."""
+        """The fetched accounts not stored yet, such as those of a bank added to the link after connecting it.
+
+        Includes stored ones that the link's credentials did not return before, since it was reconnected.
+        """
         with Session(self._engine) as session:
             stored = {
                 (connection_id, account_id)
                 for connection_id, account_id in session.execute(
                     select(Connection.external_id, Account.external_id)
                     .join(Account, Account.connection_id == Connection.id)
-                    .where(Connection.link_id == link_id)
+                    .where(Connection.link_id == link_id, Account.uncovered.is_(False))
                 )
             }
         return [account for account in result.accounts if (account.connection_id, account.id) not in stored]
@@ -791,6 +805,7 @@ def _upsert_accounts(
         row.available_balance = account.available_balance
         row.balance_date = account.balance_date
         row.extra = dict(account.extra)
+        row.uncovered = False
         session.add(row)
         rows[(account.connection_id, account.id)] = row
     session.flush()
