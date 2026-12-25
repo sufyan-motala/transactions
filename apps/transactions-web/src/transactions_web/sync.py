@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
@@ -16,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import ColumnElement, Engine, delete, func, insert, or_, select, tuple_, update
@@ -311,13 +313,15 @@ class SyncService:
             new, old = _attempted_link(session, link_id, attempt), session.get(Link, old_id)
             if new is None or old is None or old.encrypted_credentials != old_credentials:
                 return False
-            old_connections = _connections_by_key(session, old_id)
-            old_accounts = _accounts_by_key(session, old_id)
+            fetched = _stored_result(session, link_id, issues)
             try:
+                _follow_moved_accounts(session, old, fetched)  # First, so what is hidden is compared by the same ids.
+                old_connections = _connections_by_key(session, old_id)
+                old_accounts = _accounts_by_key(session, old_id)
                 store_result(
                     session,
                     old,
-                    _stored_result(session, link_id, issues),
+                    fetched,
                     attempt.now,
                     first_seen=_first_seen(session, link_id),
                 )
@@ -426,7 +430,8 @@ class SyncService:
     def _new_accounts(self, link_id: int, result: FetchResult) -> list[core.Account]:
         """The fetched accounts not stored yet, such as those of a bank added to the link after connecting it.
 
-        Includes stored ones that the link's credentials did not return before, since it was reconnected.
+        Includes stored ones that the link's credentials did not return before, since it was reconnected, and ones that
+        moved to another connection id: the bank may have been broken until then, without the provider naming it.
         """
         with Session(self._engine) as session:
             stored = {
@@ -744,6 +749,7 @@ def store_result(
     first_seen: Mapping[tuple[str, str, str], datetime] | None = None,
 ) -> None:
     """``first_seen`` is for transactions first seen before ``now``, by external (connection id, account id, id)."""
+    _follow_moved_accounts(session, link, result)
     # Before the first write, which locks SQLite for every other writer until the commit.
     changes = _transaction_changes(session, link, result, now, first_seen or {})
     _lock_link(session, link)
@@ -762,6 +768,108 @@ def store_result(
     for (connection_id, account_id), account in accounts.items():
         if account_id not in accounts_with_issues and connection_id not in connections_with_issues:
             _delete_vanished_pending(session, account, seen[account.id])
+
+
+def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list[tuple[Connection, Account, str]]:
+    """Stored accounts that ``result`` has under another connection id: (its connection, the account, the new id).
+
+    It happens when a SimpleFIN server starts to support protocol v2: v1 had no connection ids, so the institution's
+    id is used as one instead.
+
+    Account ids need only be unique within a connection, and moving the wrong account would overwrite its history. So
+    one only moves from such a stand-in id to a real one, if its old connection is gone from ``result``, its name,
+    currency and institution are the same, and no other account matches.
+    """
+    present = {connection.id for connection in result.connections}
+    present |= {account.connection_id for account in result.accounts}
+    present |= {issue.connection_id for issue in result.issues if issue.connection_id}
+    connections = _connections_by_key(session, link_id)
+    gone = {key: row for key, row in connections.items() if key not in present and key == row.institution_id}
+    if not gone:
+        return []
+
+    stored = _accounts_by_key(session, link_id)
+    described = {row.id: row for row in result.connections if row.id != row.institution_id}
+    # By key first: a provider may repeat an account.
+    new = {(a.connection_id, a.id): a for a in result.accounts if (a.connection_id, a.id) not in stored}
+    by_identity: dict[tuple[str, str, str], list[core.Account]] = {}
+    for account in new.values():
+        by_identity.setdefault((account.id, account.name, account.currency), []).append(account)
+
+    matches: list[tuple[Connection, Account, str]] = []
+    for (connection_id, account_id), row in stored.items():
+        if (old := gone.get(connection_id)) is None:
+            continue
+        matches += [
+            (old, row, account.connection_id)
+            for account in by_identity.get((account_id, row.name, row.currency), [])
+            if (connection := described.get(account.connection_id)) and _same_institution(old, connection)
+        ]
+    old_uses = Counter(row.id for _, row, _ in matches)
+    new_uses = Counter((new_id, row.external_id) for _, row, new_id in matches)
+    return [
+        (old, row, new_id)
+        for old, row, new_id in matches
+        if old_uses[row.id] == 1 and new_uses[(new_id, row.external_id)] == 1
+    ]
+
+
+def _same_institution(old: Connection, new: core.Connection) -> bool:
+    """Whether both name the same institution, by id or by host: SimpleFIN v1 often has a domain in place of an id."""
+    if old.institution_id and old.institution_id == new.institution_id:
+        return True
+    host = _host(new.institution_url)
+    return host is not None and host in (_host(old.institution_id), _host(old.institution_url))
+
+
+def _host(url: str | None) -> str | None:
+    """The host of a URL or bare domain, without ``www.``."""
+    if not url:
+        return None
+    try:
+        host = urlsplit(url if "//" in url else f"//{url}").hostname
+    except ValueError:
+        return None
+    return host.removeprefix("www.") if host else None
+
+
+def _follow_moved_accounts(session: Session, link: Link, result: FetchResult) -> None:
+    """Give stored accounts the connection that ``result`` has them under, where that changed.
+
+    Stored as new accounts, all their transactions would show and count twice. Usually none moved, and nothing is
+    written.
+    """
+    moves = _moved_accounts(session, link.id, result)
+    if not moves:
+        return
+
+    _lock_link(session, link)
+    connections = _connections_by_key(session, link.id)
+    already_there: dict[str, list[Account]] = {}
+    for (connection_id, _), account in _accounts_by_key(session, link.id).items():
+        already_there.setdefault(connection_id, []).append(account)
+    shown = {new_id for old, _, new_id in moves if not old.hidden}
+    for old, account, new_id in moves:
+        if (connection := connections.get(new_id)) is None:
+            # The rest is filled in when the result is stored.
+            connection = Connection(link_id=link.id, external_id=new_id, name=old.name)
+            session.add(connection)
+            connections[new_id] = connection
+        if new_id not in already_there:  # New, or stored without its accounts while their history was unavailable.
+            connection.hidden = new_id not in shown  # Hidden only if all that moves there was.
+        elif connection.hidden and new_id in shown:
+            connection.hidden = False
+            for other in already_there[new_id]:
+                other.hidden = True
+        session.flush()
+        if old.hidden and not connection.hidden:
+            account.hidden = True
+        account.connection_id = connection.id
+    session.flush()
+    left = {connection_id for connection_id, _ in _accounts_by_key(session, link.id)}
+    for external_id in {old.external_id for old, _, _ in moves} - left:
+        session.delete(connections[external_id])
+    session.flush()
 
 
 def _upsert_connections(session: Session, link: Link, fetched: list[core.Connection]) -> dict[str, Connection]:
