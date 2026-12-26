@@ -141,6 +141,54 @@ async def test_a_renamed_account_stays_apart_unless_its_transactions_agree(
     assert _stored(engine) == [("BANK", "Chequing", len(before)), ("CON-NEW", "Everyday", len(after))]
 
 
+async def test_one_coincidence_does_not_merge_two_accounts(
+    sync_service, engine, user_id, answers, at, transactions, make_transaction
+):
+    """Two logins at a bank can have accounts with the same id and a fee with the same id, date and amount."""
+
+    def history(prefix: str) -> list[core.Transaction]:
+        own = [make_transaction(f"{prefix}{day}", NOW - timedelta(days=day), amount="-1.00") for day in range(1, 20)]
+        return [transactions[0], *own]
+
+    answers["first"] = at("BANK", "Sam", history("S"))
+    await sync_service.connect(user_id, "fake", "first")
+    del answers["first"]
+    answers["second"] = at("CON-NEW", "Kim", history("K"))
+    await sync_service.connect(user_id, "fake", "second")
+
+    assert _stored(engine) == [("BANK", "Sam", 20), ("CON-NEW", "Kim", 20)]
+
+
+async def test_what_only_one_side_covers_does_not_count_against_a_match(
+    sync_service, engine, user_id, answers, at, make_transaction
+):
+    """The old link has older transactions, the new one those posted since access was revoked."""
+    history = [make_transaction(f"T{day}", NOW - timedelta(days=day), amount="-1.00") for day in range(1, 61)]
+    answers["first"] = at("BANK", "Chequing", history[25:])
+    await sync_service.connect(user_id, "fake", "first")
+    del answers["first"]
+    answers["second"] = at("CON-NEW", "Everyday", history[:30])
+    await sync_service.connect(user_id, "fake", "second")
+
+    assert _stored(engine) == [("CON-NEW", "Everyday", 60)]
+
+
+async def test_nothing_moves_if_two_renamed_accounts_match(sync_service, engine, user_id, answers, at, transactions):
+    answers["first"] = at("BANK", "Chequing", transactions)
+    await sync_service.connect(user_id, "fake", "first")
+    del answers["first"]
+    sam, kim = at("CON-SAM", "Everyday", transactions), at("CON-KIM", "Joint", transactions)
+    answers["second"] = replace(
+        sam,
+        connections=[*sam.connections, *kim.connections],
+        accounts=[*sam.accounts, *kim.accounts],
+        transactions=[*sam.transactions, *kim.transactions],
+    )
+    await sync_service.connect(user_id, "fake", "second")
+
+    assert _stored(engine) == [("BANK", "Chequing", 2), ("CON-KIM", "Joint", 2), ("CON-SAM", "Everyday", 2)]
+
+
 async def test_an_account_with_the_same_name_wins_over_a_renamed_one(
     sync_service, engine, user_id, answers, at, transactions
 ):

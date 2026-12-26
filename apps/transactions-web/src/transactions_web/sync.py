@@ -15,7 +15,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from decimal import Decimal
 from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
@@ -843,28 +842,39 @@ def _with_shared_transactions(
 ) -> list[tuple[Connection, Account, str]]:
     """The candidates whose posted transactions show that both are the same account.
 
-    At least one must be in both, and any id in both must be the same transaction, as ids need only be unique within an
-    account. Pending ones don't count, since they change when they post.
+    Ids need only be unique within an account, so one in common may be a coincidence. Each id in both must have the same
+    amount and date, and over the dates that both cover, most of either's transactions must be in both. An amended
+    transaction can prevent a match, but a wrong one would mix two histories. Pending ones don't count, since they
+    change when they post.
     """
     if not candidates:
         return []
-    fetched: dict[tuple[str, str], dict[str, tuple[Decimal, datetime | None]]] = {
+    fetched: dict[tuple[str, str], dict[str, core.Transaction]] = {
         (new_id, row.external_id): {} for _, row, new_id in candidates
     }
     for transaction in result.transactions:
-        of_account = fetched.get((transaction.connection_id, transaction.account_id))
-        if of_account is not None and not transaction.pending:
-            of_account[transaction.id] = (transaction.amount, transaction.posted_at)
+        if (of_account := fetched.get((transaction.connection_id, transaction.account_id))) is not None:
+            of_account[transaction.id] = transaction  # The last copy of a repeated one wins, as when storing.
 
     def is_same(row: Account, new_id: str) -> bool:
-        posted = fetched[new_id, row.external_id]
+        new = {
+            key: (transaction.posted_at, transaction.amount)
+            for key, transaction in fetched[new_id, row.external_id].items()
+            if transaction.posted_at and not transaction.pending
+        }
         stored = session.execute(
-            select(Transaction.external_id, Transaction.amount, Transaction.posted_at).where(
+            select(Transaction.external_id, Transaction.posted_at, Transaction.amount).where(
                 Transaction.account_id == row.id, Transaction.pending.is_(False)
             )
         )
-        same = [posted[key] == (amount, posted_at) for key, amount, posted_at in stored if key in posted]
-        return bool(same) and all(same)
+        old = {key: (posted_at, amount) for key, posted_at, amount in stored if posted_at}
+        shared = old.keys() & new.keys()
+        if not shared or any(old[key] != new[key] for key in shared):
+            return False
+        start, end = max(min(old.values())[0], min(new.values())[0]), min(max(old.values())[0], max(new.values())[0])
+        return all(
+            2 * len(shared) > sum(start <= posted_at <= end for posted_at, _ in side.values()) for side in (old, new)
+        )
 
     return [(old, row, new_id) for old, row, new_id in candidates if is_same(row, new_id)]
 
