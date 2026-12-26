@@ -829,10 +829,10 @@ def store_result(
         for issue in result.issues
         if issue.account_id and issue.code != ACCOUNT_HELD_CODE
     }
-    # Account ids are only unique within a connection. One that names no stored account may be under another connection
-    # id here, so it counts for every account with that id: keeping a pending transaction too long does less harm.
-    stored = _accounts_by_key(session, link.id) if account_issues else {}
-    ids_with_issues = {account_id for connection_id, account_id in account_issues - stored.keys()}
+    # Account ids are only unique within a connection. An issue that names no fetched account may mean one returned
+    # under another connection id, so it counts for every account with that id: keeping a pending transaction too long
+    # does less harm than removing one.
+    ids_with_issues = {account_id for _, account_id in account_issues - accounts.keys()}
     for key, account in accounts.items():
         connection_id, account_id = key
         if (
