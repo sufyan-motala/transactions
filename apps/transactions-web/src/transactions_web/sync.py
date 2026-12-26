@@ -148,8 +148,10 @@ class SyncService:
                     created_at=utcnow(),
                 )
                 session.add(link)
+                session.flush()
+                link_id = link.id  # Read before the commit: a disconnect right after it makes reading it again fail.
                 session.commit()
-                return link.id
+                return link_id
 
         link_id = await _in_database_thread(create_link, must_run=True)  # The token can't be claimed again.
         await self.sync_link(link_id)
