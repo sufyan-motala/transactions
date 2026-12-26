@@ -499,6 +499,25 @@ def test_error_toast_fits_the_screen(page: Page, live_server, width: int, left: 
     assert (box["x"], box["x"] + box["width"]) == pytest.approx((left, width - 24), abs=0.5)
 
 
+@pytest.mark.parametrize("width", [320, 375, 1280])
+def test_toast_with_a_long_url_keeps_dismiss_on_screen(page: Page, seeded: Seeded, live_server, width: int) -> None:
+    link_to_bank = "https://bank.example/reconnect/" + "a1b2c3d4" * 10
+    with _session(live_server) as session:
+        link = session.scalars(select(Link).where(Link.id == seeded.link_id)).one()
+        # The sync fails, as the seeded credentials can't be decrypted, and so reports this again.
+        link.sync_issues = [f"E2E Bank needs attention: {link_to_bank}"]
+        session.commit()
+
+    page.set_viewport_size({"width": width, "height": 740})
+    page.get_by_role("button", name="Sync now").click()
+
+    toast = page.locator("#toast-container [role=alert]").filter(has_text=link_to_bank)
+    dismiss = toast.get_by_role("button", name="Dismiss")
+    expect(dismiss).to_be_in_viewport(ratio=1)
+    dismiss.click()
+    expect(toast).to_have_count(0)
+
+
 # For each element: its number's line count and whether the number runs into the switch or date beside it.
 AMOUNT_LAYOUT = """
 (element) => {
