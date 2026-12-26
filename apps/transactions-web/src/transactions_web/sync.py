@@ -59,6 +59,8 @@ MIN_SHARED_TRANSACTIONS = 3
 MISSED_HISTORY_WAITING = "Transactions missed earlier will be looked for within about a day."
 NEW_ACCOUNT_DELAYED_CODE = "client.new_account_delayed"
 """Issue code for an account left out of a sync because its older history could not be fetched."""
+ACCOUNT_HELD_CODE = "client.account_held"
+"""Issue code for an account left out of a sync because it may be a stored one that moved, which can't be told yet."""
 UNEXPECTED_ERROR = "An unexpected error occurred while syncing."
 FETCH_TIMEOUT = timedelta(minutes=5)
 """Longest a provider may take to fetch one link, retries included, so a hung provider can't hold the link's lock."""
@@ -412,6 +414,7 @@ class SyncService:
             # The link may have been disconnected while fetching.
             if result is not None and (link := _attempted_link(session, link_id, attempt)):
                 try:
+                    result = _hold_back_undescribed(session, link_id, result)
                     store_result(session, link, result, attempt.now)
                     # An older window that failed is only refetched if the next sync starts before it, so
                     # leave the watermark where it was until a sync gets the full history. Once the start is
@@ -448,6 +451,7 @@ class SyncService:
 
         Includes stored ones that the link's credentials did not return before, since it was reconnected, and ones that
         moved to another connection id: the bank may have been broken until then, without the provider naming it.
+        Leaves out those that would not be stored, so they cost no request.
         """
         with Session(self._engine) as session:
             stored = {
@@ -458,6 +462,7 @@ class SyncService:
                     .where(Connection.link_id == link_id, Account.uncovered.is_(False))
                 )
             }
+            result = _hold_back_undescribed(session, link_id, result)
         return [account for account in result.accounts if (account.connection_id, account.id) not in stored]
 
     @asynccontextmanager
@@ -571,14 +576,13 @@ async def _fetch_initial_history(provider: Provider, now: datetime, deadline: fl
 def _misses_history(issues: Sequence[core.FetchIssue], missed_before: bool) -> bool:
     """Whether a sync that reported ``issues`` leaves transactions missing that a longer fetch may recover."""
     # Older history was not fetched, so what was missing before still is.
-    if missed_before and any(issue.code in (PARTIAL_FETCH_CODE, NEW_ACCOUNT_DELAYED_CODE) for issue in issues):
+    unfetched = (PARTIAL_FETCH_CODE, NEW_ACCOUNT_DELAYED_CODE, ACCOUNT_HELD_CODE)
+    if missed_before and any(issue.code in unfetched for issue in issues):
         return True
     # Otherwise only problems of a bank or account count, not general notices. A malformed record would come back
-    # with every longer fetch, and a delayed new account gets its history when it is added.
-    return any(
-        (issue.connection_id or issue.account_id) and issue.code not in (INVALID_DATA_CODE, NEW_ACCOUNT_DELAYED_CODE)
-        for issue in issues
-    )
+    # with every longer fetch, and a delayed or held account gets its history when it is added.
+    ignored = (INVALID_DATA_CODE, NEW_ACCOUNT_DELAYED_CODE, ACCOUNT_HELD_CODE)
+    return any((issue.connection_id or issue.account_id) and issue.code not in ignored for issue in issues)
 
 
 def _secrets(credentials: object) -> list[str]:
@@ -777,7 +781,10 @@ def store_result(
     # account's, every account of a connection, or, when it names neither, every account.
     if any(not issue.connection_id and not issue.account_id for issue in result.issues):
         return
-    accounts_with_issues = {issue.account_id for issue in result.issues if issue.account_id}
+    # A held account isn't stored, and its id may be another connection's account's too.
+    accounts_with_issues = {
+        issue.account_id for issue in result.issues if issue.account_id and issue.code != ACCOUNT_HELD_CODE
+    }
     connections_with_issues = {
         issue.connection_id for issue in result.issues if issue.connection_id and not issue.account_id
     }
@@ -797,11 +804,7 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
     currency and institution are the same, and no other account matches. One that was renamed too must have
     transactions in common instead.
     """
-    present = {connection.id for connection in result.connections}
-    present |= {account.connection_id for account in result.accounts}
-    present |= {issue.connection_id for issue in result.issues if issue.connection_id}
-    connections = _connections_by_key(session, link_id)
-    gone = {key: row for key, row in connections.items() if key not in present and key == row.institution_id}
+    gone = _gone_stand_ins(session, link_id, result)
     if not gone:
         return []
 
@@ -837,6 +840,53 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
         for old, row, new_id in matches
         if old_uses[row.id] == 1 and new_uses[(new_id, row.external_id)] == 1
     ]
+
+
+def _gone_stand_ins(session: Session, link_id: int, result: FetchResult) -> dict[str, Connection]:
+    """Stored connections under an institution's id in place of a connection id, which ``result`` says nothing of."""
+    present = {connection.id for connection in result.connections}
+    present |= {account.connection_id for account in result.accounts}
+    present |= {issue.connection_id for issue in result.issues if issue.connection_id}
+    connections = _connections_by_key(session, link_id)
+    return {key: row for key, row in connections.items() if key not in present and key == row.institution_id}
+
+
+def _hold_back_undescribed(session: Session, link_id: int, result: FetchResult) -> FetchResult:
+    """``result`` without the new accounts that may be stored ones that moved, but can't be matched to them yet.
+
+    A move is only recognised once the new connection is described. An account stored under it before then is never
+    matched again, so all its transactions would show and count twice for good. One with the id and currency of an
+    account whose stand-in connection is gone waits for the description instead.
+    """
+    gone = _gone_stand_ins(session, link_id, result)
+    if not gone:
+        return result
+    stored = _accounts_by_key(session, link_id)
+    look_alikes = {(account_id, row.currency) for (key, account_id), row in stored.items() if key in gone}
+    described = {connection.id for connection in result.connections}
+    held = {
+        (account.connection_id, account.id): account
+        for account in result.accounts
+        if account.connection_id not in described
+        and (account.connection_id, account.id) not in stored
+        and (account.id, account.currency) in look_alikes
+    }
+    if not held:
+        return result
+    issues = [
+        core.FetchIssue(
+            code=ACCOUNT_HELD_CODE,
+            message=f"Not updated until SimpleFIN describes its bank: {account.name}.",
+            connection_id=connection_id,
+            account_id=account_id,
+        )
+        for (connection_id, account_id), account in held.items()
+    ]
+    return replace(
+        result,
+        accounts=[account for account in result.accounts if (account.connection_id, account.id) not in held],
+        issues=[*result.issues, *issues],
+    )
 
 
 def _with_shared_transactions(

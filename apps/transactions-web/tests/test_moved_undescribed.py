@@ -1,0 +1,185 @@
+"""A server moving to SimpleFIN v2 may answer at first without describing a connection, so no move can be recognised."""
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from transactions_core.providers.simplefin.parsing import parse_account_set
+from transactions_web import sync as sync_module
+from transactions_web.models import Account, Connection, Link, Transaction
+
+pytestmark = pytest.mark.anyio
+
+NOW = datetime(2026, 10, 28, 12, 0, tzinfo=UTC)
+CONNECTION = {"conn_id": "CON-9", "name": "Bank", "org_id": "bank.com", "org_url": "https://bank.com"}
+GOOD = {"connections": [CONNECTION]}
+NAMELESS = {key: value for key, value in CONNECTION.items() if key != "name"}
+BAD_CONNECTIONS = [{"connections": [NAMELESS]}, {"connections": []}, {}, {"connections": None}]
+BAD_IDS = ["no name", "empty list", "no list", "null list"]
+
+
+@pytest.fixture(autouse=True)
+def frozen_now(monkeypatch):
+    monkeypatch.setattr(sync_module, "utcnow", lambda: NOW)
+
+
+def _account(account_id: str = "A1", currency: str = "CAD", balance: str = "100", pending: bool = False) -> dict:
+    posted = int((NOW - timedelta(days=3)).timestamp())
+    transactions = [{"id": f"T{i}", "posted": posted, "amount": "-5", "description": "x"} for i in range(3)]
+    if pending:
+        transactions.append({"id": "P", "posted": 0, "transacted_at": posted, "amount": "-1", "description": "p"})
+    return {
+        "id": account_id,
+        "name": "Chequing",
+        "currency": currency,
+        "balance": balance,
+        "balance-date": posted,
+        "transactions": transactions,
+    }
+
+
+def _v1(*accounts: dict) -> dict:
+    org = {"domain": "bank.com", "sfin-url": "https://bridge.example/s"}
+    return {"accounts": [account | {"org": org} for account in accounts]}
+
+
+def _v2(*accounts: dict, **described) -> dict:
+    return {"accounts": [account | {"conn_id": "CON-9"} for account in accounts], **described}
+
+
+async def _connect(sync_service, user_id, fake_provider, payload: dict) -> None:
+    fake_provider.result = parse_account_set(payload)
+    await sync_service.connect(user_id, "fake", "token")
+
+
+def _link_id(engine) -> int:
+    with Session(engine) as session:
+        return session.scalars(select(Link.id)).one()
+
+
+async def _sync(sync_service, engine, fake_provider, payload: dict) -> None:
+    fake_provider.result = parse_account_set(payload)
+    await sync_service.sync_link(_link_id(engine))
+
+
+def _accounts(engine) -> list[tuple[str, str, int]]:
+    """(connection id, account id, balance) of each stored account."""
+    with Session(engine) as session:
+        rows = session.execute(
+            select(Connection.external_id, Account.external_id, Account.balance).join(Account).order_by(Account.id)
+        )
+        return [(connection, account, int(balance)) for connection, account, balance in rows]
+
+
+def _transaction_count(engine) -> int:
+    with Session(engine) as session:
+        return len(session.scalars(select(Transaction.id)).all())
+
+
+def _stored_link(engine) -> Link:
+    with Session(engine) as session:
+        return session.scalars(select(Link)).one()
+
+
+@pytest.mark.parametrize("bad", BAD_CONNECTIONS, ids=BAD_IDS)
+async def test_a_moved_account_waits_for_its_connection_to_be_described(
+    sync_service, engine, user_id, fake_provider, bad
+):
+    await _connect(sync_service, user_id, fake_provider, _v1(_account(pending=True)))
+
+    await _sync(sync_service, engine, fake_provider, _v2(_account(balance="90"), **bad))
+
+    assert _accounts(engine) == [("bank.com", "A1", 100)]
+    assert _transaction_count(engine) == 4  # The pending one too: nothing shows that it vanished.
+    link = _stored_link(engine)
+    assert any("Chequing" in issue for issue in link.sync_issues)
+    assert not link.history_incomplete
+
+    await _sync(sync_service, engine, fake_provider, _v2(_account(balance="90"), **GOOD))
+
+    assert _accounts(engine) == [("CON-9", "A1", 90)]
+    assert _transaction_count(engine) == 3
+    assert _stored_link(engine).sync_issues == []
+
+
+async def test_a_held_account_costs_no_extra_request(sync_service, engine, user_id, fake_provider):
+    await _connect(sync_service, user_id, fake_provider, _v1(_account()))
+    fake_provider.fetch_starts.clear()
+
+    await _sync(sync_service, engine, fake_provider, _v2(_account()))
+
+    assert len(fake_provider.fetch_starts) == 1
+
+
+async def test_it_is_held_if_only_the_longer_fetch_lacks_the_description(
+    sync_service, engine, user_id, fake_provider, monkeypatch
+):
+    await _connect(sync_service, user_id, fake_provider, _v1(_account()))
+    # Another new account asks for the longer fetch, whose answer describes nothing.
+    answers = [parse_account_set(_v2(_account(), _account("A2"), **GOOD)), parse_account_set(_v2(_account()))]
+
+    async def fetch(self, start, end=None):
+        return answers.pop(0)
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    await sync_service.sync_link(_link_id(engine))
+
+    assert not answers
+    assert _accounts(engine) == [("bank.com", "A1", 100)]
+
+
+@pytest.mark.parametrize("account", [_account("A2"), _account(currency="USD")], ids=["other id", "other currency"])
+async def test_an_account_unlike_any_stored_is_added_without_a_description(
+    sync_service, engine, user_id, fake_provider, account
+):
+    await _connect(sync_service, user_id, fake_provider, _v1(_account()))
+
+    await _sync(sync_service, engine, fake_provider, _v2(account))
+
+    assert [connection for connection, _, _ in _accounts(engine)] == ["bank.com", "CON-9"]
+
+
+async def test_a_first_sync_without_descriptions_stores_everything(sync_service, engine, user_id, fake_provider):
+    await _connect(sync_service, user_id, fake_provider, _v2(_account()))
+    await _sync(sync_service, engine, fake_provider, _v2(_account(balance="90")))
+
+    assert _accounts(engine) == [("CON-9", "A1", 90)]
+    assert _transaction_count(engine) == 3
+    assert _stored_link(engine).sync_issues == []
+
+
+async def test_an_account_is_added_while_its_look_alike_is_still_returned(sync_service, engine, user_id, fake_provider):
+    await _connect(sync_service, user_id, fake_provider, _v1(_account()))
+    payload = {"accounts": _v1(_account())["accounts"] + _v2(_account())["accounts"]}
+
+    await _sync(sync_service, engine, fake_provider, payload)
+
+    assert [connection for connection, _, _ in _accounts(engine)] == ["bank.com", "CON-9"]
+
+
+async def test_a_look_alike_at_another_bank_is_added_once_described(sync_service, engine, user_id, fake_provider):
+    await _connect(sync_service, user_id, fake_provider, _v1(_account()))
+    await _sync(sync_service, engine, fake_provider, _v2(_account()))
+    other = CONNECTION | {"org_id": "other.example", "org_url": "https://other.example"}
+
+    await _sync(sync_service, engine, fake_provider, _v2(_account(), connections=[other]))
+
+    assert [connection for connection, _, _ in _accounts(engine)] == ["bank.com", "CON-9"]
+
+
+async def test_a_held_account_does_not_keep_another_banks_vanished_pending(
+    sync_service, engine, user_id, fake_provider
+):
+    other_org = {"domain": "other.example", "sfin-url": "https://bridge.example/s"}
+    payload = _v1(_account())
+    payload["accounts"].append(_account(pending=True) | {"org": other_org})
+    await _connect(sync_service, user_id, fake_provider, payload)
+    other = {"conn_id": "CON-2", "name": "Other", "org_id": "other.example"}
+
+    response = _v2(_account(), connections=[other])
+    response["accounts"].append(_account() | {"conn_id": "CON-2"})
+    await _sync(sync_service, engine, fake_provider, response)
+
+    assert _transaction_count(engine) == 6

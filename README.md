@@ -144,7 +144,11 @@ accounts.
 
 An account that appears later, such as one of a bank you add at the provider, gets
 its first 90 days too: the sync that first sees it makes a second request. If that
-request fails, the account is added by a later sync instead.
+request fails, the account is added by a later sync instead. If an account seems to have
+moved to a connection that the provider doesn't describe (as when a SimpleFIN server moves
+from v1 to v2 and sends a malformed connection record), it isn't updated until the provider
+does, so it isn't stored twice. This check doesn't apply when a new connection continues a
+revoked one (below).
 
 If a provider rejects a connection's credentials, for example because you revoked its
 access, connect again with a new setup token. If the new connection has an account in
