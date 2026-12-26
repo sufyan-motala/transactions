@@ -822,23 +822,27 @@ def _same_institution(old: Connection, new: core.Connection) -> bool:
     if old.institution_id and old.institution_id == new.institution_id:
         return True
     host = _host(new.institution_url)
-    # An id that is a URL is the v1 ``sfin-url``, which names the SimpleFIN server and not the bank.
+    # An id that is a URL is the v1 ``sfin-url``. It names the SimpleFIN server, which may be the bank's own, so it
+    # only counts when nothing else names the bank.
     domain = None if "//" in (old.institution_id or "") else old.institution_id
-    if host is None or host not in (_host(domain), _host(old.institution_url)):
+    old_url = old.institution_url or old.institution_id
+    if host is None or host not in (_host(domain), _host(old_url)):
         return False
-    pages = {_page(old.institution_url), _page(new.institution_url)} - {""}
+    pages = {_page(old_url), _page(new.institution_url)} - {""}
     return len(pages) <= 1
 
 
 def _page(url: str | None) -> str:
-    """What a URL or bare domain says beyond its host: path and query."""
+    """What a URL or bare domain says beyond its host: path, query and fragment."""
     if not url:
         return ""
     try:
         parts = urlsplit(url if "//" in url else f"//{url}")
     except ValueError:
         return ""
-    return parts.path.rstrip("/") + (f"?{parts.query}" if parts.query else "")
+    query = f"?{parts.query}" if parts.query else ""
+    fragment = f"#{parts.fragment}" if parts.fragment else ""
+    return parts.path.rstrip("/") + query + fragment
 
 
 def _host(url: str | None) -> str | None:

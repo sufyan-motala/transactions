@@ -39,9 +39,11 @@ def _account(amounts: dict[str, str]) -> dict:
     [
         ({"id": "cuA.example", "url": "https://portal.example/cu-a"}, "https://portal.example/cu-b"),
         ({"domain": "portal.example", "url": "https://portal.example/?bank=a"}, "https://portal.example/?bank=b"),
+        ({"domain": "portal.example", "url": "https://portal.example/#/a"}, "https://portal.example/#/b"),
         ({"sfin-url": "https://bridge.example/s"}, "https://bridge.example/b"),
+        ({"sfin-url": "https://bridge.example", "url": "https://cu-a.example"}, "https://bridge.example/b"),
     ],
-    ids=["paths", "queries", "stand-in server url"],
+    ids=["paths", "queries", "fragments", "stand-in server url", "server url beside the bank's own"],
 )
 async def test_another_bank_on_the_same_host_does_not_overwrite_history(
     sync_service, engine, user_id, fake_provider, org, new_url
@@ -62,3 +64,20 @@ async def test_another_bank_on_the_same_host_does_not_overwrite_history(
         assert len(session.scalars(select(Account.id)).all()) == 2
         amounts = session.scalars(select(Transaction.amount)).all()
     assert sorted(amounts) == [Decimal("-999.00"), Decimal("-100.00")]
+
+
+async def test_a_bank_known_only_by_its_own_server_url_is_followed(sync_service, engine, user_id, fake_provider):
+    old = {**_account({"T1": "-100.00"}), "org": {"sfin-url": "https://mybank.example"}}
+    fake_provider.result = parse_account_set({"errors": [], "accounts": [old]})
+    await sync_service.connect(user_id, "fake", "token")
+    with Session(engine) as session:
+        link_id = session.scalars(select(Link.id)).one()
+
+    connection = {"conn_id": "CON-1", "name": "My Bank", "org_id": "INST-1", "org_url": "https://mybank.example"}
+    new = {**_account({"T1": "-100.00"}), "conn_id": "CON-1"}
+    fake_provider.result = parse_account_set({"errlist": [], "connections": [connection], "accounts": [new]})
+    await sync_service.sync_link(link_id)
+
+    with Session(engine) as session:
+        assert len(session.scalars(select(Account.id)).all()) == 1
+        assert session.scalars(select(Transaction.amount)).all() == [Decimal("-100.00")]
