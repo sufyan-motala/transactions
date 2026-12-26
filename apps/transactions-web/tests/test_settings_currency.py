@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from transactions_web.models import Account, Connection, Link, User
+from transactions_web.templating import breakable_codes
 
 
 @pytest.mark.parametrize(
@@ -49,3 +50,14 @@ def test_balance_names_its_currency_once(client, register, currency, balance):
     shown = re.search(r'font-mono text-gray-400[^"]*">(.*?)</div>', page, re.S)
     assert shown
     assert " ".join(re.sub(r"<[^>]+>", " ", shown.group(1)).split()) == balance
+
+
+@pytest.mark.parametrize("money", ["$1,234.50", "-$0.10", "1,234.500 KWD", "$2.00 CAD · 3.00 CHF"])
+def test_ordinary_money_gets_no_break_opportunities(money):
+    assert breakable_codes(money) == money
+
+
+def test_only_the_long_code_is_breakable_and_it_is_escaped():
+    assert breakable_codes("1.00 CHF · 12.50 https://x.example/?a&<b>") == (
+        '1.00 CHF · 12.50 <span class="[overflow-wrap:anywhere]">https://x.example/?a&amp;&lt;b&gt;</span>'
+    )

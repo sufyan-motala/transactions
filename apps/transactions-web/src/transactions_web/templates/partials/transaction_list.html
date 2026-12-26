@@ -18,7 +18,7 @@
         {{ ui.chevron_down("month-chevron w-3.5 h-3.5 self-center shrink-0 transition-transform") }}
         <span data-month-name>{{ month }}</span>
       </span>
-      <span class="min-w-0 [overflow-wrap:anywhere] text-xs font-medium text-gray-400 pr-2 sm:pr-4 text-right">{{ month_totals.get(month, {}) | money_totals }} spent</span>
+      <span class="min-w-0 text-xs font-medium text-gray-400 pr-2 sm:pr-4 text-right">{{ month_totals.get(month, {}) | money_totals | breakable_codes }} spent</span>
     </button>
   </h2>
   {% endif %}
@@ -34,9 +34,9 @@
       </div>
       <div class="flex flex-col gap-1 min-w-0">
         <div class="flex items-center flex-wrap gap-x-2 gap-y-1">
-          <span class="min-w-0 text-lg font-bold tracking-tight [overflow-wrap:anywhere] {{ 'text-green-400' if txn.amount > 0 else 'text-white' }}">
+          <span class="text-lg font-bold tracking-tight break-words {{ 'text-green-400' if txn.amount > 0 else 'text-white' }}">
             {% if txn.amount > 0 %}<span class="sr-only">Received </span>{% elif txn.amount < 0 %}<span class="sr-only">Spent </span>{% endif %}
-            {{ txn.amount | abs | money(row.account.currency) }}
+            {{ txn.amount | abs | money(row.account.currency) | breakable_codes }}
           </span>
           {% if txn.pending %}
           <span class="text-[10px] uppercase tracking-wider font-bold text-amber-400 bg-amber-400/10 border border-amber-400/20 rounded px-1.5 py-0.5">Pending<span class="sr-only"> transaction</span></span>
