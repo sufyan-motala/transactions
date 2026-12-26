@@ -486,6 +486,19 @@ def test_url_in_a_sync_problem_causes_no_horizontal_overflow(page: Page, seeded:
     assert overflow <= 0, f"/settings is {overflow}px wider than a {width}px screen"
 
 
+@pytest.mark.parametrize(("width", "left"), [(320, 24), (375, 24), (1280, 1280 - 24 - 384)])
+def test_error_toast_fits_the_screen(page: Page, live_server, width: int, left: int) -> None:
+    sign_in(page, live_server)
+    page.clock.install()  # keeps the toast from dismissing itself while it is measured
+    page.set_viewport_size({"width": width, "height": 740})
+    _show_error_toast(page, live_server)
+
+    box = page.locator("#toast-container [role=alert]").bounding_box()
+    assert box is not None
+    # The same 24px margin on both sides of a phone; at most 384px wide at the right of a larger screen.
+    assert (box["x"], box["x"] + box["width"]) == pytest.approx((left, width - 24), abs=0.5)
+
+
 # For each element: its number's line count and whether the number runs into the switch or date beside it.
 AMOUNT_LAYOUT = """
 (element) => {

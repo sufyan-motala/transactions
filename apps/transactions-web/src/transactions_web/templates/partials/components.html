@@ -139,7 +139,7 @@
 <div
   id="toast-container"
   {% if oob %}hx-swap-oob="true"{% endif %}
-  class="fixed top-6 right-6 z-[100] flex flex-col gap-2 w-full max-w-sm pointer-events-none"
+  class="fixed top-6 right-6 z-[100] flex flex-col gap-2 w-[calc(100%-3rem)] max-w-sm pointer-events-none"
 >
   {% for message in messages %}
   <div class="pointer-events-auto bg-gray-900/95 backdrop-blur border {{ 'border-red-500/20 text-red-200' if tone == 'error' else 'border-white/10 text-gray-200' }} p-4 rounded-xl shadow-2xl flex items-start gap-3 transition duration-300" role="{{ 'alert' if tone == 'error' else 'status' }}">
