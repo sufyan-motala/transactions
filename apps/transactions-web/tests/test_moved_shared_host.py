@@ -81,3 +81,23 @@ async def test_a_bank_known_only_by_its_own_server_url_is_followed(sync_service,
     with Session(engine) as session:
         assert len(session.scalars(select(Account.id)).all()) == 1
         assert session.scalars(select(Transaction.amount)).all() == [Decimal("-100.00")]
+
+
+async def test_a_bank_whose_old_url_is_on_another_host_is_followed_by_its_domain(
+    sync_service, engine, user_id, fake_provider
+):
+    org = {"domain": "b.example", "url": "https://secure.b.example/login"}
+    old = {**_account({"T1": "-100.00"}), "org": org}
+    fake_provider.result = parse_account_set({"errors": [], "accounts": [old]})
+    await sync_service.connect(user_id, "fake", "token")
+    with Session(engine) as session:
+        link_id = session.scalars(select(Link.id)).one()
+
+    connection = {"conn_id": "CON-1", "name": "B", "org_id": "INST-1", "org_url": "https://www.b.example/personal"}
+    new = {**_account({"T1": "-100.00"}), "conn_id": "CON-1"}
+    fake_provider.result = parse_account_set({"errlist": [], "connections": [connection], "accounts": [new]})
+    await sync_service.sync_link(link_id)
+
+    with Session(engine) as session:
+        assert len(session.scalars(select(Account.id)).all()) == 1
+        assert session.scalars(select(Transaction.amount)).all() == [Decimal("-100.00")]
