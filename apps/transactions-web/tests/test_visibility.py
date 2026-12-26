@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, event, select
 from sqlalchemy.orm import Session
 
 from transactions_core import Account, Connection, FetchResult, Transaction
@@ -128,3 +128,57 @@ def test_hidden_links_keep_syncing(client, csrf, connected, fake_provider):
     client.post("/sync", headers={"X-CSRF-Token": csrf()})
 
     assert len(fake_provider.fetch_starts) == 2
+
+
+def _disconnect_just_before(client, wanted) -> list[str]:
+    """Delete the link right before the first statement ``wanted`` accepts; returns that statement once it has."""
+    engine = client.app.state.engine
+    seen: list[str] = []
+
+    def disconnect(connection, cursor, statement, parameters, context, executemany):
+        if not seen and wanted(statement):
+            seen.append(statement)
+            with Session(engine) as other:
+                other.execute(delete(models.Link))
+                other.commit()
+
+    event.listen(engine, "before_cursor_execute", disconnect)
+    return seen
+
+
+TOGGLES = [
+    ("links", models.Link, None),
+    ("connections", models.Connection, "Card Co"),
+    ("accounts", models.Account, "Visa"),
+]
+
+
+@pytest.mark.parametrize(("table", "model", "name"), TOGGLES, ids=[table for table, _, _ in TOGGLES])
+@pytest.mark.parametrize("headers", [HTMX, None], ids=["htmx", "form"])
+def test_disconnected_as_a_toggle_is_saved(client, csrf, connected, table, model, name, headers):
+    path = f"/{table}/{_id(client, model, name)}/visibility"
+    seen = _disconnect_just_before(client, lambda statement: statement.startswith(f"UPDATE {table}"))
+
+    assert _toggle(client, csrf, path, True, headers).status_code == 404
+    assert seen
+
+
+@pytest.mark.parametrize(("table", "model", "name"), TOGGLES, ids=[table for table, _, _ in TOGGLES])
+@pytest.mark.parametrize("hidden", [True, False], ids=["changed", "unchanged"])
+def test_disconnected_before_the_card_is_shown_again(client, csrf, connected, table, model, name, hidden):
+    path = f"/{table}/{_id(client, model, name)}/visibility"
+    seen = _disconnect_just_before(
+        client, lambda statement: statement.startswith("SELECT links") and "ORDER BY" in statement
+    )
+
+    assert _toggle(client, csrf, path, hidden, HTMX).status_code == 404
+    assert seen
+
+
+def test_disconnected_as_an_accounts_bank_is_looked_up(client, csrf, connected):
+    path = f"/accounts/{_id(client, models.Account, 'Visa')}/visibility"
+    seen = _disconnect_just_before(client, lambda statement: statement.startswith("SELECT connections"))
+
+    # Unchanged, or looking the bank up would save the change first and hold the write lock.
+    assert _toggle(client, csrf, path, False, HTMX).status_code == 404
+    assert seen

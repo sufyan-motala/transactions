@@ -3,6 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from .. import queries
 from ..auth import CsrfProtected, CurrentUser
@@ -73,8 +74,9 @@ def set_account_visibility(
     request: Request, account_id: RowId, hidden: Annotated[bool, Form()], user: CurrentUser, session: DbSession
 ):
     account = _owned(queries.owned_account(session, user.id, account_id))
+    # Before the change, which this query would otherwise save, outside _visibility_saved.
+    connection = _owned(session.get(Connection, account.connection_id))
     account.hidden = hidden
-    connection = session.get_one(Connection, account.connection_id)
     return _visibility_saved(request, session, user.id, connection.link_id)
 
 
@@ -87,8 +89,12 @@ def _owned[T](item: T | None) -> T:
 
 def _visibility_saved(request: Request, session: Session, user_id: int, link_id: RowId) -> Response:
     """Commit, then re-render the link's card, since its children's toggles may have changed too."""
-    session.commit()
+    try:
+        session.commit()
+    except StaleDataError:
+        # Disconnected since it was read.
+        raise HTTPException(status.HTTP_404_NOT_FOUND) from None
     if not is_htmx(request):
         return RedirectResponse("/settings", status_code=status.HTTP_303_SEE_OTHER)
-    [summary] = queries.link_summaries(session, user_id, link_id)
+    summary = _owned(next(iter(queries.link_summaries(session, user_id, link_id)), None))
     return render(request, "partials/link_card.html", {"summary": summary})
