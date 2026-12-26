@@ -98,6 +98,9 @@ class Account(Base):
     uncovered: Mapped[bool] = mapped_column(default=False, server_default=false())
     """Whether the link was reconnected with credentials that have not returned this account yet. If they do, it gets
     its first history again, like a new account, as it may have missed transactions since."""
+    behind_since: Mapped[datetime | None]
+    """The last sync before those that didn't return this account, or reported a problem that may have kept
+    transactions from it. ``None`` if the link's last sync updated it."""
 
 
 class Transaction(Base):
