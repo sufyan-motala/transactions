@@ -1,4 +1,4 @@
-"""Add account held since
+"""Add account behind since
 
 Revision ID: 0007
 Revises: 0006
@@ -20,9 +20,9 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     with op.batch_alter_table("accounts", schema=None) as batch_op:
-        batch_op.add_column(sa.Column("held_since", transactions_web.db.UTCDateTime(), nullable=True))
+        batch_op.add_column(sa.Column("behind_since", transactions_web.db.UTCDateTime(), nullable=True))
 
 
 def downgrade() -> None:
     with op.batch_alter_table("accounts", schema=None) as batch_op:
-        batch_op.drop_column("held_since")
+        batch_op.drop_column("behind_since")

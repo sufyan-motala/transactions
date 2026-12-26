@@ -58,7 +58,7 @@ MIN_SHARED_TRANSACTIONS = 3
 """Fewest posted transactions in common that show an account to be the same after its connection id and name changed."""
 MISSED_HISTORY_WAITING = "Transactions missed earlier will be looked for within about a day."
 MAX_HOLD = INITIAL_HISTORY - OVERLAP
-"""Longest an account that may have moved is held back, counted from the last sync before that. Once added, it gets
+"""Longest an account that may have moved is held back, counted from the stored one's last update. Once added, it gets
 ``INITIAL_HISTORY``, which must still reach back to then or transactions would be lost for good."""
 NEW_ACCOUNT_DELAYED_CODE = "client.new_account_delayed"
 """Issue code for an account left out of a sync because its older history could not be fetched."""
@@ -417,10 +417,9 @@ class SyncService:
             # The link may have been disconnected while fetching.
             if result is not None and (link := _attempted_link(session, link_id, attempt)):
                 try:
-                    result, waiting = _hold_back_undescribed(session, link, result, attempt.now)
+                    result = _hold_back_undescribed(session, link, result, attempt.now)
                     store_result(session, link, result, attempt.now)
-                    for account, since in waiting:
-                        account.held_since = since
+                    _record_behind(session, link, result, history_issues, attempt.now)
                     # An older window that failed is only refetched if the next sync starts before it, so
                     # leave the watermark where it was until a sync gets the full history. Once the start is
                     # clamped, anything older is out of reach anyway, so advance rather than retry forever.
@@ -468,7 +467,7 @@ class SyncService:
                 )
             }
             if link := session.get(Link, link_id):
-                result, _ = _hold_back_undescribed(session, link, result, now)
+                result = _hold_back_undescribed(session, link, result, now)
         return [account for account in result.accounts if (account.connection_id, account.id) not in stored]
 
     @asynccontextmanager
@@ -857,28 +856,44 @@ def _gone_stand_ins(session: Session, link_id: int, result: FetchResult) -> dict
     return {key: row for key, row in connections.items() if key not in present and key == row.institution_id}
 
 
-def _hold_back_undescribed(
-    session: Session, link: Link, result: FetchResult, now: datetime
-) -> tuple[FetchResult, list[tuple[Account, datetime]]]:
-    """``result`` without the new accounts that may be stored ones that moved, but can't be matched to them yet.
+def _record_behind(
+    session: Session, link: Link, result: FetchResult, history_issues: list[core.FetchIssue], now: datetime
+) -> None:
+    """Update ``behind_since`` of the link's accounts after storing ``result``, before ``last_synced_at`` moves."""
+    issues = [*result.issues, *history_issues]
+    # Older history that some account missed was not fetched. Which account isn't known, so it may be any.
+    unfetched = any(issue.code in (PARTIAL_FETCH_CODE, NEW_ACCOUNT_DELAYED_CODE) for issue in issues)
+    problems = {(issue.connection_id or None, issue.account_id or None) for issue in issues}
+    returned = {(account.connection_id, account.id) for account in result.accounts}
+    for (connection_id, account_id), row in _accounts_by_key(session, link.id).items():
+        # A general notice doesn't count, as it may be about any bank or none.
+        named = {(connection_id, account_id), (None, account_id), (connection_id, None)}
+        if (connection_id, account_id) in returned and not unfetched and problems.isdisjoint(named):
+            row.behind_since = None
+        elif row.behind_since is None:
+            row.behind_since = link.last_synced_at or now
 
-    Also returns the stored accounts that they may be, with the ``held_since`` of each.
+
+def _hold_back_undescribed(session: Session, link: Link, result: FetchResult, now: datetime) -> FetchResult:
+    """``result`` without the new accounts that may be stored ones that moved, but can't be matched to them yet.
 
     A move is only recognised once the new connection is described. An account stored under it before then is never
     matched again, so all its transactions would show and count twice for good. One with the id and currency of an
-    account whose stand-in connection is gone waits for the description instead, up to ``MAX_HOLD``: after that,
-    some transactions counting twice is better than losing others.
+    account whose stand-in connection is gone waits for the description instead, up to ``MAX_HOLD`` after that
+    account's own last update, as its bank may have been broken or missing long before the move: from then on, some
+    transactions counting twice is better than losing others.
     """
     gone = _gone_stand_ins(session, link.id, result)
     if not gone:
-        return result, []
+        return result
     stored = _accounts_by_key(session, link.id)
-    look_alikes = [
-        (row, since)
+    synced = link.last_synced_at or now
+    # A broken bank may be returned without a problem being named, but then its balance is out of date.
+    identities = {
+        (row.external_id, row.currency)
         for (key, _), row in stored.items()
-        if key in gone and now - (since := row.held_since or link.last_synced_at or now) < MAX_HOLD
-    ]
-    identities = {(row.external_id, row.currency) for row, _ in look_alikes}
+        if key in gone and now - min(row.behind_since or synced, row.balance_date) < MAX_HOLD
+    }
     described = {connection.id for connection in result.connections}
     held = {
         (account.connection_id, account.id): account
@@ -888,8 +903,7 @@ def _hold_back_undescribed(
         and (account.id, account.currency) in identities
     }
     if not held:
-        return result, []
-    held_identities = {(account.id, account.currency) for account in held.values()}
+        return result
     issues = [
         core.FetchIssue(
             code=ACCOUNT_HELD_CODE,
@@ -900,8 +914,7 @@ def _hold_back_undescribed(
         for (connection_id, account_id), account in held.items()
     ]
     kept = [account for account in result.accounts if (account.connection_id, account.id) not in held]
-    waiting = [(row, since) for row, since in look_alikes if (row.external_id, row.currency) in held_identities]
-    return replace(result, accounts=kept, issues=[*result.issues, *issues]), waiting
+    return replace(result, accounts=kept, issues=[*result.issues, *issues])
 
 
 def _with_shared_transactions(
@@ -1078,7 +1091,6 @@ def _upsert_accounts(
         row.balance_date = account.balance_date
         row.extra = dict(account.extra)
         row.uncovered = False
-        row.held_since = None
         session.add(row)
         rows[(account.connection_id, account.id)] = row
     session.flush()

@@ -96,8 +96,6 @@ async def test_a_moved_account_waits_for_its_connection_to_be_described(
     assert _accounts(engine) == [("bank.com", "A1", 100)]
     assert _transaction_count(engine) == 4  # The pending one too: nothing shows that it vanished.
     link = _stored_link(engine)
-    with Session(engine) as session:
-        assert session.scalars(select(Account.held_since)).one() == NOW
     assert any("Chequing" in issue for issue in link.sync_issues)
     assert not link.history_incomplete
 
@@ -106,8 +104,6 @@ async def test_a_moved_account_waits_for_its_connection_to_be_described(
     assert _accounts(engine) == [("CON-9", "A1", 90)]
     assert _transaction_count(engine) == 3
     assert _stored_link(engine).sync_issues == []
-    with Session(engine) as session:
-        assert session.scalars(select(Account.held_since)).one() is None  # Another hold would count from its own start.
 
 
 async def test_a_held_account_costs_no_extra_request(sync_service, engine, user_id, fake_provider):
@@ -209,7 +205,7 @@ async def test_an_account_is_added_before_waiting_longer_would_lose_transactions
             }
             for day in days
         ]
-        account = _account() | {"transactions": transactions}
+        account = _account() | {"transactions": transactions, "balance-date": int(NOW.timestamp())}
         return parse_account_set(_v2(account, **described) if today else _v1(account))
 
     async def sync_on(day: int) -> None:
@@ -234,6 +230,59 @@ async def test_an_account_is_added_before_waiting_longer_would_lose_transactions
         stored = set(session.scalars(select(Transaction.external_id)))
     assert stored == {f"D{day}" for day in range(-90, 156)}
     assert _stored_link(engine).sync_issues == []
+
+
+@pytest.mark.parametrize("described_after", [None, 5, 50])
+@pytest.mark.parametrize("outage", ["missing", "named", "named, balance current", "general notice"])
+@pytest.mark.parametrize("outage_days", [20, 60])
+async def test_an_outage_before_the_move_counts_towards_the_wait(
+    sync_service, engine, user_id, fake_provider, monkeypatch, outage_days, outage, described_after
+):
+    """The link keeps syncing thanks to another bank, while this one posts one transaction a day that isn't returned."""
+    today = 0
+    good_from = None if described_after is None else outage_days + described_after
+    other = _account("B1") | {"org": {"domain": "other.example", "sfin-url": "https://bridge.example/s"}}
+
+    def day_time(day: int) -> int:
+        return int((NOW + timedelta(days=day)).timestamp())
+
+    async def fetch(self, start, end=None):
+        broken = 0 < today <= outage_days
+        days = [day for day in range(-90, (0 if broken else today) + 1) if start <= NOW + timedelta(days=day)]
+        account = _account() | {
+            "balance-date": day_time(0 if broken and outage != "named, balance current" else today),
+            "transactions": [
+                {"id": f"D{day}", "posted": day_time(day), "amount": "-5", "description": "x"} for day in days
+            ],
+        }
+        if today > outage_days:
+            payload = _v2(account, **(GOOD if good_from is not None and today >= good_from else {}))
+            payload["accounts"].append(other)
+            return parse_account_set(payload)
+        if broken and outage == "missing":
+            return parse_account_set(_v1() | {"accounts": [other]})
+        payload = _v1(account)
+        payload["accounts"].append(other)
+        if broken and outage == "general notice":
+            payload["errors"] = ["A bank may need attention."]
+        result = parse_account_set(payload)
+        if broken and outage.startswith("named"):
+            problem = FetchIssue(code="con.auth", message="Sign in again.", connection_id="bank.com")
+            result = replace(result, issues=[problem])
+        return result
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    monkeypatch.setattr(sync_module, "utcnow", lambda: NOW + timedelta(days=today))
+    await sync_service.connect(user_id, "fake", "token")
+    for day in range(5, outage_days + 121, 5):
+        today = day
+        await sync_service.sync_link(_link_id(engine))
+        if outage_days < day < 76 and (good_from is None or day < good_from):
+            assert "CON-9" not in [connection for connection, _, _ in _accounts(engine)]
+
+    with Session(engine) as session:
+        stored = set(session.scalars(select(Transaction.external_id).where(Transaction.external_id.startswith("D"))))
+    assert stored == {f"D{day}" for day in range(-90, today + 1)}
 
 
 async def test_history_missed_before_a_hold_is_still_looked_for_after_it(
