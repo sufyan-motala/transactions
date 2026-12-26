@@ -1,11 +1,13 @@
 """A server moving to SimpleFIN v2 may answer at first without describing a connection, so no move can be recognised."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from transactions_core import FetchIssue
 from transactions_core.providers.simplefin.parsing import parse_account_set
 from transactions_web import sync as sync_module
 from transactions_web.models import Account, Connection, Link, Transaction
@@ -94,6 +96,8 @@ async def test_a_moved_account_waits_for_its_connection_to_be_described(
     assert _accounts(engine) == [("bank.com", "A1", 100)]
     assert _transaction_count(engine) == 4  # The pending one too: nothing shows that it vanished.
     link = _stored_link(engine)
+    with Session(engine) as session:
+        assert session.scalars(select(Account.held_since)).one() == NOW
     assert any("Chequing" in issue for issue in link.sync_issues)
     assert not link.history_incomplete
 
@@ -102,6 +106,8 @@ async def test_a_moved_account_waits_for_its_connection_to_be_described(
     assert _accounts(engine) == [("CON-9", "A1", 90)]
     assert _transaction_count(engine) == 3
     assert _stored_link(engine).sync_issues == []
+    with Session(engine) as session:
+        assert session.scalars(select(Account.held_since)).one() is None  # Another hold would count from its own start.
 
 
 async def test_a_held_account_costs_no_extra_request(sync_service, engine, user_id, fake_provider):
@@ -183,3 +189,73 @@ async def test_a_held_account_does_not_keep_another_banks_vanished_pending(
     await _sync(sync_service, engine, fake_provider, response)
 
     assert _transaction_count(engine) == 6
+
+
+async def test_an_account_is_added_before_waiting_longer_would_lose_transactions(
+    sync_service, engine, user_id, fake_provider, monkeypatch
+):
+    """The bank posts one transaction a day, and the provider returns only those in the window asked for."""
+    today = 0
+    described: dict = {}
+
+    async def fetch(self, start, end=None):
+        days = [day for day in range(-90, today + 1) if start <= NOW + timedelta(days=day)]
+        transactions = [
+            {
+                "id": f"D{day}",
+                "posted": int((NOW + timedelta(days=day)).timestamp()),
+                "amount": "-5",
+                "description": "x",
+            }
+            for day in days
+        ]
+        account = _account() | {"transactions": transactions}
+        return parse_account_set(_v2(account, **described) if today else _v1(account))
+
+    async def sync_on(day: int) -> None:
+        nonlocal today
+        today = day
+        await sync_service.sync_link(_link_id(engine))
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    monkeypatch.setattr(sync_module, "utcnow", lambda: NOW + timedelta(days=today))
+    await sync_service.connect(user_id, "fake", "token")
+
+    for day in range(5, 76, 5):
+        await sync_on(day)
+        assert [connection for connection, _, _ in _accounts(engine)] == ["bank.com"]
+    for day in range(80, 151, 5):
+        await sync_on(day)
+        assert [connection for connection, _, _ in _accounts(engine)] == ["bank.com", "CON-9"]
+    described = GOOD
+    await sync_on(155)
+
+    with Session(engine) as session:
+        stored = set(session.scalars(select(Transaction.external_id)))
+    assert stored == {f"D{day}" for day in range(-90, 156)}
+    assert _stored_link(engine).sync_issues == []
+
+
+async def test_history_missed_before_a_hold_is_still_looked_for_after_it(
+    sync_service, engine, user_id, fake_provider, monkeypatch
+):
+    healthy = parse_account_set(_v1(_account()))
+    problem = FetchIssue(code="con.auth", message="Sign in again.", connection_id="bank.com")
+    fake_provider.result = replace(healthy, issues=[problem])
+    await sync_service.connect(user_id, "fake", "token")
+    assert _stored_link(engine).history_incomplete
+
+    # The longer fetch succeeds, but the held account isn't stored, so what it missed is still missing.
+    monkeypatch.setattr(sync_module, "utcnow", lambda: NOW + timedelta(days=1))
+    await _sync(sync_service, engine, fake_provider, _v2(_account()))
+    assert _accounts(engine) == [("bank.com", "A1", 100)]
+    fake_provider.fetch_starts.clear()
+
+    # The server goes back to v1, so the account isn't new and only gets its history because it was missed.
+    now = NOW + timedelta(days=2)
+    monkeypatch.setattr(sync_module, "utcnow", lambda: now)
+    fake_provider.result = healthy
+    await sync_service.sync_link(_link_id(engine))
+
+    assert fake_provider.fetch_starts[-1] == now - timedelta(days=90)
+    assert not _stored_link(engine).history_incomplete
