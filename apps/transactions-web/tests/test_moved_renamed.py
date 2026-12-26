@@ -128,11 +128,12 @@ async def test_a_renamed_account_stays_apart_unless_its_transactions_agree(
 ):
     first, *rest = transactions
     fields: dict[str, dict[str, object]] = {
-        "one date": {"posted_at": NOW},
         "pending": {"pending": True},
         "undated": {"posted_at": None},
     }
     before = [replace(transaction, **fields.get(difference, {})) for transaction in transactions]
+    if difference == "one date":  # At different times.
+        before = [replace(transaction, posted_at=NOW - timedelta(minutes=n)) for n, transaction in enumerate(before)]
     after = {
         "none shared": [replace(transaction, id=f"N-{transaction.id}") for transaction in transactions],
         "too few": transactions[:2],

@@ -872,13 +872,16 @@ def _with_shared_transactions(
         )
         old = {key: (posted_at, amount) for key, posted_at, amount in stored}
         shared = old.keys() & new.keys()
-        dates = {posted_at for key in shared if (posted_at := old[key][0])}
+        dates = {posted_at.date() for key in shared if (posted_at := old[key][0])}
         if len(shared) < MIN_SHARED_TRANSACTIONS or len(dates) < 2 or any(old[key] != new[key] for key in shared):
             return False
-        old_dates, new_dates = ([posted_at for posted_at, _ in side.values() if posted_at] for side in (old, new))
+        old_dates, new_dates = (
+            [posted_at.date() for posted_at, _ in side.values() if posted_at] for side in (old, new)
+        )
         start, end = max(min(old_dates), min(new_dates)), min(max(old_dates), max(new_dates))
         return all(
-            2 * len(shared) > sum(posted_at is None or start <= posted_at <= end for posted_at, _ in side.values())
+            2 * len(shared)
+            > sum(posted_at is None or start <= posted_at.date() <= end for posted_at, _ in side.values())
             for side in (old, new)
         )
 
