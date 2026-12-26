@@ -25,7 +25,9 @@
     // The server answered by reloading the page or going to the login page.
     if (xhr.getResponseHeader("HX-Refresh") || xhr.getResponseHeader("HX-Redirect")) return;
     const template = document.getElementById("request-error-toasts").content;
-    const kind = xhr.status === 0 ? "offline" : xhr.status === 404 ? "gone" : "failed";
+    // A 404 for anything else is not about a removed item: a proxy may send one while the app is down.
+    const gone = xhr.status === 404 && /^\/(links|connections|accounts)\//.test(requestConfig.path);
+    const kind = xhr.status === 0 ? "offline" : gone ? "gone" : "failed";
     const toast = template.querySelector(`[data-request-error="${kind}"] #toast-container > div`);
     document.getElementById("toast-container").replaceChildren(toast.cloneNode(true));
     scheduleToasts();

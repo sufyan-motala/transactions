@@ -58,12 +58,15 @@ def test_switch_of_a_connection_removed_in_another_tab(page: Page, demo_server, 
     browser_errors.clear()
 
 
-def test_failed_sync_says_so_and_the_list_stays(page: Page, demo_server, browser_errors: list[str]) -> None:
+@pytest.mark.parametrize("status", [502, 404])
+def test_failed_sync_says_so_and_the_list_stays(
+    page: Page, demo_server, browser_errors: list[str], status: int
+) -> None:
     page.goto(demo_server.url)
     rows = page.locator("[data-month-row]")
     expect(rows.first).to_be_visible()
     count = rows.count()
-    page.route("**/sync", lambda route: route.fulfill(status=502, body="bad gateway"))
+    page.route("**/sync", lambda route: route.fulfill(status=status, body="no app here"))
     page.get_by_role("button", name="Sync now").click()
 
     expect(_toast(page)).to_contain_text("Something went wrong")
