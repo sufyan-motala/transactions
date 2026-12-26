@@ -441,3 +441,101 @@ def test_stuck_month_heading_is_not_covered_by_the_header(page: Page, seeded: Se
     assert box["y"] >= header_bottom - 0.5, f"heading top {box['y']}px is under the header (bottom {header_bottom}px)"
     heading.click(timeout=2_000)
     expect(heading).to_have_attribute("aria-expanded", "false")
+
+
+# SimpleFIN names a custom currency by URL: one long word that can't wrap at spaces.
+CUSTOM_CURRENCY = "https://www.example.com/rewards/flight-miles"
+
+
+@pytest.mark.parametrize("path", ["/", "/settings"])
+@pytest.mark.parametrize("width", [320, 375])
+def test_custom_currency_url_causes_no_horizontal_overflow(
+    page: Page, seeded: Seeded, live_server, width, path
+) -> None:
+    with _session(live_server) as session:
+        account = session.scalars(select(Account).join(Connection).where(Connection.link_id == seeded.link_id)).one()
+        account.currency = CUSTOM_CURRENCY
+        # Spent this month, so the summary at the top names the currency too.
+        transaction = session.scalars(select(Transaction).where(Transaction.account_id == account.id).limit(1)).one()
+        now = datetime.now(UTC)
+        transaction.posted_at = transaction.transacted_at = transaction.occurred_at = now
+        session.commit()
+
+    page.set_viewport_size({"width": width, "height": 740})
+    page.goto(f"{live_server.url}{path}")
+    expect(page.get_by_text(CUSTOM_CURRENCY).first).to_be_visible()
+
+    overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    assert overflow <= 0, f"{path} is {overflow}px wider than a {width}px screen"
+
+
+@pytest.mark.parametrize("width", [320, 375])
+def test_url_in_a_sync_problem_causes_no_horizontal_overflow(page: Page, seeded: Seeded, live_server, width) -> None:
+    link_to_bank = "https://bank.example/reconnect/" + "a1b2c3d4" * 10
+    with _session(live_server) as session:
+        link = session.scalars(select(Link).where(Link.id == seeded.link_id)).one()
+        link.last_sync_error = f"Sign in again at {link_to_bank}"
+        link.sync_issues = [f"E2E Bank needs attention: {link_to_bank}"]
+        session.commit()
+
+    page.set_viewport_size({"width": width, "height": 740})
+    page.goto(f"{live_server.url}/settings")
+    expect(page.get_by_text(link_to_bank).first).to_be_visible()
+
+    overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    assert overflow <= 0, f"/settings is {overflow}px wider than a {width}px screen"
+
+
+# For each element: its number's line count and whether the number runs into the switch or date beside it.
+AMOUNT_LAYOUT = """
+(element) => {
+  const texts = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    const match = texts.currentNode.data.match(/-?[$]?[0-9][0-9,]*[.][0-9]+/);
+    if (!match) continue;
+    const range = document.createRange();
+    range.setStart(texts.currentNode, match.index);
+    range.setEnd(texts.currentNode, match.index + match[0].length);
+    const lines = new Set([...range.getClientRects()].map((rect) => Math.round(rect.top))).size;
+    const beside = element.closest("li, .justify-between")?.querySelector("time, form");
+    const overlaps = !!beside && range.getBoundingClientRect().right > beside.getBoundingClientRect().left;
+    return { number: match[0], lines, overlaps };
+  }
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("currency", "amount", "number"),
+    [
+        ("CAD", "-1234.50", "$1,234.50"),
+        ("CAD", "-999999.99", "$999,999.99"),
+        ("KWD", "-1234.500", "1,234.500"),
+        ("KWD", "-999999.990", "999,999.990"),
+        (CUSTOM_CURRENCY, "-999999.99", "999,999.99"),
+    ],
+)
+def test_amounts_stay_on_one_line_on_a_small_phone(
+    page: Page, seeded: Seeded, live_server, currency, amount, number
+) -> None:
+    with _session(live_server) as session:
+        account = session.scalars(select(Account).join(Connection).where(Connection.link_id == seeded.link_id)).one()
+        account.currency = currency
+        account.balance = Decimal(amount)
+        newest = select(Transaction).where(Transaction.account_id == account.id, Transaction.external_id == "t001")
+        transaction = session.scalars(newest).one()
+        transaction.amount = Decimal(amount)
+        transaction.posted_at = transaction.transacted_at = transaction.occurred_at = datetime.now(UTC)
+        session.commit()
+
+    page.set_viewport_size({"width": 320, "height": 740})
+    page.goto(live_server.url)
+    summary = page.locator("#month-summary span", has_text=number).first
+    heading = page.locator("[data-month-toggle] > span", has_text=number).first
+    row = page.locator("[data-month-row] span", has_text=number).first
+    for shown in (summary, heading, row):
+        assert shown.evaluate(AMOUNT_LAYOUT) == {"number": number, "lines": 1, "overlaps": False}
+
+    page.goto(f"{live_server.url}/settings")
+    balance = page.locator(".link-card .font-mono", has_text=number)
+    assert balance.evaluate(AMOUNT_LAYOUT) == {"number": f"-{number}", "lines": 1, "overlaps": False}

@@ -1,3 +1,4 @@
+import re
 from collections.abc import Iterable
 from datetime import datetime
 from decimal import Decimal
@@ -9,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import Request
 from fastapi.templating import Jinja2Templates
+from markupsafe import Markup
 from starlette.responses import Response
 
 from transactions_core import format_amount
@@ -22,12 +24,16 @@ TEMPLATES_DIR = Path(__file__).parent / "templates"
 CURRENCY_SYMBOLS = {"CAD": "$", "USD": "$", "AUD": "$", "EUR": "€", "GBP": "£", "JPY": "¥", "INR": "₹"}
 """Currencies shown with a symbol; others are shown with their code."""
 
+_LONG_CODE = re.compile(r"(?<!\S)((?=\S*[^\W\d_])\S{4,})")
+"""A word with a letter in it (so not an amount) that is longer than an ISO currency code."""
+
 
 def create_templates(timezone: ZoneInfo) -> Jinja2Templates:
     templates = Jinja2Templates(directory=TEMPLATES_DIR)
     templates.env.filters.update(
         money=format_money,
         money_totals=format_totals,
+        breakable_codes=breakable_codes,
         day=partial(_format_local, timezone=timezone, pattern="%a, %b %d"),
         iso_day=partial(_format_local, timezone=timezone, pattern="%Y-%m-%d"),
         timestamp=partial(_format_local, timezone=timezone, pattern="%b %d, %I:%M %p"),
@@ -81,6 +87,14 @@ def _labelled_money(amount: Decimal, currency: str) -> str:
     """Money that names its currency even when shown with a shared symbol like $."""
     money = format_money(amount, currency)
     return f"{money} {currency}" if currency in CURRENCY_SYMBOLS else money
+
+
+def breakable_codes(money: str) -> Markup:
+    """Formatted money whose long currency codes (SimpleFIN allows URLs) may wrap anywhere, but never its amounts."""
+    code = Markup('<span class="[overflow-wrap:anywhere]">{}</span>')
+    # Splitting on a pattern with one group puts the codes at the odd positions.
+    parts = _LONG_CODE.split(money)
+    return Markup("").join(code.format(part) if i % 2 else part for i, part in enumerate(parts))
 
 
 def group_by_month(rows: Iterable[TransactionRow], timezone: ZoneInfo) -> list[tuple[str, list[TransactionRow]]]:

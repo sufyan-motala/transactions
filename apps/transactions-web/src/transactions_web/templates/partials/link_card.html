@@ -9,14 +9,14 @@
       <div class="text-xs text-gray-400 mt-1">Hidden from the dashboard</div>
       {% endif %}
       {% if link.last_sync_error %}
-      <div class="text-xs text-red-400 mt-1">{{ link.last_sync_error }}</div>
+      <div class="text-xs text-red-400 mt-1 [overflow-wrap:anywhere]">{{ link.last_sync_error }}</div>
       {% elif link.last_synced_at %}
       <div class="text-xs text-gray-400 mt-1">Synced {{ link.last_synced_at | timestamp }}</div>
       {% else %}
       <div class="text-xs text-gray-400 mt-1">Not synced yet</div>
       {% endif %}
       {% for issue in link.sync_issues %}
-      <div class="text-xs text-amber-400 mt-1">{{ issue }}</div>
+      <div class="text-xs text-amber-400 mt-1 [overflow-wrap:anywhere]">{{ issue }}</div>
       {% endfor %}
     </div>
     {{ ui.visibility_toggle("/links/%d/visibility" % link.id, link.hidden, summary.provider_name, csrf_token) }}
@@ -32,14 +32,15 @@
     </div>
 
     {% for account in item.accounts %}
-    <div class="bg-black/30 rounded-xl p-4 border border-white/5 flex justify-between items-center gap-4">
-      <div class="flex items-center gap-4 min-w-0 {{ '' if connection_shown and not account.hidden else 'opacity-50' }}">
+    <div class="bg-black/30 rounded-xl p-4 border border-white/5 flex justify-between items-center gap-4 max-[359px]:gap-2 max-[359px]:p-3">
+      <div class="flex items-center gap-4 max-[359px]:gap-2 min-w-0 {{ '' if connection_shown and not account.hidden else 'opacity-50' }}">
         <div class="w-10 h-10 rounded-full bg-white/5 flex items-center justify-center border border-white/5 shrink-0">
           {{ ui.bank("text-gray-400 w-5 h-5") }}
         </div>
         <div class="min-w-0">
           <div class="text-base font-bold text-white tracking-tight truncate">{{ account.name }}</div>
-          <div class="text-sm font-mono text-gray-400">{{ account.balance | money(account.currency) }} <span class="text-[10px] text-gray-400 uppercase tracking-wider">{{ account.currency }}</span></div>
+          {% set balance = account.balance | money(account.currency) %}
+          <div class="text-sm font-mono text-gray-400">{{ balance | breakable_codes }}{% if not balance.endswith(account.currency) %} <span class="text-[10px] text-gray-400 uppercase tracking-wider">{{ account.currency }}</span>{% endif %}</div>
         </div>
       </div>
       {{ ui.visibility_toggle("/accounts/%d/visibility" % account.id, account.hidden, account.name, csrf_token, parent_hidden=not connection_shown) }}
