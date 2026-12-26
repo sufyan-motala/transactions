@@ -7,6 +7,7 @@ from .errors import (
     UnknownProviderError,
 )
 from .models import INVALID_DATA_CODE, PARTIAL_FETCH_CODE, Account, Connection, FetchIssue, FetchResult, Transaction
+from .money import format_amount
 from .providers import PROVIDERS, Credentials, DemoProvider, Provider, SimpleFinProvider, get_provider_class
 
 __all__ = [
@@ -28,5 +29,6 @@ __all__ = [
     "SimpleFinProvider",
     "Transaction",
     "UnknownProviderError",
+    "format_amount",
     "get_provider_class",
 ]
