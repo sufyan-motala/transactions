@@ -87,8 +87,8 @@ def _expected(pending, accounts=ACCOUNTS) -> set[str]:
     ("issues", "kept"),
     [
         pytest.param([], [], id="no-issue"),
-        pytest.param([_issue(*A1)], [A1], id="stored-pair"),
-        pytest.param([_issue(*B1)], [B1], id="stored-pair-on-other-connection"),
+        pytest.param([_issue(*A1)], [A1], id="fetched-pair"),
+        pytest.param([_issue(*B1)], [B1], id="fetched-pair-on-other-connection"),
         pytest.param([_issue(None, "ACT-1")], [A1, B1], id="account-only"),
         pytest.param([_issue("CON-X", "ACT-1")], [A1, B1], id="unknown-connection"),
         pytest.param([_issue("CON-B", "ACT-2")], [A2], id="known-connection-without-account"),
@@ -98,9 +98,9 @@ def _expected(pending, accounts=ACCOUNTS) -> set[str]:
         pytest.param([_held(*A1)], [], id="held-pair"),
         pytest.param([_held(None, "ACT-1")], [], id="held-account-only"),
         pytest.param([_held("CON-X", "ACT-1")], [], id="held-unknown-connection"),
-        pytest.param([_held(*A1), _issue(*A1)], [A1], id="held-and-stored-pair"),
+        pytest.param([_held(*A1), _issue(*A1)], [A1], id="held-and-fetched-pair"),
         pytest.param([_issue(*A1), _issue(*B1)], [A1, B1], id="two-pairs-with-same-account-id"),
-        pytest.param([_issue(*A1), _issue("CON-X", "ACT-1")], [A1, B1], id="stored-pair-and-fallback"),
+        pytest.param([_issue(*A1), _issue("CON-X", "ACT-1")], [A1, B1], id="fetched-pair-and-fallback"),
         pytest.param([_issue(*A2), _issue("CON-B")], [A2, B1, B3], id="pair-and-connection"),
         pytest.param([_issue(*A1), _issue()], ACCOUNTS, id="pair-and-unscoped"),
     ],
@@ -124,7 +124,7 @@ async def test_pending_still_returned_is_kept_beside_held_back_accounts(sync_ser
 
 
 @pytest.mark.parametrize("fetched", [(A2, B1, B3), (B1, B3)], ids=["account-missing", "connection-missing"])
-async def test_issue_for_a_stored_account_not_fetched_holds_back_nothing_else(
+async def test_issue_for_a_stored_account_not_fetched_holds_back_its_account_id(
     sync_service, engine, user_id, fake_provider, fetched
 ):
     link_id = await _connect(sync_service, engine, fake_provider, user_id)
@@ -132,11 +132,33 @@ async def test_issue_for_a_stored_account_not_fetched_holds_back_nothing_else(
     fake_provider.result = _result(fetched, issues=[_issue(*A1)])
     await sync_service.sync_link(link_id)
 
-    # Accounts that weren't fetched are never cleaned up.
-    assert _stored(engine, link_id) == _expected(set(ACCOUNTS) - set(fetched))
+    # Accounts that weren't fetched are never cleaned up. Of the fetched ones, only B1 shares the account id.
+    assert _stored(engine, link_id) == _expected((set(ACCOUNTS) - set(fetched)) | {B1})
 
 
-async def test_an_account_of_another_link_does_not_count_as_stored(sync_service, engine, user_id, fake_provider):
+async def test_issue_naming_the_old_connection_holds_back_the_account_under_its_new_one(
+    sync_service, engine, user_id, fake_provider
+):
+    link_id = await _connect(sync_service, engine, fake_provider, user_id, (A1,))
+    fake_provider.result = _result((B1,), [_transaction(B1, pending=True)])
+    await sync_service.sync_link(link_id)
+    both_stored = _expected([A1, B1], [A1])
+    assert _stored(engine, link_id) == both_stored
+    with Session(engine) as session:
+        assert len(session.scalars(select(models.Account)).all()) == 2  # The old row is left over, not moved.
+
+    fake_provider.result = _result((B1,), issues=[_issue(*A1)])
+    await sync_service.sync_link(link_id)
+    assert _stored(engine, link_id) == both_stored
+
+    fake_provider.result = _result((B1,))
+    await sync_service.sync_link(link_id)
+    assert _stored(engine, link_id) == _expected([A1], [A1])
+
+
+async def test_issue_naming_an_account_of_another_link_falls_back_to_its_account_id(
+    sync_service, engine, user_id, fake_provider
+):
     with Session(engine) as session:
         other = models.User(username="bob", password_hash="unused")
         session.add(other)
