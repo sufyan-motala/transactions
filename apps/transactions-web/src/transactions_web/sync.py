@@ -351,6 +351,7 @@ class SyncService:
                     attempt.now,
                     first_seen=_first_seen(session, link_id),
                 )
+                _lock_link(session, new)  # Or its credentials would live on in the old link after a disconnect.
             except LinkGoneError:
                 session.rollback()
                 return False

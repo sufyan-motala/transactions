@@ -8,7 +8,7 @@ from typing import ClassVar
 from zoneinfo import ZoneInfo
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, event, func, select
 from sqlalchemy.orm import Session
 
 from transactions_core import AuthenticationError, FetchIssue, FetchResult, ProviderUnavailableError
@@ -110,6 +110,30 @@ async def test_reconnecting_before_the_failure_was_noticed_does_not_duplicate(sy
 
     assert _transactions(engine) == ["NEW", "OLD"]
     assert _tokens(engine, sync_service) == ['{"token": "second"}']
+
+
+async def test_disconnecting_the_new_link_just_before_it_is_merged_keeps_the_old_one(
+    sync_service, engine, user_id, bank
+):
+    await sync_service.connect(user_id, "fake", "first")
+    bank.failures["first"] = REVOKED
+    writes = []
+
+    def disconnect_first(connection, cursor, statement, parameters, context, executemany):
+        # The first write after asking whether the old credentials still work is the merge's.
+        if bank.fetched == ["first", "second", "first"] and statement.startswith("UPDATE links") and not writes:
+            writes.append(statement)
+            with Session(engine) as other:
+                other.execute(delete(Link).where(Link.id == select(func.max(Link.id)).scalar_subquery()))
+                other.commit()
+
+    event.listen(engine, "before_cursor_execute", disconnect_first)
+
+    await sync_service.connect(user_id, "fake", "second")
+
+    assert writes
+    assert _tokens(engine, sync_service) == ['{"token": "first"}']
+    assert _transactions(engine) == ["NEW", "OLD"]
 
 
 async def test_reconnecting_keeps_what_was_hidden(sync_service, engine, user_id, bank):
