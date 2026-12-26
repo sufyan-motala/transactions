@@ -14,11 +14,11 @@
       aria-expanded="true"
       class="w-full min-h-[44px] flex items-baseline justify-between gap-2 sm:gap-4 px-1 py-3 text-left hover:bg-white/[0.02] transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-white"
     >
-      <span class="flex items-center gap-2 pl-2 sm:pl-4 text-xs font-bold text-gray-400 uppercase tracking-widest">
+      <span class="flex shrink-0 items-center gap-2 pl-2 sm:pl-4 text-xs font-bold text-gray-400 uppercase tracking-widest">
         {{ ui.chevron_down("month-chevron w-3.5 h-3.5 self-center shrink-0 transition-transform") }}
         <span data-month-name>{{ month }}</span>
       </span>
-      <span class="text-xs font-medium text-gray-400 pr-2 sm:pr-4 text-right">{{ month_totals.get(month, {}) | money_totals }} spent</span>
+      <span class="min-w-0 [overflow-wrap:anywhere] text-xs font-medium text-gray-400 pr-2 sm:pr-4 text-right">{{ month_totals.get(month, {}) | money_totals }} spent</span>
     </button>
   </h2>
   {% endif %}
@@ -34,7 +34,7 @@
       </div>
       <div class="flex flex-col gap-1 min-w-0">
         <div class="flex items-center flex-wrap gap-x-2 gap-y-1">
-          <span class="text-lg font-bold tracking-tight break-words {{ 'text-green-400' if txn.amount > 0 else 'text-white' }}">
+          <span class="min-w-0 text-lg font-bold tracking-tight [overflow-wrap:anywhere] {{ 'text-green-400' if txn.amount > 0 else 'text-white' }}">
             {% if txn.amount > 0 %}<span class="sr-only">Received </span>{% elif txn.amount < 0 %}<span class="sr-only">Spent </span>{% endif %}
             {{ txn.amount | abs | money(row.account.currency) }}
           </span>

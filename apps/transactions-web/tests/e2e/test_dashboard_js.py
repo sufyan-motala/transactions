@@ -441,3 +441,46 @@ def test_stuck_month_heading_is_not_covered_by_the_header(page: Page, seeded: Se
     assert box["y"] >= header_bottom - 0.5, f"heading top {box['y']}px is under the header (bottom {header_bottom}px)"
     heading.click(timeout=2_000)
     expect(heading).to_have_attribute("aria-expanded", "false")
+
+
+# SimpleFIN names a custom currency by URL: one long word that can't wrap at spaces.
+CUSTOM_CURRENCY = "https://www.example.com/rewards/flight-miles"
+
+
+@pytest.mark.parametrize("path", ["/", "/settings"])
+@pytest.mark.parametrize("width", [320, 375])
+def test_custom_currency_url_causes_no_horizontal_overflow(
+    page: Page, seeded: Seeded, live_server, width, path
+) -> None:
+    with _session(live_server) as session:
+        account = session.scalars(select(Account).join(Connection).where(Connection.link_id == seeded.link_id)).one()
+        account.currency = CUSTOM_CURRENCY
+        # Spent this month, so the summary at the top names the currency too.
+        transaction = session.scalars(select(Transaction).where(Transaction.account_id == account.id).limit(1)).one()
+        now = datetime.now(UTC)
+        transaction.posted_at = transaction.transacted_at = transaction.occurred_at = now
+        session.commit()
+
+    page.set_viewport_size({"width": width, "height": 740})
+    page.goto(f"{live_server.url}{path}")
+    expect(page.get_by_text(CUSTOM_CURRENCY).first).to_be_visible()
+
+    overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    assert overflow <= 0, f"{path} is {overflow}px wider than a {width}px screen"
+
+
+@pytest.mark.parametrize("width", [320, 375])
+def test_url_in_a_sync_problem_causes_no_horizontal_overflow(page: Page, seeded: Seeded, live_server, width) -> None:
+    link_to_bank = "https://bank.example/reconnect/" + "a1b2c3d4" * 10
+    with _session(live_server) as session:
+        link = session.scalars(select(Link).where(Link.id == seeded.link_id)).one()
+        link.last_sync_error = f"Sign in again at {link_to_bank}"
+        link.sync_issues = [f"E2E Bank needs attention: {link_to_bank}"]
+        session.commit()
+
+    page.set_viewport_size({"width": width, "height": 740})
+    page.goto(f"{live_server.url}/settings")
+    expect(page.get_by_text(link_to_bank).first).to_be_visible()
+
+    overflow = page.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    assert overflow <= 0, f"/settings is {overflow}px wider than a {width}px screen"
