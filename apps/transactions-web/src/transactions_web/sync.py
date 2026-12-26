@@ -54,6 +54,8 @@ LOOKUP_BATCH = 500
 """Transaction ids per lookup query, well under SQLite's limit on bound parameters."""
 WRITE_BATCH = 1000
 """Transactions written per statement."""
+MIN_SHARED_TRANSACTIONS = 3
+"""Fewest posted transactions in common that show an account to be the same after its connection id and name changed."""
 MISSED_HISTORY_WAITING = "Transactions missed earlier will be looked for within about a day."
 NEW_ACCOUNT_DELAYED_CODE = "client.new_account_delayed"
 """Issue code for an account left out of a sync because its older history could not be fetched."""
@@ -842,10 +844,11 @@ def _with_shared_transactions(
 ) -> list[tuple[Connection, Account, str]]:
     """The candidates whose posted transactions show that both are the same account.
 
-    Ids need only be unique within an account, so one in common may be a coincidence. Each id in both must have the same
-    amount and date, and over the dates that both cover, most of either's transactions must be in both. An amended
-    transaction can prevent a match, but a wrong one would mix two histories. Pending ones don't count, since they
-    change when they post.
+    Ids need only be unique within an account, so a few in common, such as a monthly fee, may be a coincidence. At least
+    ``MIN_SHARED_TRANSACTIONS`` must be in both, on more than one date. Each id in both must have the same amount and
+    date. Between the dates where both have transactions, most of either's must be in both. This misses quiet accounts
+    and some amended ones, but a wrong match would mix two histories. Pending ones don't count, since they change when
+    they post.
     """
     if not candidates:
         return []
@@ -860,20 +863,23 @@ def _with_shared_transactions(
         new = {
             key: (transaction.posted_at, transaction.amount)
             for key, transaction in fetched[new_id, row.external_id].items()
-            if transaction.posted_at and not transaction.pending
+            if not transaction.pending
         }
         stored = session.execute(
             select(Transaction.external_id, Transaction.posted_at, Transaction.amount).where(
                 Transaction.account_id == row.id, Transaction.pending.is_(False)
             )
         )
-        old = {key: (posted_at, amount) for key, posted_at, amount in stored if posted_at}
+        old = {key: (posted_at, amount) for key, posted_at, amount in stored}
         shared = old.keys() & new.keys()
-        if not shared or any(old[key] != new[key] for key in shared):
+        dates = {posted_at for key in shared if (posted_at := old[key][0])}
+        if len(shared) < MIN_SHARED_TRANSACTIONS or len(dates) < 2 or any(old[key] != new[key] for key in shared):
             return False
-        start, end = max(min(old.values())[0], min(new.values())[0]), min(max(old.values())[0], max(new.values())[0])
+        old_dates, new_dates = ([posted_at for posted_at, _ in side.values() if posted_at] for side in (old, new))
+        start, end = max(min(old_dates), min(new_dates)), min(max(old_dates), max(new_dates))
         return all(
-            2 * len(shared) > sum(start <= posted_at <= end for posted_at, _ in side.values()) for side in (old, new)
+            2 * len(shared) > sum(posted_at is None or start <= posted_at <= end for posted_at, _ in side.values())
+            for side in (old, new)
         )
 
     return [(old, row, new_id) for old, row, new_id in candidates if is_same(row, new_id)]

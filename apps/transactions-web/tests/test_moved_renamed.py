@@ -42,6 +42,8 @@ def transactions(make_transaction) -> list[core.Transaction]:
     return [
         make_transaction("T1", NOW - timedelta(days=2), amount="-20.00"),
         make_transaction("T2", NOW - timedelta(days=40), amount="-7.00"),
+        make_transaction("T3", NOW - timedelta(days=20), amount="-8.00"),
+        make_transaction("T4", NOW - timedelta(days=60), amount="-9.00"),
     ]
 
 
@@ -83,10 +85,10 @@ async def test_reconnecting_continues_a_link_whose_only_account_was_also_renamed
         link_id = session.scalars(select(Link.id)).one()
 
     del answers["first"]
-    answers["second"] = at("CON-NEW", "Everyday", transactions[:1])
+    answers["second"] = at("CON-NEW", "Everyday", transactions[:3])
     await sync_service.connect(user_id, "fake", "second")
 
-    assert _stored(engine) == [("CON-NEW", "Everyday", 2)]
+    assert _stored(engine) == [("CON-NEW", "Everyday", 4)]
     with Session(engine) as session:
         assert session.scalars(select(Link.id)).all() == [link_id]
 
@@ -105,7 +107,7 @@ async def test_reconnecting_leaves_no_old_copy_of_a_renamed_account(
     answers["second"] = bank("CON-NEW", "Everyday")
     await sync_service.connect(user_id, "fake", "second")
 
-    assert _stored(engine) == [("CON-NEW", "Everyday", 2), ("CON-NEW", "Savings", 0)]
+    assert _stored(engine) == [("CON-NEW", "Everyday", 4), ("CON-NEW", "Savings", 0)]
 
 
 async def test_a_sync_follows_a_renamed_account(sync_service, engine, user_id, answers, at, transactions):
@@ -117,21 +119,26 @@ async def test_a_sync_follows_a_renamed_account(sync_service, engine, user_id, a
     answers["first"] = at("CON-NEW", "Everyday", transactions)
     await sync_service.sync_link(link_id)
 
-    assert _stored(engine) == [("CON-NEW", "Everyday", 2)]
+    assert _stored(engine) == [("CON-NEW", "Everyday", 4)]
 
 
-@pytest.mark.parametrize("difference", ["none shared", "amount", "date", "one of two", "pending"])
+@pytest.mark.parametrize("difference", ["none shared", "too few", "one date", "amount", "date", "pending", "undated"])
 async def test_a_renamed_account_stays_apart_unless_its_transactions_agree(
     sync_service, engine, user_id, answers, at, transactions, difference
 ):
-    first, second = transactions
-    before, after = {
-        "none shared": ([first], [second]),
-        "amount": ([first], [replace(first, amount=Decimal("-3.00"))]),
-        "date": ([first], [replace(first, posted_at=NOW)]),
-        "one of two": ([first, second], [first, replace(second, amount=Decimal("-3.00"))]),
-        "pending": ([replace(first, pending=True)], [replace(first, pending=True)]),
-    }[difference]
+    first, *rest = transactions
+    fields: dict[str, dict[str, object]] = {
+        "one date": {"posted_at": NOW},
+        "pending": {"pending": True},
+        "undated": {"posted_at": None},
+    }
+    before = [replace(transaction, **fields.get(difference, {})) for transaction in transactions]
+    after = {
+        "none shared": [replace(transaction, id=f"N-{transaction.id}") for transaction in transactions],
+        "too few": transactions[:2],
+        "amount": [replace(first, amount=Decimal("-3.00")), *rest],
+        "date": [replace(first, posted_at=NOW), *rest],
+    }.get(difference, before)
     answers["first"] = at("BANK", "Chequing", before)
     await sync_service.connect(user_id, "fake", "first")
     del answers["first"]
@@ -141,22 +148,28 @@ async def test_a_renamed_account_stays_apart_unless_its_transactions_agree(
     assert _stored(engine) == [("BANK", "Chequing", len(before)), ("CON-NEW", "Everyday", len(after))]
 
 
-async def test_one_coincidence_does_not_merge_two_accounts(
-    sync_service, engine, user_id, answers, at, transactions, make_transaction
+@pytest.mark.parametrize("shared", [1, 3])
+@pytest.mark.parametrize("sparse", [None, "old", "new"])
+async def test_transactions_in_common_by_coincidence_do_not_merge_two_accounts(
+    sync_service, engine, user_id, answers, at, make_transaction, sparse, shared
 ):
-    """Two logins at a bank can have accounts with the same id and a fee with the same id, date and amount."""
+    """Two logins at a bank can have accounts with the same id and fees with the same id, date and amount."""
+    fees = [make_transaction(f"FEE{n}", NOW - timedelta(days=1 + 28 * n), amount="-5.00") for n in range(shared)]
 
     def history(prefix: str) -> list[core.Transaction]:
-        own = [make_transaction(f"{prefix}{day}", NOW - timedelta(days=day), amount="-1.00") for day in range(1, 20)]
-        return [transactions[0], *own]
+        return fees + [
+            make_transaction(f"{prefix}{day}", NOW - timedelta(days=day), amount="-1.00") for day in range(1, 80)
+        ]
 
-    answers["first"] = at("BANK", "Sam", history("S"))
+    old = fees if sparse == "old" else history("S")
+    new = fees if sparse == "new" else history("K")
+    answers["first"] = at("BANK", "Sam", old)
     await sync_service.connect(user_id, "fake", "first")
     del answers["first"]
-    answers["second"] = at("CON-NEW", "Kim", history("K"))
+    answers["second"] = at("CON-NEW", "Kim", new)
     await sync_service.connect(user_id, "fake", "second")
 
-    assert _stored(engine) == [("BANK", "Sam", 20), ("CON-NEW", "Kim", 20)]
+    assert _stored(engine) == [("BANK", "Sam", len(old)), ("CON-NEW", "Kim", len(new))]
 
 
 async def test_what_only_one_side_covers_does_not_count_against_a_match(
@@ -186,7 +199,7 @@ async def test_nothing_moves_if_two_renamed_accounts_match(sync_service, engine,
     )
     await sync_service.connect(user_id, "fake", "second")
 
-    assert _stored(engine) == [("BANK", "Chequing", 2), ("CON-KIM", "Joint", 2), ("CON-SAM", "Everyday", 2)]
+    assert _stored(engine) == [("BANK", "Chequing", 4), ("CON-KIM", "Joint", 4), ("CON-SAM", "Everyday", 4)]
 
 
 async def test_an_account_with_the_same_name_wins_over_a_renamed_one(
@@ -209,6 +222,6 @@ async def test_an_account_with_the_same_name_wins_over_a_renamed_one(
         account_id = session.scalars(select(Account.id)).one()
     await sync_service.sync_link(link_id)
 
-    assert _stored(engine) == [("CON-KIM", "Joint", 2), ("CON-SAM", "Chequing", 2)]
+    assert _stored(engine) == [("CON-KIM", "Joint", 4), ("CON-SAM", "Chequing", 4)]
     with Session(engine) as session:
         assert session.get_one(Account, account_id).name == "Chequing"
