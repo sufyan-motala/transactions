@@ -402,6 +402,28 @@ async def test_link_deleted_just_before_a_sync_writes_to_it_is_not_an_error(
         assert session.scalar(select(func.count()).select_from(Link)) == 0
 
 
+async def test_link_deleted_right_after_connecting_is_not_an_error(sync_service, engine, user_id, fake_provider):
+    inserted, deleted = [], []
+
+    def disconnect(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("INSERT INTO links"):
+            inserted.append(statement)
+        elif inserted and not deleted and statement.startswith("SELECT links"):
+            deleted.append(statement)
+            with Session(engine) as other:
+                other.execute(delete(Link))
+                other.commit()
+
+    event.listen(engine, "before_cursor_execute", disconnect)
+
+    await sync_service.connect(user_id, "fake", "token")
+
+    assert deleted
+    assert fake_provider.fetch_starts == []
+    with Session(engine) as session:
+        assert session.scalar(select(func.count()).select_from(Link)) == 0
+
+
 @pytest.mark.parametrize(
     "issue",
     [
