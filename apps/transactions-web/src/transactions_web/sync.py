@@ -54,6 +54,8 @@ LOOKUP_BATCH = 500
 """Transaction ids per lookup query, well under SQLite's limit on bound parameters."""
 WRITE_BATCH = 1000
 """Transactions written per statement."""
+MIN_SHARED_TRANSACTIONS = 3
+"""Fewest posted transactions in common that show an account to be the same after its connection id and name changed."""
 MISSED_HISTORY_WAITING = "Transactions missed earlier will be looked for within about a day."
 NEW_ACCOUNT_DELAYED_CODE = "client.new_account_delayed"
 """Issue code for an account left out of a sync because its older history could not be fetched."""
@@ -268,7 +270,6 @@ class SyncService:
             # Ids are only unique within a provider's server, so the institution and currency must match too.
             identity = (Connection.external_id, Connection.institution_id, Account.external_id, Account.currency)
             accounts = select(*identity).join(Account, Account.connection_id == Connection.id)
-            fetched = _stored_accounts(session, link_id, issues)
             own = {tuple(row) for row in session.execute(accounts.where(Connection.link_id == link_id))}
             others = session.scalars(
                 select(Link)
@@ -278,7 +279,10 @@ class SyncService:
                     tuple_(Link.created_at, Link.id) < (link.created_at, link.id),
                 )
                 .order_by(Link.last_synced_at.desc().nulls_last(), Link.created_at.desc(), Link.id.desc())
-            )
+            ).all()
+            if not others:
+                return []
+            fetched = _stored_result(session, link_id, issues)
 
             def shared(other: Link) -> list[bool]:
                 """For each account in common, whether the other link shows it."""
@@ -689,8 +693,14 @@ def _first_seen(session: Session, link_id: int) -> dict[tuple[str, str, str], da
     }
 
 
-def _stored_accounts(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
-    """The connections and accounts stored for a link, as if they had just been fetched with ``issues``."""
+def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
+    """Everything stored for a link, as if it had just been fetched with ``issues``."""
+    transactions = session.execute(
+        select(Connection.external_id, Account.external_id, Transaction)
+        .join(Account, Account.connection_id == Connection.id)
+        .join(Transaction, Transaction.account_id == Account.id)
+        .where(Connection.link_id == link_id)
+    )
     return FetchResult(
         connections=[
             core.Connection(
@@ -711,21 +721,6 @@ def _stored_accounts(session: Session, link_id: int, issues: list[core.FetchIssu
             )
             for (connection_id, account_id), row in _accounts_by_key(session, link_id).items()
         ],
-        transactions=[],
-        issues=issues,
-    )
-
-
-def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
-    """Everything stored for a link, as if it had just been fetched with ``issues``."""
-    transactions = session.execute(
-        select(Connection.external_id, Account.external_id, Transaction)
-        .join(Account, Account.connection_id == Connection.id)
-        .join(Transaction, Transaction.account_id == Account.id)
-        .where(Connection.link_id == link_id)
-    )
-    return replace(
-        _stored_accounts(session, link_id, issues),
         transactions=[
             core.Transaction(
                 id=row.external_id,
@@ -742,6 +737,7 @@ def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]
             )
             for connection_id, account_id, row in transactions
         ],
+        issues=issues,
     )
 
 
@@ -798,7 +794,8 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
 
     Account ids need only be unique within a connection, and moving the wrong account would overwrite its history. So
     one only moves from such a stand-in id to a real one, if its old connection is gone from ``result``, its name,
-    currency and institution are the same, and no other account matches.
+    currency and institution are the same, and no other account matches. One that was renamed too must have
+    transactions in common instead.
     """
     present = {connection.id for connection in result.connections}
     present |= {account.connection_id for account in result.accounts}
@@ -812,19 +809,27 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
     described = {row.id: row for row in result.connections if row.id != row.institution_id}
     # By key first: a provider may repeat an account.
     new = {(a.connection_id, a.id): a for a in result.accounts if (a.connection_id, a.id) not in stored}
-    by_identity: dict[tuple[str, str, str], list[core.Account]] = {}
+    by_identity: dict[tuple[str, str], list[core.Account]] = {}
     for account in new.values():
-        by_identity.setdefault((account.id, account.name, account.currency), []).append(account)
+        by_identity.setdefault((account.id, account.currency), []).append(account)
 
     matches: list[tuple[Connection, Account, str]] = []
+    renamed: list[tuple[Connection, Account, str]] = []
     for (connection_id, account_id), row in stored.items():
         if (old := gone.get(connection_id)) is None:
             continue
-        matches += [
-            (old, row, account.connection_id)
-            for account in by_identity.get((account_id, row.name, row.currency), [])
-            if (connection := described.get(account.connection_id)) and _same_institution(old, connection)
-        ]
+        for account in by_identity.get((account_id, row.currency), []):
+            if (connection := described.get(account.connection_id)) and _same_institution(old, connection):
+                (matches if account.name == row.name else renamed).append((old, row, account.connection_id))
+    # Accounts that match by name are settled, whatever else they resemble.
+    old_named = {row.id for _, row, _ in matches}
+    new_named = {(new_id, row.external_id) for _, row, new_id in matches}
+    renamed = [
+        (old, row, new_id)
+        for old, row, new_id in renamed
+        if row.id not in old_named and (new_id, row.external_id) not in new_named
+    ]
+    matches += _with_shared_transactions(session, renamed, result)
     old_uses = Counter(row.id for _, row, _ in matches)
     new_uses = Counter((new_id, row.external_id) for _, row, new_id in matches)
     return [
@@ -832,6 +837,55 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
         for old, row, new_id in matches
         if old_uses[row.id] == 1 and new_uses[(new_id, row.external_id)] == 1
     ]
+
+
+def _with_shared_transactions(
+    session: Session, candidates: list[tuple[Connection, Account, str]], result: FetchResult
+) -> list[tuple[Connection, Account, str]]:
+    """The candidates whose posted transactions show that both are the same account.
+
+    Ids need only be unique within an account, so a few in common, such as a monthly fee, may be a coincidence. At least
+    ``MIN_SHARED_TRANSACTIONS`` must be in both, on more than one date. Each id in both must have the same amount and
+    date. Between the dates where both have transactions, most of either's must be in both. This misses quiet accounts
+    and some amended ones, but a wrong match would mix two histories. Pending ones don't count, since they change when
+    they post.
+    """
+    if not candidates:
+        return []
+    fetched: dict[tuple[str, str], dict[str, core.Transaction]] = {
+        (new_id, row.external_id): {} for _, row, new_id in candidates
+    }
+    for transaction in result.transactions:
+        if (of_account := fetched.get((transaction.connection_id, transaction.account_id))) is not None:
+            of_account[transaction.id] = transaction  # The last copy of a repeated one wins, as when storing.
+
+    def is_same(row: Account, new_id: str) -> bool:
+        new = {
+            key: (transaction.posted_at, transaction.amount)
+            for key, transaction in fetched[new_id, row.external_id].items()
+            if not transaction.pending
+        }
+        stored = session.execute(
+            select(Transaction.external_id, Transaction.posted_at, Transaction.amount).where(
+                Transaction.account_id == row.id, Transaction.pending.is_(False)
+            )
+        )
+        old = {key: (posted_at, amount) for key, posted_at, amount in stored}
+        shared = old.keys() & new.keys()
+        dates = {posted_at.date() for key in shared if (posted_at := old[key][0])}
+        if len(shared) < MIN_SHARED_TRANSACTIONS or len(dates) < 2 or any(old[key] != new[key] for key in shared):
+            return False
+        old_dates, new_dates = (
+            [posted_at.date() for posted_at, _ in side.values() if posted_at] for side in (old, new)
+        )
+        start, end = max(min(old_dates), min(new_dates)), min(max(old_dates), max(new_dates))
+        return all(
+            2 * len(shared)
+            > sum(posted_at is None or start <= posted_at.date() <= end for posted_at, _ in side.values())
+            for side in (old, new)
+        )
+
+    return [(old, row, new_id) for old, row, new_id in candidates if is_same(row, new_id)]
 
 
 def _same_institution(old: Connection, new: core.Connection) -> bool:
