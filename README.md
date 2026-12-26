@@ -151,7 +151,7 @@ access, connect again with a new setup token. If the new connection has an accou
 common with one whose credentials no longer work, it continues that one, keeping its
 history and which of its banks and accounts are hidden, instead of showing everything
 twice. This also works if the server moved from SimpleFIN v1 to v2 meanwhile, unless the
-account's name changed too. It is checked at each sync during the first day; if it only
+account's name changed too and none of its recent transactions show that it is the same. It is checked at each sync during the first day; if it only
 succeeds at a later one, an account that either connection was showing by then stays shown. Accounts that the new token
 doesn't cover keep their history but stop updating; if it covers one later, that account's
 last 90 days are fetched again. A connection that still works is

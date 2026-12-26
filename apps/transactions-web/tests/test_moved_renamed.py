@@ -1,0 +1,166 @@
+"""An account renamed while its bank's connection id changed is recognised by its transactions."""
+
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from transactions_core import AuthenticationError, FetchResult
+from transactions_core import models as core
+from transactions_web import sync as sync_module
+from transactions_web.models import Account, Connection, Link, Transaction
+
+pytestmark = pytest.mark.anyio
+
+NOW = datetime(2026, 10, 28, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def frozen_now(monkeypatch):
+    monkeypatch.setattr(sync_module, "utcnow", lambda: NOW)
+
+
+@pytest.fixture
+def answers(monkeypatch, fake_provider) -> dict[str, FetchResult]:
+    """What each token gets; one without an answer was revoked."""
+    answers: dict[str, FetchResult] = {}
+
+    async def fetch(self, start, end=None):
+        if (answer := answers.get(self.credentials["token"])) is None:
+            raise AuthenticationError("Access was revoked.")
+        return answer
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    return answers
+
+
+@pytest.fixture
+def transactions(make_transaction) -> list[core.Transaction]:
+    return [
+        make_transaction("T1", NOW - timedelta(days=2), amount="-20.00"),
+        make_transaction("T2", NOW - timedelta(days=40), amount="-7.00"),
+    ]
+
+
+@pytest.fixture
+def at(make_result):
+    """One account at the bank, under the given connection id."""
+
+    def build(connection_id: str, name: str, transactions: list[core.Transaction]) -> FetchResult:
+        result = make_result([replace(transaction, connection_id=connection_id) for transaction in transactions])
+        return replace(
+            result,
+            connections=[core.Connection(id=connection_id, name="Big Bank", institution_id="BANK")],
+            accounts=[replace(result.accounts[0], connection_id=connection_id, name=name)],
+        )
+
+    return build
+
+
+def _stored(engine) -> list[tuple[str, str, int]]:
+    """Every account's (connection id, name, number of transactions)."""
+    with Session(engine) as session:
+        accounts = session.execute(
+            select(Connection.external_id, Account.name, Account.id).join(
+                Account, Account.connection_id == Connection.id
+            )
+        ).all()
+        return sorted(
+            (connection, name, len(session.scalars(select(Transaction).where(Transaction.account_id == row_id)).all()))
+            for connection, name, row_id in accounts
+        )
+
+
+async def test_reconnecting_continues_a_link_whose_only_account_was_also_renamed(
+    sync_service, engine, user_id, answers, at, transactions
+):
+    answers["first"] = at("BANK", "Chequing", transactions)
+    await sync_service.connect(user_id, "fake", "first")
+    with Session(engine) as session:
+        link_id = session.scalars(select(Link.id)).one()
+
+    del answers["first"]
+    answers["second"] = at("CON-NEW", "Everyday", transactions[:1])
+    await sync_service.connect(user_id, "fake", "second")
+
+    assert _stored(engine) == [("CON-NEW", "Everyday", 2)]
+    with Session(engine) as session:
+        assert session.scalars(select(Link.id)).all() == [link_id]
+
+
+async def test_reconnecting_leaves_no_old_copy_of_a_renamed_account(
+    sync_service, engine, user_id, answers, at, transactions
+):
+    def bank(connection_id: str, name: str) -> FetchResult:
+        result = at(connection_id, name, transactions)
+        savings = replace(result.accounts[0], id="ACT-2", name="Savings")
+        return replace(result, accounts=[*result.accounts, savings])
+
+    answers["first"] = bank("BANK", "Chequing")
+    await sync_service.connect(user_id, "fake", "first")
+    del answers["first"]
+    answers["second"] = bank("CON-NEW", "Everyday")
+    await sync_service.connect(user_id, "fake", "second")
+
+    assert _stored(engine) == [("CON-NEW", "Everyday", 2), ("CON-NEW", "Savings", 0)]
+
+
+async def test_a_sync_follows_a_renamed_account(sync_service, engine, user_id, answers, at, transactions):
+    answers["first"] = at("BANK", "Chequing", transactions)
+    await sync_service.connect(user_id, "fake", "first")
+    with Session(engine) as session:
+        link_id = session.scalars(select(Link.id)).one()
+
+    answers["first"] = at("CON-NEW", "Everyday", transactions)
+    await sync_service.sync_link(link_id)
+
+    assert _stored(engine) == [("CON-NEW", "Everyday", 2)]
+
+
+@pytest.mark.parametrize("difference", ["none shared", "amount", "date", "one of two", "pending"])
+async def test_a_renamed_account_stays_apart_unless_its_transactions_agree(
+    sync_service, engine, user_id, answers, at, transactions, difference
+):
+    first, second = transactions
+    before, after = {
+        "none shared": ([first], [second]),
+        "amount": ([first], [replace(first, amount=Decimal("-3.00"))]),
+        "date": ([first], [replace(first, posted_at=NOW)]),
+        "one of two": ([first, second], [first, replace(second, amount=Decimal("-3.00"))]),
+        "pending": ([replace(first, pending=True)], [replace(first, pending=True)]),
+    }[difference]
+    answers["first"] = at("BANK", "Chequing", before)
+    await sync_service.connect(user_id, "fake", "first")
+    del answers["first"]
+    answers["second"] = at("CON-NEW", "Everyday", after)
+    await sync_service.connect(user_id, "fake", "second")
+
+    assert _stored(engine) == [("BANK", "Chequing", len(before)), ("CON-NEW", "Everyday", len(after))]
+
+
+async def test_an_account_with_the_same_name_wins_over_a_renamed_one(
+    sync_service, engine, user_id, answers, at, transactions
+):
+    """Two logins can reach one joint account, each under its own name."""
+    answers["first"] = at("BANK", "Chequing", transactions)
+    await sync_service.connect(user_id, "fake", "first")
+    with Session(engine) as session:
+        link_id = session.scalars(select(Link.id)).one()
+
+    sam, kim = at("CON-SAM", "Chequing", transactions), at("CON-KIM", "Joint", transactions)
+    answers["first"] = replace(
+        sam,
+        connections=[*sam.connections, *kim.connections],
+        accounts=[*kim.accounts, *sam.accounts],
+        transactions=[*sam.transactions, *kim.transactions],
+    )
+    with Session(engine) as session:
+        account_id = session.scalars(select(Account.id)).one()
+    await sync_service.sync_link(link_id)
+
+    assert _stored(engine) == [("CON-KIM", "Joint", 2), ("CON-SAM", "Chequing", 2)]
+    with Session(engine) as session:
+        assert session.get_one(Account, account_id).name == "Chequing"

@@ -145,7 +145,8 @@ async def test_accounts_that_may_be_different_stay_apart(
     elif difference == "has an issue":
         after = replace(after, issues=[FetchIssue("con.auth", "Sign in again.", connection_id="BANK")])
     elif difference == "other name":
-        after = replace(after, accounts=[replace(after.accounts[0], name="Visa")])
+        others = [replace(after.transactions[0], amount=Decimal("-3.00"))]  # The same id, but not the same.
+        after = replace(after, accounts=[replace(after.accounts[0], name="Visa")], transactions=others)
     elif difference == "other currency":
         after = replace(after, accounts=[replace(after.accounts[0], currency="USD")])
     elif difference == "other bank":
@@ -376,6 +377,8 @@ async def test_a_revoked_link_to_an_account_that_may_be_different_is_not_continu
         after = replace(after, connections=[replace(after.connections[0], institution_id="OTHER")])
     else:
         after = replace(after, accounts=[replace(after.accounts[0], **{difference: "USD"})])
+    if difference == "name":
+        after = replace(after, transactions=[])
     _revoke_first_token(monkeypatch, fake_provider, after)
     await sync_service.connect(user_id, "fake", "second")
 

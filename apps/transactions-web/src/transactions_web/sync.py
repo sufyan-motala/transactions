@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from decimal import Decimal
 from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
@@ -268,7 +269,6 @@ class SyncService:
             # Ids are only unique within a provider's server, so the institution and currency must match too.
             identity = (Connection.external_id, Connection.institution_id, Account.external_id, Account.currency)
             accounts = select(*identity).join(Account, Account.connection_id == Connection.id)
-            fetched = _stored_accounts(session, link_id, issues)
             own = {tuple(row) for row in session.execute(accounts.where(Connection.link_id == link_id))}
             others = session.scalars(
                 select(Link)
@@ -278,7 +278,10 @@ class SyncService:
                     tuple_(Link.created_at, Link.id) < (link.created_at, link.id),
                 )
                 .order_by(Link.last_synced_at.desc().nulls_last(), Link.created_at.desc(), Link.id.desc())
-            )
+            ).all()
+            if not others:
+                return []
+            fetched = _stored_result(session, link_id, issues)
 
             def shared(other: Link) -> list[bool]:
                 """For each account in common, whether the other link shows it."""
@@ -689,8 +692,14 @@ def _first_seen(session: Session, link_id: int) -> dict[tuple[str, str, str], da
     }
 
 
-def _stored_accounts(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
-    """The connections and accounts stored for a link, as if they had just been fetched with ``issues``."""
+def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
+    """Everything stored for a link, as if it had just been fetched with ``issues``."""
+    transactions = session.execute(
+        select(Connection.external_id, Account.external_id, Transaction)
+        .join(Account, Account.connection_id == Connection.id)
+        .join(Transaction, Transaction.account_id == Account.id)
+        .where(Connection.link_id == link_id)
+    )
     return FetchResult(
         connections=[
             core.Connection(
@@ -711,21 +720,6 @@ def _stored_accounts(session: Session, link_id: int, issues: list[core.FetchIssu
             )
             for (connection_id, account_id), row in _accounts_by_key(session, link_id).items()
         ],
-        transactions=[],
-        issues=issues,
-    )
-
-
-def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
-    """Everything stored for a link, as if it had just been fetched with ``issues``."""
-    transactions = session.execute(
-        select(Connection.external_id, Account.external_id, Transaction)
-        .join(Account, Account.connection_id == Connection.id)
-        .join(Transaction, Transaction.account_id == Account.id)
-        .where(Connection.link_id == link_id)
-    )
-    return replace(
-        _stored_accounts(session, link_id, issues),
         transactions=[
             core.Transaction(
                 id=row.external_id,
@@ -742,6 +736,7 @@ def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]
             )
             for connection_id, account_id, row in transactions
         ],
+        issues=issues,
     )
 
 
@@ -798,7 +793,8 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
 
     Account ids need only be unique within a connection, and moving the wrong account would overwrite its history. So
     one only moves from such a stand-in id to a real one, if its old connection is gone from ``result``, its name,
-    currency and institution are the same, and no other account matches.
+    currency and institution are the same, and no other account matches. One that was renamed too must have
+    transactions in common instead.
     """
     present = {connection.id for connection in result.connections}
     present |= {account.connection_id for account in result.accounts}
@@ -812,19 +808,27 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
     described = {row.id: row for row in result.connections if row.id != row.institution_id}
     # By key first: a provider may repeat an account.
     new = {(a.connection_id, a.id): a for a in result.accounts if (a.connection_id, a.id) not in stored}
-    by_identity: dict[tuple[str, str, str], list[core.Account]] = {}
+    by_identity: dict[tuple[str, str], list[core.Account]] = {}
     for account in new.values():
-        by_identity.setdefault((account.id, account.name, account.currency), []).append(account)
+        by_identity.setdefault((account.id, account.currency), []).append(account)
 
     matches: list[tuple[Connection, Account, str]] = []
+    renamed: list[tuple[Connection, Account, str]] = []
     for (connection_id, account_id), row in stored.items():
         if (old := gone.get(connection_id)) is None:
             continue
-        matches += [
-            (old, row, account.connection_id)
-            for account in by_identity.get((account_id, row.name, row.currency), [])
-            if (connection := described.get(account.connection_id)) and _same_institution(old, connection)
-        ]
+        for account in by_identity.get((account_id, row.currency), []):
+            if (connection := described.get(account.connection_id)) and _same_institution(old, connection):
+                (matches if account.name == row.name else renamed).append((old, row, account.connection_id))
+    # Accounts that match by name are settled, whatever else they resemble.
+    old_named = {row.id for _, row, _ in matches}
+    new_named = {(new_id, row.external_id) for _, row, new_id in matches}
+    renamed = [
+        (old, row, new_id)
+        for old, row, new_id in renamed
+        if row.id not in old_named and (new_id, row.external_id) not in new_named
+    ]
+    matches += _with_shared_transactions(session, renamed, result)
     old_uses = Counter(row.id for _, row, _ in matches)
     new_uses = Counter((new_id, row.external_id) for _, row, new_id in matches)
     return [
@@ -832,6 +836,37 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
         for old, row, new_id in matches
         if old_uses[row.id] == 1 and new_uses[(new_id, row.external_id)] == 1
     ]
+
+
+def _with_shared_transactions(
+    session: Session, candidates: list[tuple[Connection, Account, str]], result: FetchResult
+) -> list[tuple[Connection, Account, str]]:
+    """The candidates whose posted transactions show that both are the same account.
+
+    At least one must be in both, and any id in both must be the same transaction, as ids need only be unique within an
+    account. Pending ones don't count, since they change when they post.
+    """
+    if not candidates:
+        return []
+    fetched: dict[tuple[str, str], dict[str, tuple[Decimal, datetime | None]]] = {
+        (new_id, row.external_id): {} for _, row, new_id in candidates
+    }
+    for transaction in result.transactions:
+        of_account = fetched.get((transaction.connection_id, transaction.account_id))
+        if of_account is not None and not transaction.pending:
+            of_account[transaction.id] = (transaction.amount, transaction.posted_at)
+
+    def is_same(row: Account, new_id: str) -> bool:
+        posted = fetched[new_id, row.external_id]
+        stored = session.execute(
+            select(Transaction.external_id, Transaction.amount, Transaction.posted_at).where(
+                Transaction.account_id == row.id, Transaction.pending.is_(False)
+            )
+        )
+        same = [posted[key] == (amount, posted_at) for key, amount, posted_at in stored if key in posted]
+        return bool(same) and all(same)
+
+    return [(old, row, new_id) for old, row, new_id in candidates if is_same(row, new_id)]
 
 
 def _same_institution(old: Connection, new: core.Connection) -> bool:
