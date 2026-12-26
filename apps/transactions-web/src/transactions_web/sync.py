@@ -820,15 +820,26 @@ def store_result(
     # account's, every account of a connection, or, when it names neither, every account.
     if any(not issue.connection_id and not issue.account_id for issue in result.issues):
         return
-    # A held account isn't stored, and its id may be another connection's account's too.
-    accounts_with_issues = {
-        issue.account_id for issue in result.issues if issue.account_id and issue.code != ACCOUNT_HELD_CODE
-    }
     connections_with_issues = {
         issue.connection_id for issue in result.issues if issue.connection_id and not issue.account_id
     }
-    for (connection_id, account_id), account in accounts.items():
-        if account_id not in accounts_with_issues and connection_id not in connections_with_issues:
+    # A held account isn't stored, and its id may be another connection's account's too.
+    account_issues = {
+        (issue.connection_id, issue.account_id)
+        for issue in result.issues
+        if issue.account_id and issue.code != ACCOUNT_HELD_CODE
+    }
+    # Account ids are only unique within a connection. One that names no stored account may be under another connection
+    # id here, so it counts for every account with that id: keeping a pending transaction too long does less harm.
+    stored = _accounts_by_key(session, link.id) if account_issues else {}
+    ids_with_issues = {account_id for connection_id, account_id in account_issues - stored.keys()}
+    for key, account in accounts.items():
+        connection_id, account_id = key
+        if (
+            key not in account_issues
+            and account_id not in ids_with_issues
+            and connection_id not in connections_with_issues
+        ):
             _delete_vanished_pending(session, account, seen[account.id])
 
 
