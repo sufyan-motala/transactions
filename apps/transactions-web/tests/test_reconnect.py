@@ -303,6 +303,29 @@ async def test_a_pending_transaction_that_posted_meanwhile_is_replaced(
     assert _transactions(engine) == ["NEW", "OLD"]
 
 
+async def test_merging_keeps_pending_that_an_issue_about_a_leftover_account_may_cover(
+    sync_service, engine, user_id, bank, frozen_now, make_transaction
+):
+    """The new link stored the account under two connection ids; the issue names the one no longer returned."""
+    pending = replace(make_transaction("PENDING", NOW), pending=True)
+    bank.results["first"] = replace(bank.result, transactions=[pending])
+    await sync_service.connect(user_id, "fake", "first")
+    account = bank.result.accounts[0]
+    leftover = replace(account, connection_id="CON-OLD")
+    bank.results["second"] = replace(bank.result, accounts=[account, leftover])
+    await sync_service.connect(user_id, "fake", "second")
+    assert len(_tokens(engine, sync_service)) == 2
+
+    bank.failures["first"] = REVOKED
+    issue = FetchIssue("con.auth", "Sign in again", connection_id="CON-OLD", account_id=account.id)
+    bank.results["second"] = replace(bank.result, issues=[issue])
+    frozen_now.value = NOW + timedelta(hours=6)
+    await sync_service.sync_user(user_id)
+
+    assert _tokens(engine, sync_service) == ['{"token": "second"}']
+    assert "PENDING" in _transactions(engine)
+
+
 async def test_history_older_than_the_new_link_reaches_is_fetched_soon(
     sync_service, engine, user_id, bank, frozen_now, make_transaction
 ):

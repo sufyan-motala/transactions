@@ -352,6 +352,7 @@ class SyncService:
                     fetched,
                     attempt.now,
                     first_seen=_first_seen(session, link_id),
+                    just_fetched=False,  # Everything the new link stored, maybe not all from its last sync.
                 )
                 _lock_link(session, new)  # Or its credentials would live on in the old link after a disconnect.
             except LinkGoneError:
@@ -806,8 +807,13 @@ def store_result(
     result: FetchResult,
     now: datetime,
     first_seen: Mapping[tuple[str, str, str], datetime] | None = None,
+    *,
+    just_fetched: bool = True,
 ) -> None:
-    """``first_seen`` is for transactions first seen before ``now``, by external (connection id, account id, id)."""
+    """``first_seen`` is for transactions first seen before ``now``, by external (connection id, account id, id).
+
+    ``just_fetched`` is whether all accounts of ``result`` were fetched in the sync that reported its issues.
+    """
     _follow_moved_accounts(session, link, result)
     # Before the first write, which locks SQLite for every other writer until the commit.
     changes = _transaction_changes(session, link, result, now, first_seen or {})
@@ -820,15 +826,27 @@ def store_result(
     # account's, every account of a connection, or, when it names neither, every account.
     if any(not issue.connection_id and not issue.account_id for issue in result.issues):
         return
-    # A held account isn't stored, and its id may be another connection's account's too.
-    accounts_with_issues = {
-        issue.account_id for issue in result.issues if issue.account_id and issue.code != ACCOUNT_HELD_CODE
-    }
     connections_with_issues = {
         issue.connection_id for issue in result.issues if issue.connection_id and not issue.account_id
     }
-    for (connection_id, account_id), account in accounts.items():
-        if account_id not in accounts_with_issues and connection_id not in connections_with_issues:
+    # A held account isn't stored, and its id may be another connection's account's too.
+    account_issues = {
+        (issue.connection_id, issue.account_id)
+        for issue in result.issues
+        if issue.account_id and issue.code != ACCOUNT_HELD_CODE
+    }
+    # Account ids are only unique within a connection. An issue that names no fetched account may mean one returned
+    # under another connection id, so it counts for every account with that id: keeping a pending transaction too long
+    # does less harm than removing one.
+    settled = accounts.keys() if just_fetched else set()
+    ids_with_issues = {account_id for _, account_id in account_issues - settled}
+    for key, account in accounts.items():
+        connection_id, account_id = key
+        if (
+            key not in account_issues
+            and account_id not in ids_with_issues
+            and connection_id not in connections_with_issues
+        ):
             _delete_vanished_pending(session, account, seen[account.id])
 
 
