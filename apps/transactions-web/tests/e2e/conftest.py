@@ -152,9 +152,6 @@ def _get_cdn_script(context: BrowserContext, url: str, integrity: str | None) ->
         raise CdnError(f"status {response.status}")
 
     # A bad body must not be kept for the whole run.
-    content_type = response.headers.get("content-type", "")
-    if "javascript" not in content_type.lower():
-        raise CdnError(f"content type {content_type!r}")
     body = response.body()
     if integrity is not None:
         actual = "sha384-" + base64.b64encode(hashlib.sha384(body).digest()).decode()
@@ -162,8 +159,9 @@ def _get_cdn_script(context: BrowserContext, url: str, integrity: str | None) ->
             raise CdnError(f"integrity {actual}, expected {integrity}")
     elif not _defines_tailwind(context, body):
         raise CdnError("the body is not the Tailwind script")
-    # The body is already decoded, so the headers describing its encoding no longer apply.
-    dropped = ("content-encoding", "content-length")
+    # The body is already decoded, so the headers describing its encoding no longer apply. The allowed
+    # origin may be CDN_ORIGIN, which is not the page's; without it, Playwright allows the page's own.
+    dropped = ("content-encoding", "content-length", "access-control-allow-origin")
     return {k: v for k, v in response.headers.items() if k not in dropped}, body
 
 
@@ -208,7 +206,7 @@ def new_context(
 ) -> Callable[..., BrowserContext]:
     """Keeps a passing CDN hiccup from failing tests; also applies to ``context`` and ``page``.
 
-    The CDN scripts are replayed with the CDN's own headers, so the browser still checks integrity.
+    The browser still checks the integrity of the replayed scripts.
     """
 
     def serve(route: Route) -> None:
