@@ -147,8 +147,10 @@ its first 90 days too: the sync that first sees it makes a second request. If th
 request fails, the account is added by a later sync instead. If an account seems to have
 moved to a connection that the provider doesn't describe (as when a SimpleFIN server moves
 from v1 to v2 and sends a malformed connection record), it isn't updated until the provider
-does, so it isn't stored twice. 76 days after its last update (or its balance date, if
-older) it is added as a new account instead, while its 90 days of history still cover the
+does, so it isn't stored twice. If the server returns it under its old connection again, or a
+missing account comes back, the last 90 days are fetched again (at most once a day), so nothing
+posted meanwhile is lost. 76 days after its last update (or its last balance date, if that is
+older and has changed since) it is added as a new account instead, while its 90 days of history still cover the
 gap; transactions from the last two weeks before the gap may then show twice. If its bank
 was already broken or missing before the move, those days count too. This check doesn't apply when a new
 connection continues a revoked one (below).

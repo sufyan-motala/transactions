@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from transactions_core import FetchIssue
+from transactions_core import FetchIssue, ProviderError
 from transactions_core.providers.simplefin.parsing import parse_account_set
 from transactions_web import sync as sync_module
 from transactions_web.models import Account, Connection, Link, Transaction
@@ -308,3 +308,69 @@ async def test_history_missed_before_a_hold_is_still_looked_for_after_it(
 
     assert fake_provider.fetch_starts[-1] == now - timedelta(days=90)
     assert not _stored_link(engine).history_incomplete
+
+
+@pytest.mark.parametrize("failures", [0, 1])
+@pytest.mark.parametrize("held_days", [5, 20, 40, 70])
+async def test_nothing_is_lost_if_the_server_goes_back_to_v1_after_a_hold(
+    sync_service, engine, user_id, fake_provider, monkeypatch, held_days, failures
+):
+    """The bank posts one transaction a day, which may only show up 10 days later."""
+    today = 0
+    starts: list[datetime] = []
+
+    async def fetch(self, start, end=None):
+        nonlocal failures
+        now = NOW + timedelta(days=today)
+        starts.append(start)
+        if today > held_days and start == now - timedelta(days=90) and failures:
+            failures -= 1
+            raise ProviderError("Too long.")
+        days = [day for day in range(-90, today - 9) if start <= NOW + timedelta(days=day)]
+        transactions = [
+            {
+                "id": f"D{day}",
+                "posted": int((NOW + timedelta(days=day)).timestamp()),
+                "amount": "-5",
+                "description": "x",
+            }
+            for day in days
+        ]
+        # A malformed record that only a longer fetch reaches must not cause one at every sync.
+        if start < NOW - timedelta(days=50):
+            transactions.append({"id": "BAD"})
+        account = _account() | {"transactions": transactions, "balance-date": int(now.timestamp())}
+        return parse_account_set(_v2(account) if 0 < today <= held_days else _v1(account))
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    monkeypatch.setattr(sync_module, "utcnow", lambda: NOW + timedelta(days=today))
+    await sync_service.connect(user_id, "fake", "token")
+    for today in range(5, held_days + 1, 5):  # noqa: B007
+        await sync_service.sync_link(_link_id(engine))
+    failed = failures
+    for today in range(held_days + 1, held_days + 4 + failed):  # noqa: B007
+        starts.clear()
+        await sync_service.sync_link(_link_id(engine))
+        assert len(starts) == (2 if today <= held_days + 1 + failed else 1)
+        if failures == 0 and failed and today == held_days + 1:
+            assert any("not fetched: Too long." in issue for issue in _stored_link(engine).sync_issues)
+
+    assert [connection for connection, _, _ in _accounts(engine)] == ["bank.com"]
+    with Session(engine) as session:
+        stored = set(session.scalars(select(Transaction.external_id)))
+    assert stored == {f"D{day}" for day in range(-90, today - 9)}
+    assert _stored_link(engine).sync_issues == []
+
+
+@pytest.mark.parametrize(("before", "after"), [(0, 0), (0, 1_790_000_000), (1_700_000_000, 1_700_000_000)])
+async def test_an_account_whose_balance_date_is_unknown_or_old_is_held_too(
+    sync_service, engine, user_id, fake_provider, before, after
+):
+    await _connect(sync_service, user_id, fake_provider, _v1(_account() | {"balance-date": before}))
+
+    await _sync(sync_service, engine, fake_provider, _v2(_account() | {"balance-date": after}))
+    assert [connection for connection, _, _ in _accounts(engine)] == ["bank.com"]
+
+    await _sync(sync_service, engine, fake_provider, _v2(_account() | {"balance-date": after}, **GOOD))
+    assert [connection for connection, _, _ in _accounts(engine)] == ["CON-9"]
+    assert _transaction_count(engine) == 3

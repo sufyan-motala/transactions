@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
@@ -60,6 +60,8 @@ MISSED_HISTORY_WAITING = "Transactions missed earlier will be looked for within 
 MAX_HOLD = INITIAL_HISTORY - OVERLAP
 """Longest an account that may have moved is held back, counted from the stored one's last update. Once added, it gets
 ``INITIAL_HISTORY``, which must still reach back to then or transactions would be lost for good."""
+EPOCH = datetime.fromtimestamp(0, UTC)
+"""A balance date of 0, which a provider may send when it doesn't know the date."""
 NEW_ACCOUNT_DELAYED_CODE = "client.new_account_delayed"
 """Issue code for an account left out of a sync because its older history could not be fetched."""
 ACCOUNT_HELD_CODE = "client.account_held"
@@ -196,11 +198,14 @@ class SyncService:
                 if start > now - INITIAL_HISTORY:
                     if new := await _in_database_thread(lambda: self._new_accounts(link_id, fetched, now)):
                         fetched = await _with_initial_history(provider, fetched, new, now, deadline)
-                    elif attempt.history_incomplete and not attempt.history_due:
-                        history_issues = [core.FetchIssue(PARTIAL_FETCH_CODE, MISSED_HISTORY_WAITING)]
-                    elif attempt.history_incomplete:
-                        await _in_database_thread(lambda: self._record_history_retry(link_id, attempt))
-                        fetched, history_issues = await _with_missed_history(provider, fetched, now, deadline)
+                    elif attempt.history_incomplete or await _in_database_thread(
+                        lambda: self._returned_behind(link_id, fetched, start)
+                    ):
+                        if attempt.history_due:
+                            await _in_database_thread(lambda: self._record_history_retry(link_id, attempt))
+                            fetched, history_issues = await _with_missed_history(provider, fetched, now, deadline)
+                        else:
+                            history_issues = [core.FetchIssue(PARTIAL_FETCH_CODE, MISSED_HISTORY_WAITING)]
                 # Only now: storing new accounts after a failure above would lose their older history for good.
                 result = fetched
             except TimeoutError:
@@ -469,6 +474,23 @@ class SyncService:
             if link := session.get(Link, link_id):
                 result = _hold_back_undescribed(session, link, result, now)
         return [account for account in result.accounts if (account.connection_id, account.id) not in stored]
+
+    def _returned_behind(self, link_id: int, result: FetchResult, start: datetime) -> bool:
+        """Whether ``result``, fetched from ``start``, has a stored account again that missed syncs it doesn't cover.
+
+        Such as one held back until the server returned it under its old connection id again. One that still has a
+        problem doesn't count, as a longer fetch would be repeated until that is fixed, nor does any if ``result``
+        is itself incomplete, as a longer fetch would be too. ``behind_since`` stays until a sync without either.
+        """
+        if any(issue.code == PARTIAL_FETCH_CODE for issue in result.issues):
+            return False
+        with Session(self._engine) as session:
+            stored = _accounts_by_key(session, link_id)
+            return any(
+                row.behind_since is not None and row.behind_since - OVERLAP < start
+                for key in _without_problems(result.accounts, result.issues)
+                if (row := stored.get(key))
+            )
 
     @asynccontextmanager
     async def _link_lock(self, link_id: int) -> AsyncIterator[None]:
@@ -860,18 +882,29 @@ def _record_behind(
     session: Session, link: Link, result: FetchResult, history_issues: list[core.FetchIssue], now: datetime
 ) -> None:
     """Update ``behind_since`` of the link's accounts after storing ``result``, before ``last_synced_at`` moves."""
-    issues = [*result.issues, *history_issues]
+    # A malformed record that only the longer fetch has would come back with every one, so don't ask again for it.
+    issues = [*result.issues, *(issue for issue in history_issues if issue.code != INVALID_DATA_CODE)]
     # Older history that some account missed was not fetched. Which account isn't known, so it may be any.
     unfetched = any(issue.code in (PARTIAL_FETCH_CODE, NEW_ACCOUNT_DELAYED_CODE) for issue in issues)
-    problems = {(issue.connection_id or None, issue.account_id or None) for issue in issues}
-    returned = {(account.connection_id, account.id) for account in result.accounts}
-    for (connection_id, account_id), row in _accounts_by_key(session, link.id).items():
-        # A general notice doesn't count, as it may be about any bank or none.
-        named = {(connection_id, account_id), (None, account_id), (connection_id, None)}
-        if (connection_id, account_id) in returned and not unfetched and problems.isdisjoint(named):
+    updated = set() if unfetched else _without_problems(result.accounts, issues)
+    for key, row in _accounts_by_key(session, link.id).items():
+        if key in updated:
             row.behind_since = None
         elif row.behind_since is None:
             row.behind_since = link.last_synced_at or now
+
+
+def _without_problems(accounts: Sequence[core.Account], issues: Sequence[core.FetchIssue]) -> set[tuple[str, str]]:
+    """The (connection id, account id) of each account that no issue names, nor its connection.
+
+    A general notice doesn't count, as it may be about any bank or none.
+    """
+    problems = {(issue.connection_id or None, issue.account_id or None) for issue in issues}
+    return {
+        (account.connection_id, account.id)
+        for account in accounts
+        if problems.isdisjoint({(account.connection_id, account.id), (None, account.id), (account.connection_id, None)})
+    }
 
 
 def _hold_back_undescribed(session: Session, link: Link, result: FetchResult, now: datetime) -> FetchResult:
@@ -888,19 +921,25 @@ def _hold_back_undescribed(session: Session, link: Link, result: FetchResult, no
         return result
     stored = _accounts_by_key(session, link.id)
     synced = link.last_synced_at or now
-    # A broken bank may be returned without a problem being named, but then its balance is out of date.
-    identities = {
-        (row.external_id, row.currency)
-        for (key, _), row in stored.items()
-        if key in gone and now - min(row.behind_since or synced, row.balance_date) < MAX_HOLD
-    }
+    candidates = [row for (key, _), row in stored.items() if key in gone]
+
+    def may_be(account: core.Account, row: Account) -> bool:
+        if (account.id, account.currency) != (row.external_id, row.currency):
+            return False
+        since = row.behind_since or synced
+        # A broken bank may be returned without a problem being named, but then its balance is out of date until it
+        # works again. One that is still as old may be of an unused account, and a date of 0 says nothing.
+        if account.balance_date > row.balance_date > EPOCH:
+            since = min(since, row.balance_date)
+        return now - since < MAX_HOLD
+
     described = {connection.id for connection in result.connections}
     held = {
         (account.connection_id, account.id): account
         for account in result.accounts
         if account.connection_id not in described
         and (account.connection_id, account.id) not in stored
-        and (account.id, account.currency) in identities
+        and any(may_be(account, row) for row in candidates)
     }
     if not held:
         return result
