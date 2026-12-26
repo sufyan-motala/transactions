@@ -6,6 +6,9 @@ share one server per mode without sharing data. All requests come from 127.0.0.1
 the per-IP registration, login and sandbox limits are reset before each test.
 """
 
+import base64
+import hashlib
+import re
 import socket
 import threading
 import time
@@ -14,20 +17,28 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import pytest
 import uvicorn
 from fastapi import FastAPI
-from playwright.sync_api import ConsoleMessage, Page
+from playwright.sync_api import Browser, BrowserContext, ConsoleMessage, Page, Route
+from playwright.sync_api import Error as PlaywrightError
 
+import transactions_web
 from transactions_web.app import create_app
 from transactions_web.auth import LoginThrottle, RegisterThrottle
 from transactions_web.config import Settings
 from transactions_web.demo import GlobalRateLimit, Sandboxes, SandboxRateLimit
+from transactions_web.headers import CDN_SCRIPTS
 
 SECRET_KEY = "e2e-secret-key-that-is-long-enough-for-tests"
 PASSWORD = "correct horse battery staple"
+CDN_ATTEMPTS = 3
+CDN_MAX_REDIRECTS = 5
+CDN_TIMEOUT_MS = 15_000
+CDN_ORIGIN = "http://127.0.0.1"
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -106,6 +117,109 @@ def _fresh_rate_limits(request: pytest.FixtureRequest) -> None:
             old, old_global = sandboxes.rate_limit, sandboxes.global_rate_limit
             sandboxes.rate_limit = SandboxRateLimit(old.limit, old.window, old.clock)
             sandboxes.global_rate_limit = GlobalRateLimit(old_global.limit, old_global.window, old_global.clock)
+
+
+def _integrity(url: str) -> str | None:
+    """The hash base.html pins for this script; None for Tailwind, whose CDN can't be pinned."""
+    html = (Path(transactions_web.__file__).parent / "templates" / "base.html").read_text()
+    tag = next(tag for tag in re.findall(r"<script\b[^>]*>", html) if f'src="{url}"' in tag)
+    match = re.search(r'integrity="([^"]+)"', tag)
+    return match and match[1]
+
+
+class CdnError(Exception):
+    """A CDN response the browser would not run."""
+
+
+def _get_cdn_script(context: BrowserContext, url: str, integrity: str | None) -> tuple[dict[str, str], bytes]:
+    target = url
+    for _ in range(CDN_MAX_REDIRECTS + 1):
+        response = context.request.get(target, headers={"Origin": CDN_ORIGIN}, timeout=CDN_TIMEOUT_MS, max_redirects=0)
+        # Checked here because Playwright adds this header to fulfilled responses that lack it.
+        allowed = response.headers.get("access-control-allow-origin")
+        if integrity is not None and allowed not in ("*", CDN_ORIGIN):
+            raise CdnError(f"status {response.status}, Access-Control-Allow-Origin: {allowed}")
+        location = response.headers.get("location")
+        if response.status not in (301, 302, 303, 307, 308) or location is None:
+            break
+        target = urljoin(target, location)
+        # The CSP allows a redirect within the CDN's host; one to another host is refused.
+        if urlsplit(target)[:2] != urlsplit(url)[:2]:
+            raise CdnError(f"status {response.status}, redirect to {target}")
+    else:
+        raise CdnError(f"more than {CDN_MAX_REDIRECTS} redirects")
+    if response.status != 200:
+        raise CdnError(f"status {response.status}")
+
+    # A bad body must not be kept for the whole run.
+    body = response.body()
+    if integrity is not None:
+        actual = "sha384-" + base64.b64encode(hashlib.sha384(body).digest()).decode()
+        if actual != integrity:
+            raise CdnError(f"integrity {actual}, expected {integrity}")
+    elif not _defines_tailwind(context, body):
+        raise CdnError("the body is not the Tailwind script")
+    # The body is already decoded, so the headers describing its encoding no longer apply. The allowed
+    # origin may be CDN_ORIGIN, which is not the page's; without it, Playwright allows the page's own.
+    dropped = ("content-encoding", "content-length", "access-control-allow-origin")
+    return {k: v for k, v in response.headers.items() if k not in dropped}, body
+
+
+def _defines_tailwind(context: BrowserContext, body: bytes) -> bool:
+    """Runs the script in a blank page: without a hash, that is the only way to tell it is whole."""
+    page = context.new_page()
+    try:
+        page.add_script_tag(content=body.decode(errors="replace"))
+        return page.evaluate("typeof window.tailwind !== 'undefined'")
+    finally:
+        page.close()
+
+
+def _fetch_cdn_script(context: BrowserContext, url: str) -> tuple[dict[str, str], bytes]:
+    integrity = _integrity(url)
+    failure = ""
+    for attempt in range(CDN_ATTEMPTS):
+        time.sleep(attempt)
+        try:
+            return _get_cdn_script(context, url, integrity)
+        except (CdnError, PlaywrightError) as error:
+            failure = str(error)
+    pytest.fail(f"CDN script {url} failed {CDN_ATTEMPTS} times, last: {failure}", pytrace=False)
+
+
+@pytest.fixture(scope="session")
+def cdn_scripts(browser: Browser, browser_context_args: dict) -> dict[str, tuple[dict[str, str], bytes]]:
+    """The CDN scripts (headers, body) by URL, fetched once per run.
+
+    Fetched before any page opens, so slow responses and retries don't use up a page's timeout.
+    """
+    context = browser.new_context(**browser_context_args)
+    try:
+        return {url: _fetch_cdn_script(context, url) for url in CDN_SCRIPTS}
+    finally:
+        context.close()
+
+
+@pytest.fixture
+def new_context(
+    new_context: Callable[..., BrowserContext], cdn_scripts: dict[str, tuple[dict[str, str], bytes]]
+) -> Callable[..., BrowserContext]:
+    """Keeps a passing CDN hiccup from failing tests; also applies to ``context`` and ``page``.
+
+    The browser still checks the integrity of the replayed scripts.
+    """
+
+    def serve(route: Route) -> None:
+        headers, body = cdn_scripts[route.request.url]
+        route.fulfill(status=200, headers=headers, body=body)
+
+    def create(**kwargs) -> BrowserContext:
+        context = new_context(**kwargs)
+        for url in CDN_SCRIPTS:
+            context.route(url, serve)
+        return context
+
+    return create
 
 
 @pytest.fixture(autouse=True)

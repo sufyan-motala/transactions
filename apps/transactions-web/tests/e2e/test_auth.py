@@ -4,7 +4,7 @@ import re
 import uuid
 
 import pytest
-from playwright.sync_api import Browser, Page, expect
+from playwright.sync_api import Page, expect
 
 PASSWORD = "correct horse battery staple"
 
@@ -116,10 +116,10 @@ def test_pages_redirect_to_login_after_logout(page: Page, live_server, register)
     expect(page).to_have_url(f"{live_server.url}/login")
 
 
-def test_logout_signs_out_every_session(page: Page, browser: Browser, live_server, register) -> None:
+def test_logout_signs_out_every_session(page: Page, new_context, live_server, register) -> None:
     username = register()
 
-    other = browser.new_context()
+    other = new_context()
     try:
         other_page = other.new_page()
         _sign_in(other_page, live_server.url, username)
