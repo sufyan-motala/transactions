@@ -17,6 +17,20 @@
     });
   }
 
+  // HTMX drops failed responses, so a failed sync, switch or link would seem to do nothing.
+  // Loading more rows is left out: its loader stays and tries again.
+  function showRequestError(event) {
+    const { xhr, requestConfig } = event.detail;
+    if (requestConfig.path.startsWith("/transactions?")) return;
+    // The server answered by reloading the page or going to the login page.
+    if (xhr.getResponseHeader("HX-Refresh") || xhr.getResponseHeader("HX-Redirect")) return;
+    const template = document.getElementById("request-error-toasts").content;
+    const kind = xhr.status === 0 ? "offline" : xhr.status === 404 ? "gone" : "failed";
+    const toast = template.querySelector(`[data-request-error="${kind}"] #toast-container > div`);
+    document.getElementById("toast-container").replaceChildren(toast.cloneNode(true));
+    scheduleToasts();
+  }
+
   document.addEventListener("click", (event) => {
     const button = event.target.closest("[data-toast-dismiss]");
     if (button) button.parentElement.remove();
@@ -28,6 +42,8 @@
     if (message && !confirm(message)) event.preventDefault();
   });
 
+  document.addEventListener("htmx:responseError", showRequestError);
+  document.addEventListener("htmx:sendError", showRequestError);
   document.addEventListener("htmx:load", scheduleToasts);
   document.addEventListener("htmx:afterSettle", scheduleToasts);
   scheduleToasts();
