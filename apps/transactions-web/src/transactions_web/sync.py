@@ -381,6 +381,10 @@ class SyncService:
             now = utcnow()
             if link is None or (link.last_sync_attempt_at and now - link.last_sync_attempt_at < min_age):
                 return None
+            try:
+                _lock_link(session, link)
+            except LinkGoneError:
+                return None
 
             # Committed before fetching, so the attempt counts towards the cooldown even if storing fails.
             link.last_sync_attempt_at = now
@@ -441,8 +445,13 @@ class SyncService:
                     logger.exception("Could not store sync of link %s", link_id)
                     session.rollback()
                     error = UNEXPECTED_ERROR
-            if error is not None and (link := _attempted_link(session, link_id, attempt)):
-                link.last_sync_error = error
+            if error is not None:
+                # A single statement: the link may be disconnected between reading and writing it.
+                session.execute(
+                    update(Link)
+                    .where(Link.id == link_id, Link.encrypted_credentials == attempt.encrypted_credentials)
+                    .values(last_sync_error=error)
+                )
                 session.commit()
 
     def _record_history_retry(self, link_id: int, attempt: _Attempt) -> None:
@@ -643,7 +652,7 @@ def redact(message: str, secrets: Sequence[str]) -> str:
 
 
 class LinkGoneError(Exception):
-    """The link was disconnected while its sync was being stored."""
+    """The link was disconnected while it was being synced."""
 
 
 def _attempted_link(session: Session, link_id: int, attempt: _Attempt) -> Link | None:
