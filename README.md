@@ -232,6 +232,15 @@ The old file can be deleted.
 
 Live demo: (link)
 
+<p align="center">
+  <img src="docs/screenshots/dashboard-desktop.png" alt="The transaction feed with sample data, on desktop" width="62%">
+  <img src="docs/screenshots/dashboard-mobile.png" alt="The transaction feed with sample data, on a phone" width="26%">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/settings-desktop.png" alt="Settings page in demo mode, showing preferences and the Demo Bank connection" width="62%">
+</p>
+
 With `DEMO_MODE=true` the app becomes a public demo. Visitors land straight on
 a dashboard full of sample data, without signing in:
 
