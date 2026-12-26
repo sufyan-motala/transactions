@@ -19,15 +19,18 @@ from zoneinfo import ZoneInfo
 import pytest
 import uvicorn
 from fastapi import FastAPI
-from playwright.sync_api import ConsoleMessage, Page
+from playwright.sync_api import BrowserContext, ConsoleMessage, Page, Route
+from playwright.sync_api import Error as PlaywrightError
 
 from transactions_web.app import create_app
 from transactions_web.auth import LoginThrottle, RegisterThrottle
 from transactions_web.config import Settings
 from transactions_web.demo import GlobalRateLimit, Sandboxes, SandboxRateLimit
+from transactions_web.headers import CDN_SCRIPTS
 
 SECRET_KEY = "e2e-secret-key-that-is-long-enough-for-tests"
 PASSWORD = "correct horse battery staple"
+CDN_ATTEMPTS = 3
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -106,6 +109,60 @@ def _fresh_rate_limits(request: pytest.FixtureRequest) -> None:
             old, old_global = sandboxes.rate_limit, sandboxes.global_rate_limit
             sandboxes.rate_limit = SandboxRateLimit(old.limit, old.window, old.clock)
             sandboxes.global_rate_limit = GlobalRateLimit(old_global.limit, old_global.window, old_global.clock)
+
+
+@pytest.fixture(scope="session")
+def cdn_cache() -> dict[str, tuple[dict[str, str], bytes]]:
+    """Good CDN responses (headers, body) by URL, fetched once per run."""
+    return {}
+
+
+@pytest.fixture
+def new_context(
+    new_context: Callable[..., BrowserContext], cdn_cache: dict[str, tuple[dict[str, str], bytes]]
+) -> Callable[..., BrowserContext]:
+    """Keeps a passing CDN hiccup from failing tests; also applies to ``context`` and ``page``.
+
+    The CDN scripts are fetched with retries and replayed with the CDN's own headers, so
+    the browser still checks integrity. If every attempt fails, the request is aborted
+    and ``browser_errors`` reports it.
+    """
+
+    def serve(route: Route) -> None:
+        url = route.request.url
+        if url not in cdn_cache:
+            origin = route.request.all_headers().get("origin")
+            failure = ""
+            for attempt in range(CDN_ATTEMPTS):
+                time.sleep(0.5 * attempt)
+                try:
+                    response = route.fetch(timeout=5_000, max_redirects=0)
+                    body = response.body()
+                except PlaywrightError as error:
+                    failure = str(error)
+                    continue
+                allowed = response.headers.get("access-control-allow-origin")
+                # Checked here because Playwright adds this header to fulfilled responses that lack it.
+                if response.status == 200 and (origin is None or allowed in ("*", origin)):
+                    # The body is already decoded, so the headers describing its encoding no longer apply.
+                    dropped = ("content-encoding", "content-length")
+                    cdn_cache[url] = ({k: v for k, v in response.headers.items() if k not in dropped}, body)
+                    break
+                failure = f"status {response.status}, Access-Control-Allow-Origin: {allowed}"
+            else:
+                print(f"CDN script {url} failed {CDN_ATTEMPTS} times, last: {failure}")
+                route.abort()
+                return
+        headers, body = cdn_cache[url]
+        route.fulfill(status=200, headers=headers, body=body)
+
+    def create(**kwargs) -> BrowserContext:
+        context = new_context(**kwargs)
+        for url in CDN_SCRIPTS:
+            context.route(url, serve)
+        return context
+
+    return create
 
 
 @pytest.fixture(autouse=True)
