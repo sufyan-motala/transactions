@@ -331,3 +331,125 @@ async def test_reconnecting_a_revoked_link_when_one_of_its_banks_moved(
     with Session(engine) as session:
         assert session.scalars(select(Link.id)).all() == [link_id]
     assert _stored(engine) == [("CON-2", "ACT-2", False, False), ("CON-NEW", "ACT-1", True, False)]
+
+
+def _revoke_first_token(monkeypatch, provider, answer: FetchResult) -> None:
+    async def fetch(self, start, end=None):
+        if self.credentials["token"] == "token":
+            raise AuthenticationError("Access was revoked.")
+        return answer
+
+    monkeypatch.setattr(provider, "fetch", fetch)
+
+
+@pytest.mark.parametrize("hidden", [None, Connection, Account])
+async def test_reconnecting_a_revoked_link_when_all_its_banks_moved(
+    sync_service, engine, user_id, fake_provider, before, monkeypatch, hidden
+):
+    fake_provider.result = before
+    link_id = await _connect(sync_service, engine, user_id)
+    if hidden:
+        with Session(engine) as session:
+            session.scalars(select(hidden)).one().hidden = True
+            session.commit()
+
+    _revoke_first_token(monkeypatch, fake_provider, _moved(before))
+    await sync_service.connect(user_id, "fake", "second")
+
+    assert _stored(engine) == [("CON-NEW", "ACT-1", hidden is Connection, hidden is Account)]
+    with Session(engine) as session:
+        assert session.scalars(select(Link.id)).all() == [link_id]
+        assert len(session.scalars(select(Transaction)).all()) == 1
+        spent = {} if hidden else {"October 2026": {"CAD": Decimal("20.00")}}
+        assert queries.spent_by_month(session, user_id, *MONTH) == spent
+
+
+@pytest.mark.parametrize("difference", ["name", "currency", "institution"])
+async def test_a_revoked_link_to_an_account_that_may_be_different_is_not_continued(
+    sync_service, engine, user_id, fake_provider, before, monkeypatch, difference
+):
+    fake_provider.result = before
+    await _connect(sync_service, engine, user_id)
+
+    after = _moved(before)
+    if difference == "institution":
+        after = replace(after, connections=[replace(after.connections[0], institution_id="OTHER")])
+    else:
+        after = replace(after, accounts=[replace(after.accounts[0], **{difference: "USD"})])
+    _revoke_first_token(monkeypatch, fake_provider, after)
+    await sync_service.connect(user_id, "fake", "second")
+
+    with Session(engine) as session:
+        assert len(session.scalars(select(Link)).all()) == 2
+
+
+async def test_a_working_link_is_kept_when_a_new_one_has_its_bank_under_another_id(
+    sync_service, engine, user_id, fake_provider, before, monkeypatch
+):
+    fake_provider.result = before
+    await _connect(sync_service, engine, user_id)
+
+    async def fetch(self, start, end=None):
+        return before if self.credentials["token"] == "token" else _moved(before)
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    await sync_service.connect(user_id, "fake", "second")
+
+    assert [row[0] for row in _stored(engine)] == ["BANK", "CON-NEW"]
+
+
+async def test_a_moved_bank_that_still_has_a_problem_under_its_old_id_is_followed_once_it_clears(
+    sync_service, engine, user_id, fake_provider, before, monkeypatch
+):
+    fake_provider.result = before
+    link_id = await _connect(sync_service, engine, user_id)
+
+    issue = FetchIssue("con.auth", "Bank needs attention.", connection_id="BANK")
+    _revoke_first_token(monkeypatch, fake_provider, replace(_moved(before), issues=[issue]))
+    await sync_service.connect(user_id, "fake", "second")
+    with Session(engine) as session:
+        new_id = session.scalars(select(Link.id).where(Link.id != link_id)).one()  # Both are kept.
+
+    _revoke_first_token(monkeypatch, fake_provider, _moved(before))
+    await sync_service.sync_link(link_id)  # Records that its access was revoked.
+    await sync_service.sync_link(new_id)
+
+    assert [row[0] for row in _stored(engine)] == ["CON-NEW"]
+
+
+@pytest.mark.parametrize("hidden", [Link, Connection, Account])
+async def test_a_hidden_moved_link_is_not_continued_if_another_shows_the_account(
+    sync_service, engine, user_id, fake_provider, before, monkeypatch, hidden
+):
+    answers: dict[str, FetchResult | None] = {"token": before, "second": _moved(before), "third": _moved(before)}
+
+    async def fetch(self, start, end=None):
+        if (answer := answers[self.credentials["token"]]) is None:
+            raise AuthenticationError("Access was revoked.")
+        return answer
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    hidden_id = await _connect(sync_service, engine, user_id)
+    await sync_service.connect(user_id, "fake", "second")
+    with Session(engine) as session:
+        shown_id = session.scalars(select(Link.id).where(Link.id != hidden_id)).one()
+        rows = {Link: Link.id == hidden_id, Connection: Connection.link_id == hidden_id}
+        if hidden is Account:
+            row = session.scalars(select(Account).join(Connection).where(rows[Connection])).one()
+        else:
+            row = session.scalars(select(hidden).where(rows[hidden])).one()
+        row.hidden = True
+        # Last synced first, so the hidden link would be tried before the shown one.
+        session.get_one(Link, shown_id).last_synced_at = NOW - timedelta(hours=1)
+        session.commit()
+
+    answers["token"] = answers["second"] = None
+    await sync_service.connect(user_id, "fake", "third")
+
+    with Session(engine) as session:
+        tokens = {
+            link.id: sync_service._encryptor.decrypt(link.encrypted_credentials)
+            for link in session.scalars(select(Link))
+        }
+        assert tokens == {hidden_id: '{"token": "token"}', shown_id: '{"token": "third"}'}
+        assert queries.spent_by_month(session, user_id, *MONTH) == {"October 2026": {"CAD": Decimal("20.00")}}

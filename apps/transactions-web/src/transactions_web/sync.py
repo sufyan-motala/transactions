@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import ColumnElement, Engine, delete, func, insert, or_, select, tuple_, update
+from sqlalchemy import Engine, delete, func, insert, or_, select, tuple_, update
 from sqlalchemy.orm import Session
 
 from transactions_core import (
@@ -225,7 +225,7 @@ class SyncService:
         credentials still work, or may, is left alone, since it can reach accounts that the new one doesn't.
         """
         for old_id, old_credentials in await _in_database_thread(
-            lambda: self._links_sharing_accounts(link_id, attempt)
+            lambda: self._links_sharing_accounts(link_id, attempt, issues)
         ):
             # Right after connecting, the old link's last sync may predate the revocation, so always ask then.
             if not attempt.first_data and await self._just_synced(old_id):
@@ -253,11 +253,14 @@ class SyncService:
         async with self._link_lock(link_id):  # Links sync side by side, so its sync may still be running.
             return await _in_database_thread(check)
 
-    def _links_sharing_accounts(self, link_id: int, attempt: _Attempt) -> list[tuple[int, str]]:
+    def _links_sharing_accounts(
+        self, link_id: int, attempt: _Attempt, issues: list[core.FetchIssue]
+    ) -> list[tuple[int, str]]:
         """The id and encrypted credentials of the user's older links to an account of this one, last synced first.
 
         Links that hide every account in common are left out if another shows one: continuing a link shows it, so its
-        history would show next to the other's.
+        history would show next to the other's. An account whose connection id changed meanwhile counts as shared, by
+        the same rule that moves it when the links are merged. ``issues`` are those of this link's last sync.
         """
         with Session(self._engine) as session:
             if (link := _attempted_link(session, link_id, attempt)) is None:
@@ -265,7 +268,7 @@ class SyncService:
             # Ids are only unique within a provider's server, so the institution and currency must match too.
             identity = (Connection.external_id, Connection.institution_id, Account.external_id, Account.currency)
             accounts = select(*identity).join(Account, Account.connection_id == Connection.id)
-            visible = (Connection.hidden.is_(False), Account.hidden.is_(False))
+            fetched = _stored_accounts(session, link_id, issues)
             own = {tuple(row) for row in session.execute(accounts.where(Connection.link_id == link_id))}
             others = session.scalars(
                 select(Link)
@@ -277,13 +280,22 @@ class SyncService:
                 .order_by(Link.last_synced_at.desc().nulls_last(), Link.created_at.desc(), Link.id.desc())
             )
 
-            def shares(other: Link, *criteria: ColumnElement[bool]) -> bool:
-                rows = session.execute(accounts.where(Connection.link_id == other.id, *criteria))
-                return any(tuple(row) in own for row in rows)
+            def shared(other: Link) -> list[bool]:
+                """For each account in common, whether the other link shows it."""
+                rows = session.execute(
+                    accounts.add_columns(Connection.hidden, Account.hidden).where(Connection.link_id == other.id)
+                )
+                hidden = [
+                    connection_hidden or account_hidden
+                    for *key, connection_hidden, account_hidden in rows
+                    if tuple(key) in own
+                ]
+                hidden += [old.hidden or row.hidden for old, row, _ in _moved_accounts(session, other.id, fetched)]
+                return [not other.hidden and not is_hidden for is_hidden in hidden]
 
-            sharing = [other for other in others if shares(other)]
-            shown = [other for other in sharing if not other.hidden and shares(other, *visible)]
-            return [(other.id, other.encrypted_credentials) for other in shown or sharing]
+            sharing = [(other, shows) for other in others if (shows := shared(other))]
+            shown = [(other, shows) for other, shows in sharing if any(shows)]
+            return [(other.id, other.encrypted_credentials) for other, _ in shown or sharing]
 
     async def _is_revoked(self, provider_name: str, encrypted_credentials: str) -> bool:
         """Whether the provider rejects the credentials, or they can't be decrypted. Any other failure may pass."""
@@ -677,14 +689,8 @@ def _first_seen(session: Session, link_id: int) -> dict[tuple[str, str, str], da
     }
 
 
-def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
-    """Everything stored for a link, as if it had just been fetched with ``issues``."""
-    transactions = session.execute(
-        select(Connection.external_id, Account.external_id, Transaction)
-        .join(Account, Account.connection_id == Connection.id)
-        .join(Transaction, Transaction.account_id == Account.id)
-        .where(Connection.link_id == link_id)
-    )
+def _stored_accounts(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
+    """The connections and accounts stored for a link, as if they had just been fetched with ``issues``."""
     return FetchResult(
         connections=[
             core.Connection(
@@ -705,6 +711,21 @@ def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]
             )
             for (connection_id, account_id), row in _accounts_by_key(session, link_id).items()
         ],
+        transactions=[],
+        issues=issues,
+    )
+
+
+def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]) -> FetchResult:
+    """Everything stored for a link, as if it had just been fetched with ``issues``."""
+    transactions = session.execute(
+        select(Connection.external_id, Account.external_id, Transaction)
+        .join(Account, Account.connection_id == Connection.id)
+        .join(Transaction, Transaction.account_id == Account.id)
+        .where(Connection.link_id == link_id)
+    )
+    return replace(
+        _stored_accounts(session, link_id, issues),
         transactions=[
             core.Transaction(
                 id=row.external_id,
@@ -721,7 +742,6 @@ def _stored_result(session: Session, link_id: int, issues: list[core.FetchIssue]
             )
             for connection_id, account_id, row in transactions
         ],
-        issues=issues,
     )
 
 
