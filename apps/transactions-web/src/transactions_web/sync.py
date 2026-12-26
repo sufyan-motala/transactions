@@ -352,6 +352,7 @@ class SyncService:
                     fetched,
                     attempt.now,
                     first_seen=_first_seen(session, link_id),
+                    just_fetched=False,  # Everything the new link stored, maybe not all from its last sync.
                 )
                 _lock_link(session, new)  # Or its credentials would live on in the old link after a disconnect.
             except LinkGoneError:
@@ -806,8 +807,13 @@ def store_result(
     result: FetchResult,
     now: datetime,
     first_seen: Mapping[tuple[str, str, str], datetime] | None = None,
+    *,
+    just_fetched: bool = True,
 ) -> None:
-    """``first_seen`` is for transactions first seen before ``now``, by external (connection id, account id, id)."""
+    """``first_seen`` is for transactions first seen before ``now``, by external (connection id, account id, id).
+
+    ``just_fetched`` is whether all accounts of ``result`` were fetched in the sync that reported its issues.
+    """
     _follow_moved_accounts(session, link, result)
     # Before the first write, which locks SQLite for every other writer until the commit.
     changes = _transaction_changes(session, link, result, now, first_seen or {})
@@ -832,7 +838,8 @@ def store_result(
     # Account ids are only unique within a connection. An issue that names no fetched account may mean one returned
     # under another connection id, so it counts for every account with that id: keeping a pending transaction too long
     # does less harm than removing one.
-    ids_with_issues = {account_id for _, account_id in account_issues - accounts.keys()}
+    settled = accounts.keys() if just_fetched else set()
+    ids_with_issues = {account_id for _, account_id in account_issues - settled}
     for key, account in accounts.items():
         connection_id, account_id = key
         if (
