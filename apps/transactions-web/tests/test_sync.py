@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import delete, event, func, select
 from sqlalchemy.orm import Session
 
 from transactions_core import (
@@ -373,6 +373,33 @@ async def test_link_deleted_during_sync_is_not_an_error(
     with Session(engine) as session:
         for table in (Link, Connection, Account, Transaction):
             assert session.scalar(select(func.count()).select_from(table)) == 0
+
+
+@pytest.mark.parametrize("attempted", [False, True], ids=["starting", "recording-a-failure"])
+async def test_link_deleted_just_before_a_sync_writes_to_it_is_not_an_error(
+    sync_service, engine, user_id, fake_provider, attempted
+):
+    await sync_service.connect(user_id, "fake", "token")
+    link_id = _link(engine).id
+    fetches = len(fake_provider.fetch_starts)
+    fake_provider.result = ProviderUnavailableError("Down")
+    writes = []
+
+    def disconnect_first(connection, cursor, statement, parameters, context, executemany):
+        if statement.startswith("UPDATE links") and ("last_sync_error" in statement or not attempted) and not writes:
+            writes.append(statement)
+            with Session(engine) as other:
+                other.execute(delete(Link).where(Link.id == link_id))
+                other.commit()
+
+    event.listen(engine, "before_cursor_execute", disconnect_first)
+
+    assert await sync_service.sync_link(link_id) is attempted
+
+    assert writes
+    assert len(fake_provider.fetch_starts) == fetches + attempted
+    with Session(engine) as session:
+        assert session.scalar(select(func.count()).select_from(Link)) == 0
 
 
 @pytest.mark.parametrize(
