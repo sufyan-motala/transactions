@@ -835,11 +835,36 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
 
 
 def _same_institution(old: Connection, new: core.Connection) -> bool:
-    """Whether both name the same institution, by id or by host: SimpleFIN v1 often has a domain in place of an id."""
+    """Whether both name the same institution, by id or by host: SimpleFIN v1 often has a domain in place of an id.
+
+    Banks can share a host, so URLs on the same one that both go past it must then agree.
+    """
     if old.institution_id and old.institution_id == new.institution_id:
         return True
     host = _host(new.institution_url)
-    return host is not None and host in (_host(old.institution_id), _host(old.institution_url))
+    # An id that is a URL is the v1 ``sfin-url``. It names the SimpleFIN server, which may be the bank's own, so it
+    # only counts when nothing else names the bank.
+    domain = None if "//" in (old.institution_id or "") else old.institution_id
+    old_url = old.institution_url or old.institution_id
+    if host is None or host not in (_host(domain), _host(old_url)):
+        return False
+    if _host(old_url) != host:  # Matched by domain: pages on different hosts say nothing about each other.
+        return True
+    pages = {_page(old_url), _page(new.institution_url)} - {""}
+    return len(pages) <= 1
+
+
+def _page(url: str | None) -> str:
+    """What a URL or bare domain says beyond its host: path, query and fragment."""
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url if "//" in url else f"//{url}")
+    except ValueError:
+        return ""
+    query = f"?{parts.query}" if parts.query else ""
+    fragment = f"#{parts.fragment}" if parts.fragment else ""
+    return parts.path.rstrip("/") + query + fragment
 
 
 def _host(url: str | None) -> str | None:
