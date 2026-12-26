@@ -115,6 +115,37 @@ def test_accounts_prints_balances(runner, configured):
     assert "1,400.00 CAD" in result.stdout
 
 
+def _use_currency(fake_provider, monkeypatch, currency: str) -> None:
+    fetch = fake_provider.fetch
+
+    async def fetch_in_currency(self, *args, **kwargs):
+        result = await fetch(self, *args, **kwargs)
+        return replace(result, accounts=[replace(account, currency=currency) for account in result.accounts])
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch_in_currency)
+
+
+@pytest.mark.parametrize(
+    ("currency", "balance", "amount"), [("KWD", "1,500.250 KWD", "-33.290"), ("JPY", "1,500 JPY", "-33")]
+)
+def test_amounts_have_the_decimals_of_their_currency(
+    runner, configured, fake_provider, monkeypatch, currency, balance, amount
+):
+    _use_currency(fake_provider, monkeypatch, currency)
+
+    assert balance in runner.invoke(app, ["accounts"]).stdout
+    assert amount in runner.invoke(app, ["view"]).stdout.split()
+
+
+def test_a_custom_currency_is_not_read_as_markup(runner, configured, fake_provider, monkeypatch):
+    _use_currency(fake_provider, monkeypatch, "[/x]")
+
+    result = runner.invoke(app, ["accounts"])
+
+    assert result.exit_code == 0, result.output
+    assert "1,500.25 [/x]" in result.stdout
+
+
 def test_accounts_json(runner, configured):
     data = json.loads(runner.invoke(app, ["accounts", "--json"]).stdout)
 

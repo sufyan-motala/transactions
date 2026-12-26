@@ -12,7 +12,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from transactions_core import PROVIDERS, FetchResult, ProviderError, Transaction, get_provider_class
+from transactions_core import PROVIDERS, FetchResult, ProviderError, Transaction, format_amount, get_provider_class
 from transactions_core.network import create_provider_transport
 
 from . import config
@@ -74,8 +74,8 @@ def accounts(json_out: JsonOption = False):
         table.add_row(
             escape(connection_names.get(account.connection_id, account.connection_id)),
             escape(account.name),
-            f"{account.balance:,.2f} {account.currency}",
-            f"{account.available_balance:,.2f} {account.currency}" if account.available_balance is not None else "",
+            _money(account.balance, account.currency),
+            _money(account.available_balance, account.currency) if account.available_balance is not None else "",
         )
     console.print(table)
 
@@ -94,7 +94,7 @@ def view(
         return
 
     _print_issues(result)
-    account_names = {(account.connection_id, account.id): account.name for account in result.accounts}
+    accounts_by_id = {(account.connection_id, account.id): account for account in result.accounts}
 
     table = Table(title=f"Transactions (last {days} days)")
     table.add_column("Date", style="dim")
@@ -103,6 +103,8 @@ def view(
     table.add_column("Amount", justify="right")
 
     for transaction in transactions:
+        account = accounts_by_id.get((transaction.connection_id, transaction.account_id))
+        amount = format_amount(transaction.amount, account.currency if account else "")
         color = "green" if transaction.amount > 0 else "red"
         # Providers report UTC; show the day it was where the user is (the system time zone).
         date = transaction.occurred_at.astimezone().strftime("%Y-%m-%d") if transaction.occurred_at else ""
@@ -111,10 +113,14 @@ def view(
         table.add_row(
             date,
             escape(transaction.payee or transaction.description),
-            escape(account_names.get((transaction.connection_id, transaction.account_id), "")),
-            f"[{color}]{transaction.amount:,.2f}[/{color}]",
+            escape(account.name if account else ""),
+            f"[{color}]{amount}[/{color}]",
         )
     console.print(table)
+
+
+def _money(amount: Decimal, currency: str) -> str:
+    return f"{format_amount(amount, currency)} {escape(currency)}"
 
 
 def _fetch(days: int) -> FetchResult:

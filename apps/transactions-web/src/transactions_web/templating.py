@@ -11,6 +11,8 @@ from fastapi import Request
 from fastapi.templating import Jinja2Templates
 from starlette.responses import Response
 
+from transactions_core import format_amount
+
 from .auth import csrf_token
 from .months import month_label
 from .queries import Totals, TransactionRow
@@ -59,9 +61,10 @@ def flash_error(request: Request, message: str) -> None:
 
 def format_money(amount: Decimal, currency: str) -> str:
     sign = "-" if amount < 0 else ""
+    digits = format_amount(amount.copy_abs(), currency)
     if symbol := CURRENCY_SYMBOLS.get(currency):
-        return f"{sign}{symbol}{amount.copy_abs():,.2f}"
-    return f"{sign}{amount.copy_abs():,.2f} {currency}"
+        return f"{sign}{symbol}{digits}"
+    return f"{sign}{digits} {currency}"
 
 
 def format_totals(totals: Totals) -> str:
