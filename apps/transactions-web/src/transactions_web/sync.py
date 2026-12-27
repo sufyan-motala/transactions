@@ -15,7 +15,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
+from decimal import Decimal
+from functools import lru_cache, partial
+from itertools import product
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -54,6 +56,9 @@ LOOKUP_BATCH = 500
 """Transaction ids per lookup query, well under SQLite's limit on bound parameters."""
 WRITE_BATCH = 1000
 """Transactions written per statement."""
+MAX_SAME_IDENTITY = 20
+"""Accounts of one link sharing an id and currency beyond which none is matched as moved. Nobody has as many, and
+comparing each with each would let a hostile server stall every user's sync."""
 MIN_SHARED_TRANSACTIONS = 3
 """Fewest posted transactions in common that show an account to be the same after its connection id and name changed."""
 MISSED_HISTORY_WAITING = "Transactions missed earlier will be looked for within about a day."
@@ -875,10 +880,11 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
 
     matches: list[tuple[Connection, Account, str]] = []
     renamed: list[tuple[Connection, Account, str]] = []
-    for (connection_id, account_id), row in stored.items():
-        if (old := gone.get(connection_id)) is None:
+    for identity, rows in _by_identity(stored, gone).items():
+        accounts = by_identity.get(identity, [])
+        if max(len(rows), len(accounts)) > MAX_SAME_IDENTITY:
             continue
-        for account in by_identity.get((account_id, row.currency), []):
+        for (old, row), account in product(rows, accounts):
             if (connection := described.get(account.connection_id)) and _same_institution(old, connection):
                 (matches if account.name == row.name else renamed).append((old, row, account.connection_id))
     # Accounts that match by name are settled, whatever else they resemble.
@@ -897,6 +903,17 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
         for old, row, new_id in matches
         if old_uses[row.id] == 1 and new_uses[(new_id, row.external_id)] == 1
     ]
+
+
+def _by_identity(
+    stored: dict[tuple[str, str], Account], gone: dict[str, Connection]
+) -> dict[tuple[str, str], list[tuple[Connection, Account]]]:
+    """The stored accounts of the ``gone`` connections, with their connection, by (account id, currency)."""
+    rows: dict[tuple[str, str], list[tuple[Connection, Account]]] = {}
+    for (connection_id, account_id), row in stored.items():
+        if connection := gone.get(connection_id):
+            rows.setdefault((account_id, row.currency), []).append((connection, row))
+    return rows
 
 
 def _gone_stand_ins(session: Session, link_id: int, result: FetchResult) -> dict[str, Connection]:
@@ -951,11 +968,11 @@ def _hold_back_undescribed(session: Session, link: Link, result: FetchResult, no
         return result
     stored = _accounts_by_key(session, link.id)
     synced = link.last_synced_at or now
-    candidates = [row for (key, _), row in stored.items() if key in gone]
+    candidates = {
+        identity: rows for identity, rows in _by_identity(stored, gone).items() if len(rows) <= MAX_SAME_IDENTITY
+    }
 
     def may_be(account: core.Account, row: Account) -> bool:
-        if (account.id, account.currency) != (row.external_id, row.currency):
-            return False
         since = row.behind_since or synced
         # A broken bank may be returned without a problem being named, but then its balance is out of date until it
         # works again. One that is still as old may be of an unused account, and a date of 0 says nothing.
@@ -969,7 +986,7 @@ def _hold_back_undescribed(session: Session, link: Link, result: FetchResult, no
         for account in result.accounts
         if account.connection_id not in described
         and (account.connection_id, account.id) not in stored
-        and any(may_be(account, row) for row in candidates)
+        and any(may_be(account, row) for _, row in candidates.get((account.id, account.currency), []))
     }
     if not held:
         return result
@@ -1006,18 +1023,22 @@ def _with_shared_transactions(
         if (of_account := fetched.get((transaction.connection_id, transaction.account_id))) is not None:
             of_account[transaction.id] = transaction  # The last copy of a repeated one wins, as when storing.
 
+    @lru_cache(maxsize=1)  # Candidates of one account follow each other.
+    def posted(account_id: int) -> dict[str, tuple[datetime | None, Decimal]]:
+        rows = session.execute(
+            select(Transaction.external_id, Transaction.posted_at, Transaction.amount).where(
+                Transaction.account_id == account_id, Transaction.pending.is_(False)
+            )
+        )
+        return {key: (posted_at, amount) for key, posted_at, amount in rows}
+
     def is_same(row: Account, new_id: str) -> bool:
         new = {
             key: (transaction.posted_at, transaction.amount)
             for key, transaction in fetched[new_id, row.external_id].items()
             if not transaction.pending
         }
-        stored = session.execute(
-            select(Transaction.external_id, Transaction.posted_at, Transaction.amount).where(
-                Transaction.account_id == row.id, Transaction.pending.is_(False)
-            )
-        )
-        old = {key: (posted_at, amount) for key, posted_at, amount in stored}
+        old = posted(row.id)
         shared = old.keys() & new.keys()
         dates = {posted_at.date() for key in shared if (posted_at := old[key][0])}
         if len(shared) < MIN_SHARED_TRANSACTIONS or len(dates) < 2 or any(old[key] != new[key] for key in shared):

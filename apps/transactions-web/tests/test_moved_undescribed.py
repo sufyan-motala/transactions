@@ -1,5 +1,7 @@
 """A server moving to SimpleFIN v2 may answer at first without describing a connection, so no move can be recognised."""
 
+import sys
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -374,3 +376,55 @@ async def test_an_account_whose_balance_date_is_unknown_or_old_is_held_too(
     await _sync(sync_service, engine, fake_provider, _v2(_account() | {"balance-date": after}, **GOOD))
     assert [connection for connection, _, _ in _accounts(engine)] == ["CON-9"]
     assert _transaction_count(engine) == 3
+
+
+async def test_holding_back_does_not_compare_every_account_with_every_other(
+    sync_service, engine, user_id, fake_provider
+):
+    """The provider controls both lists, so work growing with their product could stall every user's sync."""
+    await _connect(sync_service, user_id, fake_provider, _v1(*(_account(f"OLD-{n}") for n in range(100))))
+    result = parse_account_set(_v2(*(_account(f"NEW-{n}") for n in range(100)), _account("OLD-7")))
+    calls = Counter()
+
+    def count(frame, event, arg):
+        if event == "call" and frame.f_code.co_filename == sync_module.__file__:
+            calls[frame.f_code.co_name] += 1
+
+    with Session(engine) as session:
+        link = session.scalars(select(Link)).one()
+        sys.setprofile(count)
+        try:
+            kept = sync_module._hold_back_undescribed(session, link, result, NOW)
+        finally:
+            sys.setprofile(None)
+
+    assert "OLD-7" not in {account.id for account in kept.accounts}
+    assert len(kept.accounts) == 100
+    assert calls["_hold_back_undescribed"] == 1
+    assert sum(calls.values()) < 1000
+
+
+@pytest.mark.parametrize(("count", "moved"), [(20, 20), (21, 0)])
+async def test_accounts_sharing_an_id_are_matched_only_up_to_a_limit(
+    sync_service, engine, user_id, fake_provider, count, moved
+):
+    """Many connections can reuse one account id, which finding accounts by id alone doesn't protect from."""
+    old = [_account() | {"org": {"domain": f"bank{n}.com", "sfin-url": "https://b.example/s"}} for n in range(count)]
+    await _connect(sync_service, user_id, fake_provider, {"accounts": old})
+    connections = [
+        {"conn_id": f"CON-{n}", "name": "Bank", "org_id": f"ORG-{n}", "org_url": f"https://bank{n}.com"}
+        for n in range(count)
+    ]
+    accounts = [_account() | {"conn_id": f"CON-{n}"} for n in range(count)]
+    described = parse_account_set({"accounts": accounts, "connections": connections})
+    undescribed = parse_account_set({"accounts": accounts})
+
+    with Session(engine) as session:
+        link = session.scalars(select(Link)).one()
+        moves = sync_module._moved_accounts(session, link.id, described)
+        kept = sync_module._hold_back_undescribed(session, link, undescribed, NOW).accounts
+
+    assert {(connection.external_id, new_id) for connection, _, new_id in moves} == {
+        (f"bank{n}.com", f"CON-{n}") for n in range(moved)
+    }
+    assert len(kept) == count - moved

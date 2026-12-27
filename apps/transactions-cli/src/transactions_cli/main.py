@@ -28,6 +28,7 @@ MAX_DAYS = 36_500
 
 # C0 and C1 control codes and DEL, but not tab or newline.
 _CONTROL_CODES = dict.fromkeys(c for c in (*range(0x20), *range(0x7F, 0xA0)) if chr(c) not in "\t\n")
+_JSON_ESCAPES = {c: f"\\u{c:04x}" for c in range(0x7F, 0xA0)}
 
 JsonOption = Annotated[bool, typer.Option("--json", help="Print raw JSON instead of a table.")]
 
@@ -159,7 +160,9 @@ def _newest_first(transaction: Transaction) -> tuple[bool, float]:
 
 def _print_json(data: dict[str, Any]) -> None:
     # The standard library's encoder, as a provider's ``extra`` may hold integers of any size (orjson stops at 64 bits).
-    print(json.dumps(_plain(data), ensure_ascii=False, allow_nan=False, separators=(",", ":")))
+    text = json.dumps(_plain(data), ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    # It leaves DEL and the C1 control codes as they are, which a terminal may obey. They only occur inside strings.
+    print(text.translate(_JSON_ESCAPES))
 
 
 def _plain(value: Any) -> Any:
