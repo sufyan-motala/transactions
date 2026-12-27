@@ -25,6 +25,9 @@ PROVIDER_TIMEOUT = httpx.Timeout(30.0)
 MAX_DAYS = 36_500
 """A century, beyond any provider's history; a huge ``--days`` would overflow the date arithmetic."""
 
+# C0 and C1 control codes and DEL, but not tab or newline.
+_CONTROL_CODES = dict.fromkeys(c for c in (*range(0x20), *range(0x7F, 0xA0)) if chr(c) not in "\t\n")
+
 JsonOption = Annotated[bool, typer.Option("--json", help="Print raw JSON instead of a table.")]
 
 
@@ -72,8 +75,8 @@ def accounts(json_out: JsonOption = False):
 
     for account in result.accounts:
         table.add_row(
-            escape(connection_names.get(account.connection_id, account.connection_id)),
-            escape(account.name),
+            _safe(connection_names.get(account.connection_id, account.connection_id)),
+            _safe(account.name),
             _money(account.balance, account.currency),
             _money(account.available_balance, account.currency) if account.available_balance is not None else "",
         )
@@ -112,15 +115,20 @@ def view(
             date += " (pending)"
         table.add_row(
             date,
-            escape(transaction.payee or transaction.description),
-            escape(account.name if account else ""),
+            _safe(transaction.payee or transaction.description),
+            _safe(account.name if account else ""),
             f"[{color}]{amount}[/{color}]",
         )
     console.print(table)
 
 
+def _safe(text: str) -> str:
+    """Provider text as literal table or message text, unable to send control codes to the terminal."""
+    return escape(text.translate(_CONTROL_CODES))
+
+
 def _money(amount: Decimal, currency: str) -> str:
-    return f"{format_amount(amount, currency)} {escape(currency)}"
+    return f"{format_amount(amount, currency)} {_safe(currency)}"
 
 
 def _fetch(days: int) -> FetchResult:
@@ -172,9 +180,9 @@ def _plain(value: Any) -> Any:
 
 def _print_issues(result: FetchResult) -> None:
     for issue in result.issues:
-        errors.print(f"[yellow]Warning:[/yellow] {escape(issue.message)}", highlight=False)
+        errors.print(f"[yellow]Warning:[/yellow] {_safe(issue.message)}", highlight=False)
 
 
 def _fail(title: str, error: Exception) -> NoReturn:
-    errors.print(f"[bold red]{title}:[/bold red] {escape(str(error))}", highlight=False)
+    errors.print(f"[bold red]{title}:[/bold red] {_safe(str(error))}", highlight=False)
     raise typer.Exit(1) from None
