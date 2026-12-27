@@ -459,7 +459,20 @@ To restore:
 2. Put the same `SECRET_KEY` in `.env`.
 3. Replace the database with the backup, and delete any stale
    `transactions.db-wal` and `transactions.db-shm` beside it. For example, with
-   a temporary container: `docker compose run --rm --no-deps -v "$PWD:/backup" --entrypoint sh web -c "rm -f /data/transactions-web/transactions.db-*; cp /backup/transactions-backup.db /data/transactions-web/transactions.db"`.
+   a temporary container, which also works on a new server where the app has never run:
+
+   ```bash
+   docker compose run --rm --no-deps -T --entrypoint sh web -c '
+     mkdir -p /data/transactions-web && cd /data/transactions-web &&
+     cat > restore.tmp && test -s restore.tmp &&
+     python -c "import sqlite3 as s; assert s.connect(\"restore.tmp\").execute(\"PRAGMA integrity_check\").fetchone()[0] == \"ok\"" &&
+     rm -f transactions.db-* && mv restore.tmp transactions.db
+   ' < transactions-backup.db
+   ```
+
+   The backup is readable only by you, and the container's user may be a different
+   one, so your shell passes it in. If the backup is missing or damaged, the command
+   fails and leaves the current database as it was.
 4. Start the app: `docker compose up -d`. Migrations run on startup, so a backup
    from an older version is upgraded; a backup from a newer version is not
    supported.
