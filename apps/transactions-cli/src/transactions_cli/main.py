@@ -42,7 +42,7 @@ def setup(
     try:
         provider_class = get_provider_class(provider)
         # Setup tokens work only once, so don't claim one unless the credentials can be stored.
-        config.ensure_can_encrypt()
+        config.ensure_can_save()
         with console.status(f"Connecting to {provider}..."):
             credentials = asyncio.run(connect())
         config.save(config.ProviderConfig(provider=provider, credentials=credentials))
