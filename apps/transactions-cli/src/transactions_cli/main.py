@@ -18,8 +18,9 @@ from transactions_core.network import create_provider_transport
 from . import config
 
 app = typer.Typer(help="View accounts and transactions from your financial providers.")
-console = Console()
-errors = Console(stderr=True, soft_wrap=True)  # Keep paths and commands in messages copyable.
+# emoji=False: provider text such as "WD:ATM:1234" would otherwise have ":ATM:" replaced by an emoji.
+console = Console(emoji=False)
+errors = Console(stderr=True, soft_wrap=True, emoji=False)  # Keep paths and commands in messages copyable.
 
 PROVIDER_TIMEOUT = httpx.Timeout(30.0)
 MAX_DAYS = 36_500
