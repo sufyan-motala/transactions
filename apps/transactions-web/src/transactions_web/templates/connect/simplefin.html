@@ -17,7 +17,8 @@
   <li>Paste the setup token below. It can be used only once.</li>
 </ol>
 
-<form action="/connect/{{ provider.name }}" method="post" class="space-y-5">
+{# Once: the token can be claimed only once, so a second click would show an error although the first one worked. #}
+<form action="/connect/{{ provider.name }}" method="post" data-submit-once class="space-y-5">
   {% include "partials/csrf.html" %}
   {{ ui.input("token", "Setup Token", placeholder="Paste your SimpleFIN setup token") }}
   {{ ui.button("Connect") }}

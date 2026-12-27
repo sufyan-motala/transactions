@@ -44,6 +44,16 @@
     if (message && !confirm(message)) event.preventDefault();
   });
 
+  // Forms with data-submit-once ignore being submitted again while the first is still being answered.
+  const submitted = new Set();
+  document.addEventListener("submit", (event) => {
+    if (!("submitOnce" in event.target.dataset)) return;
+    if (submitted.has(event.target)) event.preventDefault();
+    submitted.add(event.target);
+  });
+  // Going back may restore the page as it was left.
+  window.addEventListener("pageshow", () => submitted.clear());
+
   // Listened for on the element that asks, not on the document: another response may replace
   // it before its own request fails, and events from a detached element don't reach the document.
   // Adding the same listener again does nothing.
