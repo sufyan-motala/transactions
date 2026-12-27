@@ -58,6 +58,40 @@ def test_switch_of_a_connection_removed_in_another_tab(page: Page, demo_server, 
     browser_errors.clear()
 
 
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [(500, "Something went wrong. Please try again."), (None, "Could not reach the server.")],
+    ids=["server error", "offline"],
+)
+def test_switch_that_fails_after_its_card_was_replaced(
+    page: Page, demo_server, browser_errors: list[str], status: int | None, message: str
+) -> None:
+    page.goto(f"{demo_server.url}/settings")
+    card = page.locator(".link-card").first
+    link_switch = card.get_by_role("switch").first
+    account_switch = card.get_by_role("switch", name=FIRST_ACCOUNT)
+    held = []
+    page.route("**/links/*/visibility", held.append)
+    with page.expect_request("**/links/*/visibility"):
+        link_switch.click()
+    # The second switch answers first and replaces the card, the first switch with it.
+    old_card = card.element_handle()
+    account_switch.click()
+    expect(account_switch).to_have_attribute("aria-checked", "false")
+    assert not old_card.evaluate("element => element.isConnected")
+    expect(_toast(page)).to_have_count(0)
+
+    if status is None:
+        held[0].abort()
+    else:
+        held[0].fulfill(status=status, body="boom")
+
+    expect(_toast(page)).to_have_count(1)
+    expect(_toast(page)).to_contain_text(message)
+    assert browser_errors
+    browser_errors.clear()
+
+
 @pytest.mark.parametrize("status", [502, 404])
 def test_failed_sync_says_so_and_the_list_stays(
     page: Page, demo_server, browser_errors: list[str], status: int
