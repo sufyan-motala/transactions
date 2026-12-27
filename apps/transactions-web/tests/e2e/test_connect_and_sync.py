@@ -141,6 +141,50 @@ def test_connecting_again_while_connecting_does_not_claim_the_token_twice(
     assert claims == ["token"]
 
 
+@pytest.mark.parametrize(
+    ("second_token", "wait_ms"),
+    [
+        pytest.param("right", 0, id="another-token"),
+        pytest.param("wrong", 10_000, id="same-token-later"),
+    ],
+)
+def test_connecting_again_after_stopping(
+    page: Page, live_server, register, monkeypatch, second_token: str, wait_ms: int
+) -> None:
+    claims: list[str] = []
+    claiming, answer = threading.Event(), threading.Event()
+
+    async def claim(token: str, client) -> dict[str, str]:
+        claims.append(token)
+        if len(claims) == 1:
+            claiming.set()
+            await asyncio.to_thread(answer.wait, 30)
+        raise InvalidSetupTokenError("This setup token was already claimed or does not exist.")
+
+    monkeypatch.setattr(SimpleFinProvider, "connect", claim)
+    register()
+    browser = page.context.new_cdp_session(page)
+    page.clock.install()
+    page.goto(f"{live_server.url}/connect/simplefin")
+    page.get_by_label("Setup Token").fill("wrong")
+    box = page.get_by_role("button", name="Connect").bounding_box()
+    assert box is not None
+    try:
+        # The mouse, because a locator's click would wait for the navigation to finish.
+        page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        assert claiming.wait(10)
+        browser.send("Page.stopLoading")  # What the Stop button does.
+        page.clock.run_for(wait_ms)
+
+        page.get_by_label("Setup Token").fill(second_token)
+        page.get_by_role("button", name="Connect").click()
+        expect(page.get_by_role("alert")).to_contain_text("already claimed")
+    finally:
+        answer.set()
+
+    assert claims == ["wrong", second_token]
+
+
 # --- Demo mode: a provider that can really be connected -------------------------------------
 
 
