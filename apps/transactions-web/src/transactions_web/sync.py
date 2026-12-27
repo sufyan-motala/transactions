@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from functools import lru_cache, partial
+from functools import cache, lru_cache, partial
 from itertools import product
 from typing import Any
 from urllib.parse import urlsplit
@@ -59,6 +59,9 @@ WRITE_BATCH = 1000
 MAX_SAME_IDENTITY = 20
 """Accounts of one link sharing an id and currency beyond which none is matched as moved. Nobody has as many, and
 comparing each with each would let a hostile server stall every user's sync."""
+MAX_URL_LENGTH = 2048
+"""Characters in an institution's URL or domain beyond which it is ignored when matching. Cut short, it could match
+another bank's."""
 MIN_SHARED_TRANSACTIONS = 3
 """Fewest posted transactions in common that show an account to be the same after its connection id and name changed."""
 MISSED_HISTORY_WAITING = "Transactions missed earlier will be looked for within about a day."
@@ -878,6 +881,10 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
     for account in new.values():
         by_identity.setdefault((account.id, account.currency), []).append(account)
 
+    @cache  # Many accounts can share a pair of connections.
+    def same_institution(old_id: str, new_id: str) -> bool:
+        return new_id in described and _same_institution(gone[old_id], described[new_id])
+
     matches: list[tuple[Connection, Account, str]] = []
     renamed: list[tuple[Connection, Account, str]] = []
     for identity, rows in _by_identity(stored, gone).items():
@@ -885,7 +892,7 @@ def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list
         if max(len(rows), len(accounts)) > MAX_SAME_IDENTITY:
             continue
         for (old, row), account in product(rows, accounts):
-            if (connection := described.get(account.connection_id)) and _same_institution(old, connection):
+            if same_institution(old.external_id, account.connection_id):
                 (matches if account.name == row.name else renamed).append((old, row, account.connection_id))
     # Accounts that match by name are settled, whatever else they resemble.
     old_named = {row.id for _, row, _ in matches}
@@ -1091,7 +1098,7 @@ def _page(url: str | None) -> str:
 
 def _host(url: str | None) -> str | None:
     """The host of a URL or bare domain, without ``www.``."""
-    if not url:
+    if not url or len(url) > MAX_URL_LENGTH:
         return None
     try:
         host = urlsplit(url if "//" in url else f"//{url}").hostname

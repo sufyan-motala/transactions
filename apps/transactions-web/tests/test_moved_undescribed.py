@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from transactions_core import FetchIssue, ProviderError
@@ -404,27 +404,93 @@ async def test_holding_back_does_not_compare_every_account_with_every_other(
     assert sum(calls.values()) < 1000
 
 
-@pytest.mark.parametrize(("count", "moved"), [(20, 20), (21, 0)])
+@pytest.mark.parametrize(
+    ("stored", "new", "moved", "kept"), [(20, 20, 20, 0), (21, 21, 0, 21), (1, 21, 0, 0), (21, 1, 0, 1)]
+)
 async def test_accounts_sharing_an_id_are_matched_only_up_to_a_limit(
-    sync_service, engine, user_id, fake_provider, count, moved
+    sync_service, engine, user_id, fake_provider, stored, new, moved, kept
 ):
     """Many connections can reuse one account id, which finding accounts by id alone doesn't protect from."""
-    old = [_account() | {"org": {"domain": f"bank{n}.com", "sfin-url": "https://b.example/s"}} for n in range(count)]
+    old = [_account() | {"org": {"domain": f"bank{n}.com", "sfin-url": "https://b.example/s"}} for n in range(stored)]
     await _connect(sync_service, user_id, fake_provider, {"accounts": old})
     connections = [
         {"conn_id": f"CON-{n}", "name": "Bank", "org_id": f"ORG-{n}", "org_url": f"https://bank{n}.com"}
-        for n in range(count)
+        for n in range(new)
     ]
-    accounts = [_account() | {"conn_id": f"CON-{n}"} for n in range(count)]
+    accounts = [_account() | {"conn_id": f"CON-{n}"} for n in range(new)]
     described = parse_account_set({"accounts": accounts, "connections": connections})
     undescribed = parse_account_set({"accounts": accounts})
 
     with Session(engine) as session:
         link = session.scalars(select(Link)).one()
         moves = sync_module._moved_accounts(session, link.id, described)
-        kept = sync_module._hold_back_undescribed(session, link, undescribed, NOW).accounts
+        result = sync_module._hold_back_undescribed(session, link, undescribed, NOW).accounts
 
     assert {(connection.external_id, new_id) for connection, _, new_id in moves} == {
         (f"bank{n}.com", f"CON-{n}") for n in range(moved)
     }
-    assert len(kept) == count - moved
+    assert len(result) == kept
+
+
+async def test_institutions_are_compared_once_per_pair_of_connections(
+    sync_service, engine, user_id, fake_provider, monkeypatch
+):
+    """Their URLs come from the provider, so comparing them for every pair of accounts could stall every sync."""
+    old = [
+        _account(f"A{i}") | {"org": {"domain": f"bank{n}.com", "sfin-url": "https://b.example/s"}}
+        for i in range(5)
+        for n in range(4)
+    ]
+    await _connect(sync_service, user_id, fake_provider, {"accounts": old})
+    connections = [
+        {"conn_id": f"CON-{n}", "name": "Bank", "org_id": f"ORG-{n}", "org_url": f"https://bank{n}.com"}
+        for n in range(4)
+    ]
+    accounts = [_account(f"A{i}") | {"conn_id": f"CON-{n}"} for i in range(5) for n in range(4)]
+    result = parse_account_set({"accounts": accounts, "connections": connections})
+    compared = Counter()
+    same_institution = sync_module._same_institution
+
+    def count(old, new):
+        compared[old.external_id, new.id] += 1
+        return same_institution(old, new)
+
+    monkeypatch.setattr(sync_module, "_same_institution", count)
+    with Session(engine) as session:
+        moves = sync_module._moved_accounts(session, _link_id(engine), result)
+
+    assert len(moves) == 20
+    assert len(compared) == 16
+    assert set(compared.values()) == {1}
+
+
+@pytest.mark.parametrize(("length", "host"), [(2048, "bank.com"), (2049, None)])
+def test_an_oversized_url_names_no_host(length, host):
+    """Cut short instead, it could match another bank's."""
+    assert sync_module._host("https://bank.com/".ljust(length, "x")) == host
+
+
+async def test_stored_transactions_are_read_once_per_renamed_account(sync_service, engine, user_id, fake_provider):
+    await _connect(sync_service, user_id, fake_provider, _v1(_account("A1"), _account("A2")))
+    connections = [CONNECTION | {"conn_id": f"CON-{n}"} for n in range(3)]
+    accounts = [
+        _account(account_id) | {"conn_id": f"CON-{n}", "name": "Renamed"}
+        for account_id in ("A1", "A2")
+        for n in range(3)
+    ]
+    result = parse_account_set({"accounts": accounts, "connections": connections})
+    queries = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        if "FROM transactions" in statement:
+            queries.append(parameters)
+
+    with Session(engine) as session:
+        link_id = _link_id(engine)
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            sync_module._moved_accounts(session, link_id, result)
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+
+    assert len(queries) == 2
