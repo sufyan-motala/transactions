@@ -32,10 +32,18 @@ MAX_EXTRA_DEPTH = 64
 """Levels of nesting kept in ``extra``. Without a limit, one absurdly nested record exhausted the stack
 and failed the whole sync, every time."""
 
+MAX_RECORDS = 1000
+"""Most accounts, and most connections, in an Account Set. Apps may compare them with each other, as when an account
+moves to another connection, so without a limit one hostile server could keep an app busy for minutes."""
+
 
 def parse_account_set(payload: Any) -> FetchResult:
     if not isinstance(payload, dict):
         raise ProviderUnavailableError("SimpleFIN returned a response in an unexpected format.")
+
+    for key in ("accounts", "connections"):
+        if isinstance(records := payload.get(key), list) and len(records) > MAX_RECORDS:
+            raise ProviderUnavailableError(f"SimpleFIN returned too many {key} (over {MAX_RECORDS:,}).")
 
     issues = _parse_issues(payload)
     connections: dict[str, Connection] = {}

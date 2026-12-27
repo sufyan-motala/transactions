@@ -102,6 +102,25 @@ async def test_small_values_are_refused_long_before_the_size_limit(provider, rou
         await provider.fetch(START, END)
 
 
+@pytest.mark.parametrize("key", ["accounts", "connections"])
+async def test_a_response_with_too_many_accounts_or_connections_is_refused(provider, router, key):
+    """Matching accounts that moved compares them with each other, so their number must stay sane."""
+    records = {
+        "accounts": [_account(id=f"ACT-{n}") for n in range(1001)],
+        "connections": [{"conn_id": f"CON-{n}", "name": "Bank", "org_id": "bank"} for n in range(1001)],
+    }[key]
+    route = router.get(url__startswith=ACCOUNTS_URL).respond(json={**EMPTY, key: records})
+
+    with pytest.raises(ProviderUnavailableError, match=f"too many {key} \\(over 1,000\\)"):
+        await provider.fetch(START, END)
+    assert route.call_count == 1
+
+    route.respond(json={**EMPTY, key: records[:1000]})
+    result = await provider.fetch(START, END)
+    assert len(getattr(result, key)) == 1000
+    assert result.issues == []
+
+
 async def test_a_response_over_16_mib_is_refused(provider, router):
     body = json.dumps(EMPTY).encode() + b" " * (16 * 1024 * 1024)
     router.get(url__startswith=ACCOUNTS_URL).respond(content=body)
