@@ -44,6 +44,24 @@
     if (message && !confirm(message)) event.preventDefault();
   });
 
+  // Forms with data-submit-once ignore being submitted again with the same values while the first
+  // is still being answered. The page isn't told if the user stops the first one, so changed values
+  // are let through, and after a while the same ones are too.
+  const SUBMIT_AGAIN_AFTER = 10_000;
+  const submitted = new Map();
+  document.addEventListener("submit", (event) => {
+    if (!("submitOnce" in event.target.dataset)) return;
+    const values = new URLSearchParams(new FormData(event.target)).toString();
+    const last = submitted.get(event.target);
+    if (last?.values === values && performance.now() - last.at < SUBMIT_AGAIN_AFTER) {
+      event.preventDefault();
+      return;
+    }
+    submitted.set(event.target, { values, at: performance.now() });
+  });
+  // Going back may restore the page as it was left.
+  window.addEventListener("pageshow", () => submitted.clear());
+
   // Listened for on the element that asks, not on the document: another response may replace
   // it before its own request fails, and events from a detached element don't reach the document.
   // Adding the same listener again does nothing.

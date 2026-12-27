@@ -5,11 +5,16 @@ connect would need the network, so a successful connect runs against the
 demo-mode server: its sample-data provider never leaves the process.
 """
 
+import asyncio
 import base64
 import re
+import threading
 
 import pytest
 from playwright.sync_api import Page, Route, expect
+
+from transactions_core import FetchResult, InvalidSetupTokenError
+from transactions_core.providers.simplefin import SimpleFinProvider
 
 MONTH = re.compile(r"^[A-Z][a-z]+ \d{4}$")
 
@@ -94,6 +99,90 @@ def test_error_toast_can_be_dismissed(page: Page, live_server, register) -> None
     expect(alert).to_contain_text("Could not connect")
     alert.get_by_role("button", name="Dismiss").click()
     expect(alert).to_have_count(0)
+
+
+def test_connecting_again_while_connecting_does_not_claim_the_token_twice(
+    page: Page, live_server, register, monkeypatch
+) -> None:
+    claims: list[str] = []
+    claiming, answer = threading.Event(), threading.Event()
+
+    async def claim(token: str, client) -> dict[str, str]:
+        claims.append(token)
+        if len(claims) > 1:
+            raise InvalidSetupTokenError("This setup token was already claimed or does not exist.")
+        claiming.set()
+        await asyncio.to_thread(answer.wait, 10)
+        return {"access_url": "https://user:pass@bank.example/simplefin"}
+
+    async def fetch(self, start, end=None) -> FetchResult:
+        return FetchResult(connections=[], accounts=[], transactions=[], issues=[])
+
+    monkeypatch.setattr(SimpleFinProvider, "connect", claim)
+    monkeypatch.setattr(SimpleFinProvider, "fetch", fetch)
+    register()
+    page.goto(f"{live_server.url}/connect/simplefin")
+    page.get_by_label("Setup Token").fill("token")
+    box = page.get_by_role("button", name="Connect").bounding_box()
+    assert box is not None
+    # The mouse, because a locator's click would wait for the first one's navigation to finish.
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    try:
+        page.mouse.click(x, y)
+        assert claiming.wait(10)
+        page.mouse.click(x, y)
+        page.wait_for_timeout(500)  # Long enough for a second request to arrive.
+    finally:
+        answer.set()
+
+    expect(page).to_have_url(f"{live_server.url}/settings")
+    expect(_link_cards(page)).to_have_count(1)
+    expect(page.get_by_role("alert")).to_have_count(0)
+    assert claims == ["token"]
+
+
+@pytest.mark.parametrize(
+    ("second_token", "wait_ms"),
+    [
+        pytest.param("right", 0, id="another-token"),
+        pytest.param("wrong", 10_000, id="same-token-later"),
+    ],
+)
+def test_connecting_again_after_stopping(
+    page: Page, live_server, register, monkeypatch, second_token: str, wait_ms: int
+) -> None:
+    claims: list[str] = []
+    claiming, answer = threading.Event(), threading.Event()
+
+    async def claim(token: str, client) -> dict[str, str]:
+        claims.append(token)
+        if len(claims) == 1:
+            claiming.set()
+            await asyncio.to_thread(answer.wait, 30)
+        raise InvalidSetupTokenError("This setup token was already claimed or does not exist.")
+
+    monkeypatch.setattr(SimpleFinProvider, "connect", claim)
+    register()
+    browser = page.context.new_cdp_session(page)
+    page.clock.install()
+    page.goto(f"{live_server.url}/connect/simplefin")
+    page.get_by_label("Setup Token").fill("wrong")
+    box = page.get_by_role("button", name="Connect").bounding_box()
+    assert box is not None
+    try:
+        # The mouse, because a locator's click would wait for the navigation to finish.
+        page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        assert claiming.wait(10)
+        browser.send("Page.stopLoading")  # What the Stop button does.
+        page.clock.run_for(wait_ms)
+
+        page.get_by_label("Setup Token").fill(second_token)
+        page.get_by_role("button", name="Connect").click()
+        expect(page.get_by_role("alert")).to_contain_text("already claimed")
+    finally:
+        answer.set()
+
+    assert claims == ["wrong", second_token]
 
 
 # --- Demo mode: a provider that can really be connected -------------------------------------
