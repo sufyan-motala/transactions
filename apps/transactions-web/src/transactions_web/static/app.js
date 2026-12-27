@@ -44,8 +44,13 @@
     if (message && !confirm(message)) event.preventDefault();
   });
 
-  document.addEventListener("htmx:responseError", showRequestError);
-  document.addEventListener("htmx:sendError", showRequestError);
+  // Listened for on the element that asks, not on the document: another response may replace
+  // it before its own request fails, and events from a detached element don't reach the document.
+  // Adding the same listener again does nothing.
+  document.addEventListener("htmx:beforeRequest", (event) => {
+    event.detail.elt.addEventListener("htmx:responseError", showRequestError);
+    event.detail.elt.addEventListener("htmx:sendError", showRequestError);
+  });
   document.addEventListener("htmx:load", scheduleToasts);
   document.addEventListener("htmx:afterSettle", scheduleToasts);
   scheduleToasts();
