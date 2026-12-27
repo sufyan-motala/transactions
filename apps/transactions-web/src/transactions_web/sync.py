@@ -1075,6 +1075,8 @@ def _same_institution(old: Connection, new: core.Connection) -> bool:
     # only counts when nothing else names the bank.
     domain = None if "//" in (old.institution_id or "") else old.institution_id
     old_url = old.institution_url or old.institution_id
+    if len(old_url or "") > MAX_URL_LENGTH:  # Its page can't be compared, so it must not pass by its domain.
+        return False
     if host is None or host not in (_host(domain), _host(old_url)):
         return False
     if _host(old_url) != host:  # Matched by domain: pages on different hosts say nothing about each other.

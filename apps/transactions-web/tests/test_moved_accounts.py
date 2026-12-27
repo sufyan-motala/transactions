@@ -174,6 +174,7 @@ async def test_accounts_that_may_be_different_stay_apart(
         ("bank.example", "https://bank.example", "https://other.example", False),
         ("ORG-1", "https://[bad", "https://[bad", False),
         ("ORG-1", None, None, False),
+        ("bank.example", "bank.example/" + "a" * 2100, "https://bank.example/other", False),
     ],
 )
 async def test_without_a_shared_institution_id_its_host_must_match(
