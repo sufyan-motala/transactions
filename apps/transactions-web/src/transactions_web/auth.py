@@ -19,6 +19,10 @@ from .models import User
 CSRF_HEADER = "X-CSRF-Token"
 CSRF_FIELD = "csrf_token"
 SESSION_VERSION_FIELD = "session_version"
+SESSION_RENEWED_FIELD = "renewed_at"
+SESSION_RENEWAL_INTERVAL = timedelta(days=1)
+"""How often a visit sends the session cookie again, restarting its lifetime. Not on every request, so a slow
+response rarely overwrites the cookie of a newer sign-in."""
 MAX_PASSWORD_BYTES = 72
 """bcrypt only accepts passwords up to this length."""
 MIN_PASSWORD_LENGTH = 8
@@ -338,7 +342,15 @@ def get_current_user(request: Request, session: DbSession) -> User:
     user = _session_user(request, session)
     if user is None:
         raise LoginRequired
+    _renew_session(request)
     return user
+
+
+def _renew_session(request: Request) -> None:
+    """Keeps a session in use from expiring: its cookie is only sent, with a new expiry, when the session changes."""
+    now = int(time.time())
+    if now - request.session.get(SESSION_RENEWED_FIELD, 0) >= SESSION_RENEWAL_INTERVAL.total_seconds():
+        request.session[SESSION_RENEWED_FIELD] = now
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
