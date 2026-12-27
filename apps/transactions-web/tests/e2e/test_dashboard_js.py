@@ -301,6 +301,7 @@ def test_loader_retries_after_a_failed_page(
     expect(page.locator(LOADER)).not_to_have_class(re.compile(r"\bhtmx-request\b"))
     rows = page.locator("li[data-month-row]")
     expect(rows).to_have_count(PAGE_SIZE)
+    expect(page.locator("#toast-container > div")).to_have_count(0)  # It retries by itself.
 
     # Scroll away and back, as a user would.
     page.evaluate("window.scrollTo(0, 0)")

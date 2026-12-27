@@ -45,5 +45,11 @@
     </div>
 
     {{ ui.toast([flash_error] if flash_error else []) }}
+    {# Shown by app.js when a request fails, as HTMX itself shows nothing. #}
+    <template id="request-error-toasts">
+      <div data-request-error="offline">{{ ui.toast(["Could not reach the server. Check your connection and try again."]) }}</div>
+      <div data-request-error="gone">{{ ui.toast(["This no longer exists. Reload the page to see what changed."]) }}</div>
+      <div data-request-error="failed">{{ ui.toast(["Something went wrong. Please try again."]) }}</div>
+    </template>
   </body>
 </html>
