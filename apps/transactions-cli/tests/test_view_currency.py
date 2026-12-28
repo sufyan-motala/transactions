@@ -83,3 +83,24 @@ def test_view_table_never_truncates_a_long_currency(runner, fake_provider, monke
     # The amount is the last column: rejoin its wrapped lines.
     cells = [line.split("\u2502")[-2].strip() for line in result.stdout.splitlines() if line.startswith("\u2502")]
     assert currency in "".join(cells)
+
+
+def test_accounts_table_never_truncates_a_long_currency(runner, fake_provider, monkeypatch):
+    assert runner.invoke(app, ["setup", "fake", "--token", "tok"]).exit_code == 0
+    fetch = fake_provider.fetch
+    currency = "https://www.example.com/flower-bucks"
+
+    async def fetch_custom(self, start, end=None):
+        result = await fetch(self, start, end)
+        account = replace(result.accounts[0], currency=currency, available_balance=Decimal("1400.25"))
+        return replace(result, accounts=[account])
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch_custom)
+    result = runner.invoke(app, ["accounts"])
+
+    assert result.exit_code == 0, result.output
+    # Balance and Available are the last two columns: rejoin each one's wrapped lines.
+    rows = [line.split("\u2502") for line in result.stdout.splitlines() if line.startswith("\u2502")]
+    balance, available = ("".join(row[column].strip() for row in rows) for column in (-3, -2))
+    assert currency in balance
+    assert currency in available
