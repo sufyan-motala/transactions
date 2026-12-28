@@ -1,5 +1,6 @@
 """An account whose whole transaction list is malformed must get the history it missed, at a bounded request cost."""
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -11,7 +12,7 @@ from sqlalchemy.orm import Session
 from transactions_core import AuthenticationError, FetchIssue, FetchResult
 from transactions_core.providers.simplefin.parsing import parse_account_set
 from transactions_web import sync as sync_module
-from transactions_web.models import Account, Link, Transaction
+from transactions_web.models import Account, Connection, Link, Transaction
 from transactions_web.sync import INITIAL_HISTORY, OVERLAP
 
 pytestmark = pytest.mark.anyio
@@ -39,6 +40,9 @@ class Bank:
         self.reach = NOW
         """How far back the last request for 90 days went."""
         self.revoked: set[str] = set()
+        self.is_v1 = False
+        self.is_described = True
+        """Whether v2 responses describe the connection."""
 
     @property
     def today(self) -> int:
@@ -52,7 +56,7 @@ class Bank:
         accounts = [
             {
                 "id": account_id,
-                "conn_id": "CON-1",
+                **({"org": {"domain": "bank.com"}} if self.is_v1 else {"conn_id": "CON-1"}),
                 "name": account_id,
                 "currency": "CAD",
                 "balance": "100",
@@ -63,7 +67,8 @@ class Bank:
             if not self.omits(account_id, longer)
         ]
         connection = {"conn_id": "CON-1", "name": "Bank", "org_id": "bank.com", "org_url": "https://bank.com"}
-        result = parse_account_set({"connections": [connection], "accounts": accounts})
+        connections = [connection] if self.is_described and not self.is_v1 else []
+        result = parse_account_set({"connections": connections, "accounts": accounts})
         return replace(result, issues=[*result.issues, *self.issues])
 
     def _listed(self, account_id: str, start: datetime) -> list[dict]:
@@ -236,4 +241,44 @@ async def test_history_missed_by_a_malformed_first_sync_of_a_reconnected_link_is
 
     bank.is_malformed = lambda account_id, longer: False
     await sync_days(1)
+    assert _missing(engine, bank) == _missing(engine, bank, "A2") == []
+
+
+@pytest.mark.parametrize(("malformed_days", "readable_days"), [(0, 0), (0, 1), (70, 10)])
+@pytest.mark.parametrize("added_by", ["sync", "reconnect"])
+async def test_an_account_added_later_with_a_malformed_list_waits_for_its_moved_connection(
+    sync_service, engine, bank, user_id, sync_days, added_by, malformed_days, readable_days
+):
+    """A server that moves to v2 may not describe the connection at first. Stored again, all would count twice."""
+    bank.is_v1 = True
+    await sync_service.connect(user_id, "fake", "first")
+    await sync_days(80)  # Longer than an account is held back.
+    bank.accounts = ["A1", "A2"]
+    bank.is_malformed = lambda account_id, longer: account_id == "A2"
+    if added_by == "sync":
+        await sync_days(0.25)
+    else:
+        bank.revoked = {"first"}
+        bank.now += timedelta(hours=6)
+        await sync_service.connect(user_id, "fake", "second")
+    await sync_days(malformed_days)
+    # From now on, recent transactions are stored, but its history is still missing.
+    bank.is_malformed = lambda account_id, longer: account_id == "A2" and longer
+    await sync_days(readable_days)
+
+    def stored() -> tuple[set[str], int]:
+        """The connection ids of the accounts, and the most copies of any transaction."""
+        with Session(engine) as session:
+            connection_ids = set(session.scalars(select(Connection.external_id).join(Account)))
+            copies = Counter(session.scalars(select(Transaction.external_id)))
+        return connection_ids, max(copies.values())
+
+    bank.is_v1 = bank.is_described = False
+    await sync_days(3)
+    assert stored() == ({"bank.com"}, 1)
+
+    bank.is_described = True
+    bank.is_malformed = lambda account_id, longer: False
+    await sync_days(2)
+    assert stored() == ({"CON-1"}, 1)
     assert _missing(engine, bank) == _missing(engine, bank, "A2") == []

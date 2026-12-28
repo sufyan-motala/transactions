@@ -378,6 +378,7 @@ class SyncService:
                     # The new link didn't get its history either, so it is missing since the old one's last sync.
                     synced = old.last_synced_at if key in old_accounts else None
                     account.behind_since = synced or new_accounts[key].behind_since
+                    account.last_updated_at = None if synced else new_accounts[key].last_updated_at
 
             old.encrypted_credentials = new.encrypted_credentials
             old.last_sync_attempt_at = new.last_sync_attempt_at
@@ -961,7 +962,7 @@ def _record_behind(
     now: datetime,
     known: set[int],
 ) -> None:
-    """Update ``behind_since`` of the link's accounts after storing ``result``, before ``last_synced_at`` moves.
+    """Update how current the link's accounts are after storing ``result``, before ``last_synced_at`` moves.
 
     ``known`` has the row ids of the accounts stored before.
     """
@@ -978,14 +979,16 @@ def _record_behind(
     for key, row in _accounts_by_key(session, link.id).items():
         if key in updated and key not in readable:
             if row.behind_since is not None:
+                row.last_updated_at = now
                 row.unreadable_since = since = row.unreadable_since or now
                 if now - since >= UNREADABLE_HISTORY_PERIOD:
                     row.behind_since = None  # But not the other, or another account's tries would start these over.
         elif key in updated:
-            row.behind_since = row.unreadable_since = None
+            row.behind_since = row.unreadable_since = row.last_updated_at = None
         elif row.id not in known and key in fetched - readable_now:
             # New, so there is no last sync to count from: all that a first sync fetches is missing.
             row.behind_since = now - INITIAL_HISTORY + OVERLAP
+            row.last_updated_at = now
         elif row.behind_since is None:
             row.behind_since = link.last_synced_at or now
 
@@ -1026,8 +1029,9 @@ def _hold_back_undescribed(session: Session, link: Link, result: FetchResult, no
     }
 
     def may_be(account: core.Account, row: Account) -> bool:
-        # An account whose first history could not be read is behind since before the link existed.
-        since = max(row.behind_since or synced, link.created_at)
+        # One that still misses older history may be behind since long before its last update, or before it was stored.
+        since = row.behind_since or synced
+        since = max(since, row.last_updated_at or since)
         # A broken bank may be returned without a problem being named, but then its balance is out of date until it
         # works again. One that is still as old may be of an unused account, and a date of 0 says nothing.
         if account.balance_date > row.balance_date > EPOCH:

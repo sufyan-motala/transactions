@@ -105,6 +105,9 @@ class Account(Base):
     unreadable_since: Mapped[datetime | None]
     """When fetching the history it missed first returned none that could be read, though recent transactions could be.
     ``None`` once a sync updates it."""
+    last_updated_at: Mapped[datetime | None]
+    """If ``behind_since`` is earlier than that: the last sync that got its recent transactions, though not what it
+    missed before, or else the one that first stored it."""
 
 
 class Transaction(Base):
