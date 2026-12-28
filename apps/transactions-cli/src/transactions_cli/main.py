@@ -72,8 +72,8 @@ def accounts(json_out: JsonOption = False):
     table = Table(title="Accounts")
     table.add_column("Institution", style="blue")
     table.add_column("Account")
-    table.add_column("Balance", justify="right", style="green")
-    table.add_column("Available", justify="right")
+    table.add_column("Balance", justify="right", style="green", overflow="fold")
+    table.add_column("Available", justify="right", overflow="fold")
 
     for account in result.accounts:
         table.add_row(
@@ -109,7 +109,7 @@ def view(
     table.add_column("Date", style="dim")
     table.add_column("Description")
     table.add_column("Account", style="dim")
-    table.add_column("Amount", justify="right")
+    table.add_column("Amount", justify="right", overflow="fold")
 
     for transaction in transactions:
         account = accounts_by_id.get((transaction.connection_id, transaction.account_id))

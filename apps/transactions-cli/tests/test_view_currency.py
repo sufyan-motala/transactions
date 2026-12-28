@@ -63,3 +63,23 @@ def test_view_table_shows_a_custom_currency_literally(runner, fake_provider, mon
 
     assert result.exit_code == 0, result.output
     assert f"-33.29 {currency}" in result.stdout
+
+
+def test_view_table_never_truncates_a_long_currency(runner, fake_provider, monkeypatch):
+    """Custom SimpleFIN currencies are URLs; cutting them off makes two of them look alike."""
+    assert runner.invoke(app, ["setup", "fake", "--token", "tok"]).exit_code == 0
+    fetch = fake_provider.fetch
+    currency = "https://www.example.com/flower-bucks"
+
+    async def fetch_custom(self, start, end=None):
+        result = await fetch(self, start, end)
+        return replace(result, accounts=[replace(account, currency=currency) for account in result.accounts])
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch_custom)
+    result = runner.invoke(app, ["view"])
+
+    assert result.exit_code == 0, result.output
+    assert "\u2026" not in result.stdout
+    # The amount is the last column: rejoin its wrapped lines.
+    cells = [line.split("\u2502")[-2].strip() for line in result.stdout.splitlines() if line.startswith("\u2502")]
+    assert currency in "".join(cells)
