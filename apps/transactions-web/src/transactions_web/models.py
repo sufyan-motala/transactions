@@ -100,7 +100,11 @@ class Account(Base):
     its first history again, like a new account, as it may have missed transactions since."""
     behind_since: Mapped[datetime | None]
     """The last sync before those that didn't return this account, or reported a problem that may have kept
-    transactions from it. ``None`` if the link's last sync updated it."""
+    transactions from it. ``None`` if the link's last sync updated it. If its first history could not be read, early
+    enough for all of that to count as missed."""
+    unreadable_since: Mapped[datetime | None]
+    """When fetching the history it missed first returned none that could be read, though recent transactions could be.
+    ``None`` once a sync updates it."""
 
 
 class Transaction(Base):

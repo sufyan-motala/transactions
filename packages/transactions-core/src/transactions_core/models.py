@@ -17,6 +17,9 @@ PARTIAL_FETCH_CODE = "client.incomplete_history"
 INVALID_DATA_CODE = "client.invalid_data"
 """Issue code for a record, or a list of them, skipped because it was malformed."""
 
+INVALID_HISTORY_CODE = "client.invalid_history"
+"""Issue code for an account whose whole transaction list could not be read, so everything in it is missing."""
+
 
 @dataclass(frozen=True)
 class Connection:

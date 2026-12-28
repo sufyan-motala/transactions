@@ -6,12 +6,22 @@ from .errors import (
     ProviderUnavailableError,
     UnknownProviderError,
 )
-from .models import INVALID_DATA_CODE, PARTIAL_FETCH_CODE, Account, Connection, FetchIssue, FetchResult, Transaction
+from .models import (
+    INVALID_DATA_CODE,
+    INVALID_HISTORY_CODE,
+    PARTIAL_FETCH_CODE,
+    Account,
+    Connection,
+    FetchIssue,
+    FetchResult,
+    Transaction,
+)
 from .money import format_amount
 from .providers import PROVIDERS, Credentials, DemoProvider, Provider, SimpleFinProvider, get_provider_class
 
 __all__ = [
     "INVALID_DATA_CODE",
+    "INVALID_HISTORY_CODE",
     "PARTIAL_FETCH_CODE",
     "PROVIDERS",
     "Account",

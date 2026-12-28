@@ -135,7 +135,9 @@ such as having to sign in again, the next one makes a second request for 90 days
 so transactions from the last 90 days that were missed during the problem are
 recovered. That is repeated at most once a day until it succeeds with no such
 problem left, so they can take up to about a day to appear after the bank is
-fixed. If only that request fails, the rest is still stored. Malformed records don't count as such a problem. Pending transactions
+fixed. If only that request fails, the rest is still stored. Malformed records don't count as such a problem. An
+account whose whole transaction list is malformed gets the last 90 days again once the list is readable. If the list is
+malformed or missing in that longer request only, it is tried again once a day for two weeks, then given up. Pending transactions
 that the provider stops returning are removed, unless the provider reported a
 problem that may cover them. A malformed transaction (or transaction list) only
 holds back pending transactions of its own account, not the whole bank
