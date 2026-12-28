@@ -9,12 +9,16 @@ import copy
 import pytest
 
 from transactions_core import FetchIssue
-from transactions_core.providers.simplefin.parsing import INVALID_DATA_CODE, parse_account_set
+from transactions_core.providers.simplefin.parsing import INVALID_DATA_CODE, INVALID_HISTORY_CODE, parse_account_set
 
 
 def _invalid(result) -> list[tuple[str | None, str | None]]:
     """The (connection_id, account_id) of every invalid-data issue, in order."""
-    return [(issue.connection_id, issue.account_id) for issue in result.issues if issue.code == INVALID_DATA_CODE]
+    return [
+        (issue.connection_id, issue.account_id)
+        for issue in result.issues
+        if issue.code in (INVALID_DATA_CODE, INVALID_HISTORY_CODE)
+    ]
 
 
 def _second_account(v2_account_set, **overrides) -> dict:

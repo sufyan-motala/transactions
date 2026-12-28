@@ -46,7 +46,7 @@
         <div class="text-xs text-gray-400 font-medium truncate" title="{{ row.account.name }} · {{ row.connection.name }}">{{ row.account.name }} · {{ row.connection.name }}</div>
       </div>
     </div>
-    <time datetime="{{ txn.occurred_at | iso_day }}" class="text-xs font-medium text-gray-400 self-start mt-1.5 uppercase tracking-wide shrink-0 pl-2 sm:pl-4 text-right">
+    <time datetime="{{ txn.occurred_at | iso_day }}" class="text-xs font-medium text-gray-400 self-start mt-1.5 uppercase tracking-wide shrink-0 sm:pl-4 text-right">
       {{ txn.occurred_at | day }}
     </time>
   </li>

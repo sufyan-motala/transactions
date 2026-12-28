@@ -569,6 +569,10 @@ def test_amounts_stay_on_one_line_on_a_small_phone(
     for shown in (summary, heading, row):
         assert shown.evaluate(AMOUNT_LAYOUT) == {"number": number, "lines": 1, "overlaps": False}
 
+    # Today's date may be narrow, so also try one of the widest.
+    page.locator("[data-month-row] time").first.evaluate("(element) => { element.textContent = 'Mon, Mar 30' }")
+    assert row.evaluate(AMOUNT_LAYOUT) == {"number": number, "lines": 1, "overlaps": False}
+
     page.goto(f"{live_server.url}/settings")
     balance = page.locator(".link-card .font-mono", has_text=number)
     assert balance.evaluate(AMOUNT_LAYOUT) == {"number": f"-{number}", "lines": 1, "overlaps": False}

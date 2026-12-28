@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from transactions_core import (
     INVALID_DATA_CODE,
+    INVALID_HISTORY_CODE,
     PARTIAL_FETCH_CODE,
     AuthenticationError,
     FetchResult,
@@ -50,6 +51,9 @@ MAX_CATCH_UP = INITIAL_HISTORY * 3
 MISSED_HISTORY_PERIOD = timedelta(days=1)
 """How often to look for history missed while a bank had a problem. Each time costs an extra provider request, a bank
 can stay broken for weeks, and providers limit requests per day."""
+UNREADABLE_HISTORY_PERIOD = timedelta(days=14)
+"""How long to keep looking for an account's missed history while the provider returns it malformed. It may never be
+fixed, and each time costs a request."""
 BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 """How often the background task looks for links that are due a sync."""
 LOOKUP_BATCH = 500
@@ -370,6 +374,11 @@ class SyncService:
             new_accounts = _accounts_by_key(session, link_id)
             for key, account in _accounts_by_key(session, old_id).items():
                 account.uncovered = key not in new_accounts or new_accounts[key].uncovered
+                if key in new_accounts and new_accounts[key].behind_since and not account.behind_since:
+                    # The new link didn't get its history either, so it is missing since the old one's last sync.
+                    synced = old.last_synced_at if key in old_accounts else None
+                    account.behind_since = synced or new_accounts[key].behind_since
+                    account.last_updated_at = None if synced else new_accounts[key].last_updated_at
 
             old.encrypted_credentials = new.encrypted_credentials
             old.last_sync_attempt_at = new.last_sync_attempt_at
@@ -439,8 +448,9 @@ class SyncService:
             if result is not None and (link := _attempted_link(session, link_id, attempt)):
                 try:
                     result = _hold_back_undescribed(session, link, result, attempt.now)
+                    known = {row.id for row in _accounts_by_key(session, link_id).values()}
                     store_result(session, link, result, attempt.now)
-                    _record_behind(session, link, result, history_issues, attempt.now)
+                    _record_behind(session, link, result, history_issues, attempt.now, known)
                     # An older window that failed is only refetched if the next sync starts before it, so
                     # leave the watermark where it was until a sync gets the full history. Once the start is
                     # clamped, anything older is out of reach anyway, so advance rather than retry forever.
@@ -602,7 +612,18 @@ async def _with_missed_history(
         accounts=[*result.accounts, *longer.accounts],
         transactions=[*result.transactions, *longer.transactions],
     )
-    return merged, longer.issues
+    returned = {(account.connection_id, account.id) for account in longer.accounts}
+    left_out = [
+        core.FetchIssue(
+            code=INVALID_HISTORY_CODE,
+            message=f"Transactions missed earlier were not returned: {account.name}.",
+            connection_id=account.connection_id,
+            account_id=account.id,
+        )
+        for account in result.accounts
+        if (account.connection_id, account.id) not in returned
+    ]
+    return merged, [*longer.issues, *left_out]
 
 
 async def _fetch_initial_history(provider: Provider, now: datetime, deadline: float) -> FetchResult | str:
@@ -628,8 +649,9 @@ def _misses_history(issues: Sequence[core.FetchIssue], missed_before: bool) -> b
     if missed_before and any(issue.code in unfetched for issue in issues):
         return True
     # Otherwise only problems of a bank or account count, not general notices. A malformed record would come back
-    # with every longer fetch, and a delayed or held account gets its history when it is added.
-    ignored = (INVALID_DATA_CODE, NEW_ACCOUNT_DELAYED_CODE, ACCOUNT_HELD_CODE)
+    # with every longer fetch, a malformed list is tracked per account by ``behind_since``, and a delayed or held
+    # account gets its history when it is added.
+    ignored = (INVALID_DATA_CODE, INVALID_HISTORY_CODE, NEW_ACCOUNT_DELAYED_CODE, ACCOUNT_HELD_CODE)
     return any((issue.connection_id or issue.account_id) and issue.code not in ignored for issue in issues)
 
 
@@ -933,19 +955,46 @@ def _gone_stand_ins(session: Session, link_id: int, result: FetchResult) -> dict
 
 
 def _record_behind(
-    session: Session, link: Link, result: FetchResult, history_issues: list[core.FetchIssue], now: datetime
+    session: Session,
+    link: Link,
+    result: FetchResult,
+    history_issues: list[core.FetchIssue],
+    now: datetime,
+    known: set[int],
 ) -> None:
-    """Update ``behind_since`` of the link's accounts after storing ``result``, before ``last_synced_at`` moves."""
+    """Update how current the link's accounts are after storing ``result``, before ``last_synced_at`` moves.
+
+    ``known`` has the row ids of the accounts stored before.
+    """
     # A malformed record that only the longer fetch has would come back with every one, so don't ask again for it.
-    issues = [*result.issues, *(issue for issue in history_issues if issue.code != INVALID_DATA_CODE)]
+    malformed = (INVALID_DATA_CODE, INVALID_HISTORY_CODE)
+    issues = [*result.issues, *(issue for issue in history_issues if issue.code not in malformed)]
     # Older history that some account missed was not fetched. Which account isn't known, so it may be any.
     unfetched = any(issue.code in (PARTIAL_FETCH_CODE, NEW_ACCOUNT_DELAYED_CODE) for issue in issues)
     updated = set() if unfetched else _without_problems(result.accounts, issues)
+    # A whole list may be readable next time, but only an account that missed something needs it.
+    readable = _without_problems(result.accounts, _unreadable(history_issues))
+    readable_now = _without_problems(result.accounts, _unreadable(result.issues))
+    fetched = {(account.connection_id, account.id) for account in result.accounts}
     for key, row in _accounts_by_key(session, link.id).items():
-        if key in updated:
-            row.behind_since = None
+        if key in updated and key not in readable:
+            if row.behind_since is not None:
+                row.last_updated_at = now
+                row.unreadable_since = since = row.unreadable_since or now
+                if now - since >= UNREADABLE_HISTORY_PERIOD:
+                    row.behind_since = None  # But not the other, or another account's tries would start these over.
+        elif key in updated:
+            row.behind_since = row.unreadable_since = row.last_updated_at = None
+        elif row.id not in known and key in fetched - readable_now:
+            # New, so there is no last sync to count from: all that a first sync fetches is missing.
+            row.behind_since = now - INITIAL_HISTORY + OVERLAP
+            row.last_updated_at = now
         elif row.behind_since is None:
             row.behind_since = link.last_synced_at or now
+
+
+def _unreadable(issues: Sequence[core.FetchIssue]) -> list[core.FetchIssue]:
+    return [issue for issue in issues if issue.code == INVALID_HISTORY_CODE]
 
 
 def _without_problems(accounts: Sequence[core.Account], issues: Sequence[core.FetchIssue]) -> set[tuple[str, str]]:
@@ -980,7 +1029,9 @@ def _hold_back_undescribed(session: Session, link: Link, result: FetchResult, no
     }
 
     def may_be(account: core.Account, row: Account) -> bool:
+        # One that still misses older history may be behind since long before its last update, or before it was stored.
         since = row.behind_since or synced
+        since = max(since, row.last_updated_at or since)
         # A broken bank may be returned without a problem being named, but then its balance is out of date until it
         # works again. One that is still as old may be of an unused account, and a date of 0 says nothing.
         if account.balance_date > row.balance_date > EPOCH:

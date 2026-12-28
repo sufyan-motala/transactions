@@ -4,7 +4,7 @@ from decimal import Decimal
 import pytest
 
 from transactions_core import Connection, FetchIssue, ProviderUnavailableError
-from transactions_core.providers.simplefin.parsing import INVALID_DATA_CODE, parse_account_set
+from transactions_core.providers.simplefin.parsing import INVALID_DATA_CODE, INVALID_HISTORY_CODE, parse_account_set
 
 
 def test_parses_v2_connections_and_issues(v2_account_set):
@@ -114,7 +114,7 @@ def test_non_list_transactions_keep_the_account_and_report_an_issue(v2_account_s
     assert result.transactions == []
     # Naming the account makes the sync keep its unseen pending transactions, and only its.
     assert (result.issues[-1].code, result.issues[-1].connection_id, result.issues[-1].account_id) == (
-        INVALID_DATA_CODE,
+        INVALID_HISTORY_CODE,
         "CON-1",
         "ACT-1",
     )

@@ -10,7 +10,7 @@ from decimal import Decimal
 from typing import Any
 
 from ...errors import ProviderUnavailableError
-from ...models import INVALID_DATA_CODE, Account, Connection, FetchIssue, FetchResult, Transaction
+from ...models import INVALID_DATA_CODE, INVALID_HISTORY_CODE, Account, Connection, FetchIssue, FetchResult, Transaction
 
 _MALFORMED = (KeyError, TypeError, ValueError, ArithmeticError, OSError, RecursionError)
 """What parsing a record that violates the protocol can raise."""
@@ -83,7 +83,9 @@ def parse_account_set(payload: Any) -> FetchResult:
         what = f"the transactions in {name}"
         # Shared by every bad transaction: there can be hundreds of thousands.
         bad_transaction = _invalid_data_issue(f"a transaction in {name}", connection_id, account_id)
-        for raw_transaction in _records(raw_account, "transactions", what, issues, connection_id, account_id):
+        for raw_transaction in _records(
+            raw_account, "transactions", what, issues, connection_id, account_id, INVALID_HISTORY_CODE
+        ):
             try:
                 transactions.append(_parse_transaction(raw_transaction, account))
             except _MALFORMED:
@@ -104,6 +106,7 @@ def _records(
     issues: list[FetchIssue],
     connection_id: str | None = None,
     account_id: str | None = None,
+    code: str = INVALID_DATA_CODE,
 ) -> list[Any]:
     """The list under ``key``: empty if absent, an issue if it isn't a list.
 
@@ -115,7 +118,7 @@ def _records(
     value = parent[key]
     if isinstance(value, list):
         return value
-    issues.append(_invalid_data_issue(what, connection_id=connection_id, account_id=account_id))
+    issues.append(_invalid_data_issue(what, connection_id=connection_id, account_id=account_id, code=code))
     return []
 
 
@@ -314,9 +317,11 @@ def _record_id(raw: Any, key: str = "id") -> str | None:
         return None
 
 
-def _invalid_data_issue(record: str, connection_id: str | None = None, account_id: str | None = None) -> FetchIssue:
+def _invalid_data_issue(
+    record: str, connection_id: str | None = None, account_id: str | None = None, code: str = INVALID_DATA_CODE
+) -> FetchIssue:
     return FetchIssue(
-        code=INVALID_DATA_CODE,
+        code=code,
         message=f"Skipped {record} that SimpleFIN returned in an unexpected format.",
         connection_id=connection_id,
         account_id=account_id,
