@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import Engine, delete, func, insert, or_, select, tuple_, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from transactions_core import (
     INVALID_DATA_CODE,
@@ -1161,6 +1161,12 @@ def _host(url: str | None) -> str | None:
 
 
 def _follow_moved_accounts(session: Session, link: Link, result: FetchResult) -> None:
+    """Make sure that ``link`` has each account that moved to another connection id once, under the new id."""
+    _move_accounts(session, link, result)
+    _join_moved_copies(session, link, result)
+
+
+def _move_accounts(session: Session, link: Link, result: FetchResult) -> None:
     """Give stored accounts the connection that ``result`` has them under, where that changed.
 
     Stored as new accounts, all their transactions would show and count twice. Usually none moved, and nothing is
@@ -1197,6 +1203,166 @@ def _follow_moved_accounts(session: Session, link: Link, result: FetchResult) ->
     for external_id in {old.external_id for old, _, _ in moves} - left:
         session.delete(connections[external_id])
     session.flush()
+
+
+def _join_moved_copies(session: Session, link: Link, result: FetchResult) -> None:
+    """Join accounts that were stored again under a new connection id before ``result`` described that connection.
+
+    It happens when a new link is merged into a revoked one before the provider describes a bank that moved. Until the
+    description, nothing shows that both copies are at the same bank.
+    Usually there are none, and nothing is written.
+    """
+    copies = _moved_copies(session, link.id, result)
+    if not copies:
+        return
+
+    _lock_link(session, link)
+    connections = _connections_by_key(session, link.id)
+    accounts = _accounts_by_key(session, link.id)
+    for old, row, new_id in copies:
+        connection, copy = connections[new_id], accounts[new_id, row.external_id]
+        # One may be hidden as a duplicate of the other, so what either showed must stay shown.
+        if not (old.hidden or row.hidden) and (connection.hidden or copy.hidden):
+            if connection.hidden:
+                connection.hidden = False
+                for (connection_id, _), other in accounts.items():
+                    if connection_id == new_id:
+                        other.hidden = True
+            copy.hidden = False
+        if row.balance_date > copy.balance_date:  # The server used the old id again for a while.
+            copy.balance, copy.available_balance = row.balance, row.available_balance
+            copy.balance_date = row.balance_date
+        _join_transactions(session, row.id, copy.id)
+        session.delete(row)
+    session.flush()
+    left = {connection_id for connection_id, _ in _accounts_by_key(session, link.id)}
+    for external_id in {old.external_id for old, _, _ in copies} - left:
+        session.delete(connections[external_id])
+    session.flush()
+
+
+def _moved_copies(session: Session, link_id: int, result: FetchResult) -> list[tuple[Connection, Account, str]]:
+    """Stored accounts also stored under their connection's new id: (the old connection, the account, the new id).
+
+    Only if ``result`` is the first to describe the new connection: two accounts stored while both connections were
+    described are different ones. Their transactions must show that they are the same, even if the names match, since
+    joining two different accounts can't be undone.
+    """
+    gone = _gone_stand_ins(session, link_id, result)
+    if not gone:
+        return []
+    described = {row.id: row for row in result.connections}
+    undescribed = {
+        key
+        for key, row in _connections_by_key(session, link_id).items()
+        if key in described and row.name == key and row.institution_id is None and row.institution_url is None
+    }
+    if not undescribed:
+        return []
+
+    @cache  # Many accounts can share a pair of connections.
+    def same_institution(old_id: str, new_id: str) -> bool:
+        return _same_institution(gone[old_id], described[new_id])
+
+    stored = _accounts_by_key(session, link_id)
+    by_identity: dict[tuple[str, str], list[str]] = {}
+    for (connection_id, account_id), row in stored.items():
+        if connection_id in undescribed:
+            by_identity.setdefault((account_id, row.currency), []).append(connection_id)
+    candidates = [
+        (old, row, new_id)
+        for identity, rows in _by_identity(stored, gone).items()
+        if max(len(rows), len(new_ids := by_identity.get(identity, []))) <= MAX_SAME_IDENTITY
+        for (old, row), new_id in product(rows, new_ids)
+        if same_institution(old.external_id, new_id)
+    ]
+    if not candidates:
+        return []
+    # What this sync fetched last, as it is newer and may be what shows that they are the same.
+    keys = {stored[new_id, row.external_id].id: (new_id, row.external_id) for _, row, new_id in candidates}
+    transactions = [*_posted_transactions(session, keys), *result.transactions]
+    copies = _with_shared_transactions(session, candidates, replace(result, transactions=transactions))
+    old_uses = Counter(row.id for _, row, _ in copies)
+    new_uses = Counter((new_id, row.external_id) for _, row, new_id in copies)
+    return [
+        (old, row, new_id)
+        for old, row, new_id in copies
+        if old_uses[row.id] == 1 and new_uses[new_id, row.external_id] == 1
+    ]
+
+
+def _posted_transactions(session: Session, keys: Mapping[int, tuple[str, str]]) -> list[core.Transaction]:
+    """The posted transactions of the accounts with these row ids, given with their external ids, to compare them.
+
+    Only the columns that are compared are loaded, since there can be many.
+    """
+    columns = (Transaction.external_id, Transaction.amount, Transaction.posted_at)
+    return [
+        core.Transaction(
+            id=external_id,
+            connection_id=connection_id,
+            account_id=account_id,
+            amount=amount,
+            description="",
+            posted_at=posted_at,
+        )
+        for row_id, (connection_id, account_id) in keys.items()
+        for external_id, amount, posted_at in session.execute(
+            select(*columns).where(Transaction.account_id == row_id, Transaction.pending.is_(False))
+        )
+    ]
+
+
+def _join_transactions(session: Session, old_id: int, new_id: int) -> None:
+    """Give the account ``new_id`` the transactions that only ``old_id`` has.
+
+    Those that both have keep the newer copy, but when they were first seen comes from the older one. One that is
+    posted only in the old copy keeps that one: a pending one could be deleted as vanished.
+    """
+    _keep_first_seen(session, new_id, old_id)  # Before the newer copy of some is deleted.
+    old, new = aliased(Transaction), aliased(Transaction)
+    posted_in_old = select(old.external_id).where(old.account_id == old_id, old.pending.is_(False))
+    session.execute(
+        delete(Transaction)
+        .where(
+            Transaction.account_id == new_id,
+            Transaction.pending.is_(True),
+            Transaction.external_id.in_(posted_in_old),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    _keep_first_seen(session, old_id, new_id)
+    in_new = select(new.external_id).where(new.account_id == new_id)
+    session.execute(
+        update(Transaction)
+        .where(Transaction.account_id == old_id, Transaction.external_id.not_in(in_new))
+        .values(account_id=new_id)
+        .execution_options(synchronize_session=False)
+    )
+
+
+def _keep_first_seen(session: Session, source_id: int, target_id: int) -> None:
+    """Date the transactions of the account ``target_id`` that ``source_id`` has too by whichever was seen first."""
+    source, target = aliased(Transaction), aliased(Transaction)
+    seen_earlier = session.execute(
+        select(target.id, target.posted_at, target.transacted_at, target.occurred_at, source.first_seen_at)
+        .join(source, source.external_id == target.external_id)
+        .where(
+            source.account_id == source_id,
+            target.account_id == target_id,
+            source.first_seen_at < target.first_seen_at,
+        )
+    ).all()
+    values = [
+        {
+            "id": row_id,
+            "first_seen_at": first_seen_at,
+            "occurred_at": first_seen_at if posted_at is None and transacted_at is None else occurred_at,
+        }
+        for row_id, posted_at, transacted_at, occurred_at, first_seen_at in seen_earlier
+    ]
+    for start in range(0, len(values), WRITE_BATCH):
+        session.execute(update(Transaction), values[start : start + WRITE_BATCH])
 
 
 def _upsert_connections(session: Session, link: Link, fetched: list[core.Connection]) -> dict[str, Connection]:

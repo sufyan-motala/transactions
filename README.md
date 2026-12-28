@@ -163,8 +163,12 @@ common with one whose credentials no longer work, it continues that one, keeping
 history and which of its banks and accounts are hidden, instead of showing everything
 twice. This also works if the server moved from SimpleFIN v1 to v2 meanwhile, unless an
 account's name changed too and it has too few matching recent transactions to show that
-it is the same one. It is checked at each sync during the first day; if it only succeeds
-at a later one, an account that either connection was showing by then stays shown.
+it is the same one. If the provider doesn't describe a moved bank yet when the connections
+are joined, its accounts show twice until it does. The first sync that describes the bank
+then joins the two copies of each account if their transactions clearly match; otherwise
+they stay separate.
+The check for a revoked connection is made at each sync during the first day; if it only
+succeeds at a later one, an account that either connection was showing by then stays shown.
 Accounts that the new token doesn't cover keep their history but stop updating; if it
 covers one later, that account's last 90 days are fetched again. A connection that still
 works is never replaced, so connecting the same accounts twice does show them twice. If
