@@ -93,13 +93,17 @@ def view(
     """List recent transactions, newest first."""
     result = _fetch(days=days)
     transactions = sorted(result.transactions, key=_newest_first)
+    accounts_by_id = {(account.connection_id, account.id): account for account in result.accounts}
 
     if json_out:
-        _print_json({"transactions": transactions, "issues": result.issues})
+        rows = []
+        for transaction in transactions:
+            account = accounts_by_id.get((transaction.connection_id, transaction.account_id))
+            rows.append(vars(transaction) | {"currency": account.currency if account else None})
+        _print_json({"transactions": rows, "issues": result.issues})
         return
 
     _print_issues(result)
-    accounts_by_id = {(account.connection_id, account.id): account for account in result.accounts}
 
     table = Table(title=f"Transactions (last {days} days)")
     table.add_column("Date", style="dim")
@@ -109,7 +113,7 @@ def view(
 
     for transaction in transactions:
         account = accounts_by_id.get((transaction.connection_id, transaction.account_id))
-        amount = format_amount(transaction.amount, account.currency if account else "")
+        amount = _money(transaction.amount, account.currency) if account else format_amount(transaction.amount, "")
         color = "green" if transaction.amount > 0 else "red"
         # Providers report UTC; show the day it was where the user is (the system time zone).
         date = transaction.occurred_at.astimezone().strftime("%Y-%m-%d") if transaction.occurred_at else ""
