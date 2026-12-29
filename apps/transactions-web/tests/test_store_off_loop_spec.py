@@ -619,7 +619,7 @@ async def test_leaving_out_thousands_of_new_accounts_compares_no_accounts(fake_p
     fake_provider.result = RuntimeError("down")
     deadline = asyncio.get_running_loop().time() + 60
     kept = await sync_module._with_initial_history(
-        fake_provider({}, None), replace(base, accounts=accounts), new, NOW, deadline
+        fake_provider({}, None), replace(base, accounts=accounts), new, NOW, deadline, []
     )
 
     expected = [("CON-1", f"ACT-{n}") for n in range(3000)] + [("CON-2", "ACT-0")]

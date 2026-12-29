@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import tracemalloc
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1397,3 +1398,81 @@ async def test_a_look_back_that_could_not_be_stored_counts_towards_the_daily_lim
         await sync_service.sync_link(_link(engine).id)
 
     assert len(fake_provider.fetch_starts) == 4
+
+
+def _fail_longer_fetches(monkeypatch, fake_provider, short: FetchResult, message: str, *, raises: bool) -> None:
+    """Answers the usual window with ``short``, and a fetch of the initial history with ``message`` as its failure."""
+
+    async def fetch(self, start, end=None) -> FetchResult:
+        if start > sync_module.utcnow() - INITIAL_HISTORY:
+            return short
+        if raises:
+            raise ProviderUnavailableError(message)
+        return replace(short, issues=[FetchIssue(PARTIAL_FETCH_CODE, message)])
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+
+
+@pytest.mark.parametrize("raises", [False, True])
+async def test_a_huge_history_error_is_not_copied_whole_for_each_new_account(
+    sync_service, engine, user_id, fake_provider, make_result, monkeypatch, raises
+):
+    await sync_service.connect(user_id, "fake", "token")
+    short = make_result([])
+    new = [replace(short.accounts[0], id=f"NEW-{i}", name=f"New {i}") for i in range(200)]
+    short = replace(short, accounts=[*short.accounts, *new])
+    _fail_longer_fetches(monkeypatch, fake_provider, short, "x" * 1_000_000, raises=raises)
+
+    tracemalloc.start()
+    try:
+        await sync_service.sync_link(_link(engine).id)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 20_000_000
+    issues = _link(engine).sync_issues
+    assert len(issues) == 200
+    assert issues[0].startswith("New accounts are added once their history can be fetched: New 0. x")
+
+
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize("new_account", [True, False])
+@pytest.mark.parametrize(
+    ("password_length", "repeats"),
+    [
+        pytest.param(64, 60, id="repeated"),  # Masking shrinks 10,000 characters to a few hundred.
+        pytest.param(12_000, 1, id="long"),
+    ],
+)
+async def test_a_long_history_error_never_shows_part_of_a_credential(
+    sync_service,
+    engine,
+    user_id,
+    fake_provider,
+    frozen_now,
+    make_result,
+    monkeypatch,
+    password_length,
+    repeats,
+    new_account,
+    raises,
+):
+    user, password = "ab" * 32, "cd" * (password_length // 2)
+    url = f"https://{user}:{password}@bridge.example/simplefin/accounts"
+    if not new_account:
+        # A bank with a problem makes a later sync fetch what was missed.
+        fake_provider.result = make_result([], [FetchIssue("con.auth", "Log in again", connection_id="CON-1")])
+    await sync_service.connect(user_id, "fake", url)
+    frozen_now.value = NOW + timedelta(days=2)
+    short = _with_second_account(make_result([])) if new_account else make_result([])
+    _fail_longer_fetches(monkeypatch, fake_provider, short, url * repeats, raises=raises)
+
+    await sync_service.sync_link(_link(engine).id)
+
+    (issue,) = _link(engine).sync_issues
+    prefix = "New accounts are added once" if new_account else "Transactions missed earlier were not fetched: "
+    assert issue.startswith(prefix)
+    assert "***" in issue
+    assert "abab" not in issue and "cdcd" not in issue
+    assert len(issue) <= sync_module.MAX_ISSUE_LENGTH
