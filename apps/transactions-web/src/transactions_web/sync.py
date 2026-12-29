@@ -22,7 +22,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import Engine, delete, func, insert, or_, select, tuple_, update
+from sqlalchemy import Engine, and_, delete, func, insert, or_, select, tuple_, update
 from sqlalchemy.orm import Session, aliased
 
 from transactions_core import (
@@ -186,19 +186,20 @@ class SyncService:
 
         Only ``MAX_CONCURRENT_DUE_SYNCS`` at a time: the next one starts as soon as any finishes. A link can take up to
         ``FETCH_TIMEOUT``, so one user's slow links must not hold up everyone else's: links that failed last time go
-        last, users take turns, and none gets more than ``MAX_DUE_SYNCS_PER_USER`` at a time. Links not started within
+        last until they are overdue by another ``interval``, or a steady queue of others would keep them out for good.
+        Users take turns, and none gets more than ``MAX_DUE_SYNCS_PER_USER`` at a time. Links not started within
         ``BACKGROUND_CHECK_PERIOD`` are left for the next call, so that those that became due meanwhile get their turn.
         """
         interval = max(interval, self._cooldown)
         cutoff = utcnow() - interval
-        failed = Link.last_sync_error.is_not(None)
+        goes_last = and_(Link.last_sync_error.is_not(None), Link.last_sync_attempt_at >= cutoff - interval)
         longest_ago = (Link.last_sync_attempt_at.asc().nulls_first(), Link.id)
-        turn = func.row_number().over(partition_by=(Link.user_id, failed), order_by=longest_ago)
+        turn = func.row_number().over(partition_by=(Link.user_id, goes_last), order_by=longest_ago)
         with Session(self._engine) as session:
             rows = session.execute(
                 select(Link.id, Link.user_id)
                 .where(or_(Link.last_sync_attempt_at.is_(None), Link.last_sync_attempt_at < cutoff))
-                .order_by(failed, turn, *longest_ago)
+                .order_by(goes_last, turn, *longest_ago)
             )
             waiting = {link_id: user_id for link_id, user_id in rows}
         running = Counter[int]()  # Per user.

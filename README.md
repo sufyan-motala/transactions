@@ -126,7 +126,8 @@ background every `SYNC_INTERVAL_MINUTES` (due connections are looked for every
 when you press the refresh button, at most once per `SYNC_COOLDOWN_MINUTES`. A
 failed attempt counts towards the cooldown too. The background sync works on four
 connections at a time, to limit how much memory it uses, with at most three of
-the same user. Users take turns, and connections that failed last time go last.
+the same user. Users take turns, and connections that failed last time go
+last, unless they have been due for another whole interval.
 
 The first sync fetches 90 days of history. Later syncs re-fetch from two weeks
 before the last successful sync, so late-posting and amended transactions are

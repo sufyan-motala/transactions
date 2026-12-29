@@ -398,7 +398,7 @@ def _add_links(sync_service, engine, user_id, tokens, error=None):
                     provider="fake",
                     encrypted_credentials=sync_service._encryptor.encrypt(json.dumps({"token": token})),
                     created_at=NOW - timedelta(days=30),
-                    last_sync_attempt_at=NOW - timedelta(days=1),
+                    last_sync_attempt_at=NOW - timedelta(minutes=40),
                     last_sync_error=error,
                 )
             )
@@ -437,6 +437,32 @@ async def test_links_that_failed_last_time_are_synced_last(
         assert sum(token.startswith("hung") for token in hanging_fetches[:11]) == 1
     finally:
         syncing.cancel()
+
+
+async def test_a_failed_link_is_not_kept_waiting_by_a_steady_queue_of_others(
+    sync_service, engine, user_id, other_user_id, frozen_now, hanging_fetches, monkeypatch
+):
+    monkeypatch.setattr(sync_module, "BACKGROUND_CHECK_PERIOD", timedelta(seconds=0.2))
+    monkeypatch.setattr(sync_module, "FETCH_TIMEOUT", timedelta(seconds=0.3))  # So each pass only syncs four links.
+    with Session(engine) as session:
+        user = User(username="carol", password_hash="unused")
+        session.add(user)
+        session.commit()
+        _add_links(sync_service, engine, user.id, ["hung before"], "It failed once.")
+
+    async def sync_with_others_due(name):
+        for owner in (user_id, other_user_id):
+            _add_links(sync_service, engine, owner, [f"hung {name} {owner} {number}" for number in range(4)])
+        await sync_service.sync_due(timedelta(minutes=30))
+
+    await sync_with_others_due("first")
+    assert len(hanging_fetches) == 4
+    assert "hung before" not in hanging_fetches
+
+    frozen_now.value += timedelta(minutes=30)  # Now 70 minutes since it was attempted.
+    await sync_with_others_due("second")
+    assert len(hanging_fetches) == 8
+    assert "hung before" in hanging_fetches
 
 
 async def test_a_link_that_becomes_due_does_not_wait_for_every_hanging_one(
