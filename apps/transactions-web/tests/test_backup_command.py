@@ -122,6 +122,19 @@ def test_refuses_the_database_itself_as_destination(live_db, capsys):
     assert _usernames(path) == before
 
 
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm", "-journal"])
+def test_refuses_the_files_of_a_symlinked_database(live_db, tmp_path, capsys, monkeypatch, suffix):
+    path, _ = live_db
+    link = tmp_path / "link.db"
+    link.symlink_to(path)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{link}")
+    # SQLite keeps the side files beside the real database, under its name.
+    code, output = _run(capsys, "--force", f"{path}{suffix}")
+    assert code == 2
+    assert "is the database or one of its files" in output
+    assert _usernames(path) == ["alice"]
+
+
 def test_missing_database_fails_without_creating_one(tmp_path, capsys, monkeypatch):
     missing = tmp_path / "missing.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{missing}")
