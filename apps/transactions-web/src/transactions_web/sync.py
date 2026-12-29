@@ -93,9 +93,6 @@ REVOKED_CHECK_TIMEOUT = timedelta(seconds=30)
 TIMEOUT_ERROR = "The provider took too long to respond. It will be tried again at the next sync."
 MAX_ISSUE_LENGTH = 300
 """Provider-reported issues are untrusted; longer ones are cut short before being stored."""
-MAX_GAP_LENGTH = 10_000
-"""Characters kept of why older history is incomplete, before it is copied into each new account's issue. A server
-can send megabytes. Far more than is stored, so the cut can't leave part of a credential for ``redact`` to miss."""
 MAX_ERROR_LENGTH = 500
 """Provider error text is untrusted too; longer ones are cut short before being stored in ``last_sync_error``."""
 
@@ -247,13 +244,15 @@ class SyncService:
                     fetched = await provider.fetch(start, now)
                 if start > now - INITIAL_HISTORY:
                     if new := await _in_database_thread(lambda: self._new_accounts(link_id, fetched, now)):
-                        fetched = await _with_initial_history(provider, fetched, new, now, deadline)
+                        fetched = await _with_initial_history(provider, fetched, new, now, deadline, secrets)
                     elif attempt.history_incomplete or await _in_database_thread(
                         lambda: self._returned_behind(link_id, fetched, start)
                     ):
                         if attempt.history_due:
                             await _in_database_thread(lambda: self._record_history_retry(link_id, attempt))
-                            fetched, history_issues = await _with_missed_history(provider, fetched, now, deadline)
+                            fetched, history_issues = await _with_missed_history(
+                                provider, fetched, now, deadline, secrets
+                            )
                         else:
                             history_issues = [core.FetchIssue(PARTIAL_FETCH_CODE, MISSED_HISTORY_WAITING)]
                 # Only now: storing new accounts after a failure above would lose their older history for good.
@@ -599,14 +598,19 @@ async def run_background_sync(service: SyncService, interval: timedelta) -> None
 
 
 async def _with_initial_history(
-    provider: Provider, result: FetchResult, new: list[core.Account], now: datetime, deadline: float
+    provider: Provider,
+    result: FetchResult,
+    new: list[core.Account],
+    now: datetime,
+    deadline: float,
+    secrets: Sequence[str],
 ) -> FetchResult:
     """``result`` fetched again as far back as a first sync goes, for the sake of its ``new`` accounts.
 
     If that fails, ``result`` without those accounts: once stored they would no longer be new, and their
     history would never be fetched. The next sync tries again.
     """
-    longer = await _fetch_initial_history(provider, now, deadline)
+    longer = await _fetch_initial_history(provider, now, deadline, secrets)
     if isinstance(longer, FetchResult):
         return longer
     new_keys = {(account.connection_id, account.id) for account in new}
@@ -628,7 +632,7 @@ async def _with_initial_history(
 
 
 async def _with_missed_history(
-    provider: Provider, result: FetchResult, now: datetime, deadline: float
+    provider: Provider, result: FetchResult, now: datetime, deadline: float, secrets: Sequence[str]
 ) -> tuple[FetchResult, list[core.FetchIssue]]:
     """``result`` plus what a fetch as far back as a first sync goes adds to it, and the issues of that fetch.
 
@@ -638,7 +642,7 @@ async def _with_missed_history(
     back the removal of vanished pending transactions, which the usual window covers: one may be a general notice
     that the date range is long, which would come back every time until the bank is fixed.
     """
-    longer = await _fetch_initial_history(provider, now, deadline)
+    longer = await _fetch_initial_history(provider, now, deadline, secrets)
     if not isinstance(longer, FetchResult):
         return result, [core.FetchIssue(PARTIAL_FETCH_CODE, f"Transactions missed earlier were not fetched: {longer}")]
     # Storing takes the last copy of a repeated record, so the later fetch wins.
@@ -662,20 +666,26 @@ async def _with_missed_history(
     return merged, [*longer.issues, *left_out]
 
 
-async def _fetch_initial_history(provider: Provider, now: datetime, deadline: float) -> FetchResult | str:
-    """Everything as far back as a first sync goes, or why it could not be fetched in full. Never raises."""
+async def _fetch_initial_history(
+    provider: Provider, now: datetime, deadline: float, secrets: Sequence[str]
+) -> FetchResult | str:
+    """Everything as far back as a first sync goes, or why it could not be fetched in full. Never raises.
+
+    The reason is cut short, as it is copied into each new account's issue and a server can send megabytes. It is
+    redacted first: ``redact`` would miss a credential that was cut in two.
+    """
     try:
         async with asyncio.timeout_at(deadline):
             result = await provider.fetch(now - INITIAL_HISTORY, now)
     except TimeoutError:
         return TIMEOUT_ERROR
     except ProviderError as e:
-        return str(e)
+        return redact(str(e), secrets)[:MAX_ISSUE_LENGTH]
     except Exception:
         logger.exception("Unexpected error fetching older history")
         return UNEXPECTED_ERROR
     gap = next((issue.message for issue in result.issues if issue.code == PARTIAL_FETCH_CODE), None)
-    return result if gap is None else gap[:MAX_GAP_LENGTH]
+    return result if gap is None else redact(gap, secrets)[:MAX_ISSUE_LENGTH]
 
 
 def _misses_history(issues: Sequence[core.FetchIssue], missed_before: bool) -> bool:
