@@ -58,6 +58,8 @@ BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 """How often the background task looks for links that are due a sync."""
 MAX_CONCURRENT_DUE_SYNCS = 4
 """Links the background sync works on at once. Each can hold a large response in memory until it is stored."""
+MAX_DUE_SYNCS_PER_USER = MAX_CONCURRENT_DUE_SYNCS - 1
+"""How many of those may be one user's, so that slow links of one user always leave room for the others'."""
 LOOKUP_BATCH = 500
 """Transaction ids per lookup query, well under SQLite's limit on bound parameters."""
 WRITE_BATCH = 1000
@@ -182,15 +184,40 @@ class SyncService:
     async def sync_due(self, interval: timedelta) -> None:
         """Sync every link not attempted within ``interval``, or the cooldown if it is longer.
 
-        Only ``MAX_CONCURRENT_DUE_SYNCS`` at a time: the next one starts as soon as any finishes.
+        Only ``MAX_CONCURRENT_DUE_SYNCS`` at a time: the next one starts as soon as any finishes. A link can take up to
+        ``FETCH_TIMEOUT``, so one user's slow links must not hold up everyone else's: links that failed last time go
+        last, users take turns, and none gets more than ``MAX_DUE_SYNCS_PER_USER`` at a time. Links not started within
+        ``BACKGROUND_CHECK_PERIOD`` are left for the next call, so that those that became due meanwhile get their turn.
         """
         interval = max(interval, self._cooldown)
         cutoff = utcnow() - interval
+        failed = Link.last_sync_error.is_not(None)
+        longest_ago = (Link.last_sync_attempt_at.asc().nulls_first(), Link.id)
+        turn = func.row_number().over(partition_by=(Link.user_id, failed), order_by=longest_ago)
         with Session(self._engine) as session:
-            link_ids = session.scalars(
-                select(Link.id).where(or_(Link.last_sync_attempt_at.is_(None), Link.last_sync_attempt_at < cutoff))
-            ).all()
-        await self._sync_each(link_ids, min_age=interval, limit=MAX_CONCURRENT_DUE_SYNCS)
+            rows = session.execute(
+                select(Link.id, Link.user_id)
+                .where(or_(Link.last_sync_attempt_at.is_(None), Link.last_sync_attempt_at < cutoff))
+                .order_by(failed, turn, *longest_ago)
+            )
+            waiting = {link_id: user_id for link_id, user_id in rows}
+        running = Counter[int]()  # Per user.
+        loop = asyncio.get_running_loop()
+        last_start = loop.time() + BACKGROUND_CHECK_PERIOD.total_seconds()
+
+        async def sync_in_turn() -> None:
+            while loop.time() <= last_start:
+                link_id = next((id_ for id_, user in waiting.items() if running[user] < MAX_DUE_SYNCS_PER_USER), None)
+                if link_id is None:  # Any left are of users whose running syncs will be followed by them.
+                    return
+                user_id = waiting.pop(link_id)
+                running[user_id] += 1
+                try:
+                    await self._sync_each([link_id], min_age=interval)
+                finally:
+                    running[user_id] -= 1
+
+        await asyncio.gather(*(sync_in_turn() for _ in range(MAX_CONCURRENT_DUE_SYNCS)))
 
     async def sync_link(self, link_id: int, min_age: timedelta = timedelta(0)) -> bool:
         """Fetch and store a link's data, unless it was attempted less than ``min_age`` ago.
@@ -543,18 +570,14 @@ class SyncService:
             else:
                 self._locks[link_id] = (lock, users - 1)
 
-    async def _sync_each(self, link_ids: Sequence[int], min_age: timedelta, limit: int | None = None) -> bool:
+    async def _sync_each(self, link_ids: Sequence[int], min_age: timedelta) -> bool:
         """Sync links concurrently, so one failing (e.g. deleted mid-sync) does not stop the others.
 
-        At most ``limit`` at a time, if given. Returns whether any link was synced.
+        Returns whether any link was synced.
         """
-        slots = asyncio.Semaphore(limit or max(len(link_ids), 1))
-
-        async def sync(link_id: int) -> bool:
-            async with slots:
-                return await self.sync_link(link_id, min_age=min_age)
-
-        results = await asyncio.gather(*map(sync, link_ids), return_exceptions=True)
+        results = await asyncio.gather(
+            *(self.sync_link(link_id, min_age=min_age) for link_id in link_ids), return_exceptions=True
+        )
         for link_id, result in zip(link_ids, results, strict=True):
             if isinstance(result, BaseException):
                 logger.error("Could not save sync of link %s", link_id, exc_info=result)
