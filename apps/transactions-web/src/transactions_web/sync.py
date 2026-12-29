@@ -22,7 +22,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import Engine, delete, func, insert, or_, select, tuple_, update
+from sqlalchemy import Engine, and_, delete, func, insert, or_, select, tuple_, update
 from sqlalchemy.orm import Session, aliased
 
 from transactions_core import (
@@ -56,6 +56,10 @@ UNREADABLE_HISTORY_PERIOD = timedelta(days=14)
 fixed, and each time costs a request."""
 BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 """How often the background task looks for links that are due a sync."""
+MAX_CONCURRENT_DUE_SYNCS = 4
+"""Links the background sync works on at once. Each can hold a large response in memory until it is stored."""
+MAX_DUE_SYNCS_PER_USER = MAX_CONCURRENT_DUE_SYNCS - 1
+"""How many of those may be one user's, so that slow links of one user always leave room for the others'."""
 LOOKUP_BATCH = 500
 """Transaction ids per lookup query, well under SQLite's limit on bound parameters."""
 WRITE_BATCH = 1000
@@ -178,14 +182,43 @@ class SyncService:
         return await self._sync_each(link_ids, min_age=self._cooldown)
 
     async def sync_due(self, interval: timedelta) -> None:
-        """Sync every link not attempted within ``interval``, or the cooldown if it is longer."""
+        """Sync every link not attempted within ``interval``, or the cooldown if it is longer.
+
+        Only ``MAX_CONCURRENT_DUE_SYNCS`` at a time: the next one starts as soon as any finishes. A link can take up to
+        ``FETCH_TIMEOUT``, so one user's slow links must not hold up everyone else's: links that failed last time go
+        last until they are overdue by another ``interval``, or a steady queue of others would keep them out for good.
+        Users take turns, and none gets more than ``MAX_DUE_SYNCS_PER_USER`` at a time. Links not started within
+        ``BACKGROUND_CHECK_PERIOD`` are left for the next call, so that those that became due meanwhile get their turn.
+        """
         interval = max(interval, self._cooldown)
         cutoff = utcnow() - interval
+        goes_last = and_(Link.last_sync_error.is_not(None), Link.last_sync_attempt_at >= cutoff - interval)
+        longest_ago = (Link.last_sync_attempt_at.asc().nulls_first(), Link.id)
+        turn = func.row_number().over(partition_by=(Link.user_id, goes_last), order_by=longest_ago)
         with Session(self._engine) as session:
-            link_ids = session.scalars(
-                select(Link.id).where(or_(Link.last_sync_attempt_at.is_(None), Link.last_sync_attempt_at < cutoff))
-            ).all()
-        await self._sync_each(link_ids, min_age=interval)
+            rows = session.execute(
+                select(Link.id, Link.user_id)
+                .where(or_(Link.last_sync_attempt_at.is_(None), Link.last_sync_attempt_at < cutoff))
+                .order_by(goes_last, turn, *longest_ago)
+            )
+            waiting = {link_id: user_id for link_id, user_id in rows}
+        running = Counter[int]()  # Per user.
+        loop = asyncio.get_running_loop()
+        last_start = loop.time() + BACKGROUND_CHECK_PERIOD.total_seconds()
+
+        async def sync_in_turn() -> None:
+            while loop.time() <= last_start:
+                link_id = next((id_ for id_, user in waiting.items() if running[user] < MAX_DUE_SYNCS_PER_USER), None)
+                if link_id is None:  # Any left are of users whose running syncs will be followed by them.
+                    return
+                user_id = waiting.pop(link_id)
+                running[user_id] += 1
+                try:
+                    await self._sync_each([link_id], min_age=interval)
+                finally:
+                    running[user_id] -= 1
+
+        await asyncio.gather(*(sync_in_turn() for _ in range(MAX_CONCURRENT_DUE_SYNCS)))
 
     async def sync_link(self, link_id: int, min_age: timedelta = timedelta(0)) -> bool:
         """Fetch and store a link's data, unless it was attempted less than ``min_age`` ago.

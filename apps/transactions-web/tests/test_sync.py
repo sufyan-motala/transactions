@@ -19,7 +19,7 @@ from transactions_core import (
 )
 from transactions_core.security import Encryptor
 from transactions_web import sync as sync_module
-from transactions_web.models import Account, Connection, Link, Transaction
+from transactions_web.models import Account, Connection, Link, Transaction, User
 from transactions_web.sync import INITIAL_HISTORY, OVERLAP
 
 pytestmark = pytest.mark.anyio
@@ -314,6 +314,176 @@ async def test_sync_due_only_syncs_stale_links(sync_service, user_id, fake_provi
     frozen_now.value = NOW + timedelta(hours=7)
     await sync_service.sync_due(timedelta(hours=6))
     assert len(fake_provider.fetch_starts) == 2
+
+
+@pytest.fixture
+def other_user_id(engine, user_id) -> int:
+    with Session(engine) as session:
+        user = User(username="bob", password_hash="unused")
+        session.add(user)
+        session.commit()
+        return user.id
+
+
+async def test_sync_due_syncs_a_few_links_at_a_time(
+    sync_service, engine, user_id, other_user_id, fake_provider, monkeypatch
+):
+    with Session(engine) as session:
+        for number in range(10):
+            credentials = sync_service._encryptor.encrypt(json.dumps({"token": str(number)}))
+            created = NOW - timedelta(days=30)  # Not just connected, which would add reconnect checks.
+            owner = [user_id, other_user_id][number % 2]
+            session.add(Link(user_id=owner, provider="fake", encrypted_credentials=credentials, created_at=created))
+        session.commit()
+    fetches: list[asyncio.Event] = []  # One per fetch started, which lasts until it is set.
+
+    async def fetch(self, start, end=None):
+        release = asyncio.Event()
+        fetches.append(release)
+        await release.wait()
+        return fake_provider.result
+
+    async def started(count):
+        async with asyncio.timeout(5):
+            while len(fetches) < count:
+                await asyncio.sleep(0.001)
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    syncing = asyncio.create_task(sync_service.sync_due(timedelta(minutes=30)))
+    try:
+        await started(4)
+        await asyncio.sleep(0.2)  # Time for any more to start.
+        assert len(fetches) == 4
+
+        # The first stays slow, while the other slots work through the rest.
+        for number in range(1, 10):
+            await started(min(number + 3, 10))
+            assert len(fetches) == min(number + 3, 10)  # Never more than the slow one and three others.
+            fetches[number].set()
+        assert not syncing.done()
+        fetches[0].set()
+        async with asyncio.timeout(5):
+            await syncing
+    finally:
+        syncing.cancel()
+
+    with Session(engine) as session:
+        assert [link.last_synced_at for link in session.scalars(select(Link))] == [NOW] * 10
+
+
+@pytest.fixture
+def hanging_fetches(fake_provider, monkeypatch):
+    """Makes links whose token starts with "hung" hang until they time out. Lists the tokens fetched, in order."""
+    tokens: list[str] = []
+
+    async def fetch(self, start, end=None):
+        tokens.append(self._credentials["token"])
+        if tokens[-1].startswith("hung"):
+            await asyncio.Event().wait()
+        return fake_provider.result
+
+    monkeypatch.setattr(
+        fake_provider, "__init__", lambda self, credentials, _: setattr(self, "_credentials", credentials)
+    )
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    return tokens
+
+
+def _add_links(sync_service, engine, user_id, tokens, error=None):
+    with Session(engine) as session:
+        for token in tokens:
+            session.add(
+                Link(
+                    user_id=user_id,
+                    provider="fake",
+                    encrypted_credentials=sync_service._encryptor.encrypt(json.dumps({"token": token})),
+                    created_at=NOW - timedelta(days=30),
+                    last_sync_attempt_at=NOW - timedelta(minutes=40),
+                    last_sync_error=error,
+                )
+            )
+        session.commit()
+
+
+@pytest.mark.parametrize("hung_error", [None, "It took too long."], ids=["newly hung", "hung before"])
+@pytest.mark.parametrize("healthy_error", [None, "It failed once."], ids=["healthy", "recovered"])
+async def test_hanging_links_do_not_hold_up_another_users(
+    sync_service, engine, user_id, other_user_id, hanging_fetches, hung_error, healthy_error
+):
+    _add_links(sync_service, engine, user_id, [f"hung {number}" for number in range(10)], hung_error)
+    _add_links(sync_service, engine, other_user_id, ["healthy"], healthy_error)
+
+    syncing = asyncio.create_task(sync_service.sync_due(timedelta(minutes=30)))
+    try:
+        async with asyncio.timeout(5):  # Far less than it takes a hung link to time out.
+            while "healthy" not in hanging_fetches:
+                await asyncio.sleep(0.001)
+    finally:
+        syncing.cancel()
+
+
+async def test_links_that_failed_last_time_are_synced_last(
+    sync_service, engine, user_id, other_user_id, hanging_fetches
+):
+    _add_links(sync_service, engine, user_id, [f"hung {number}" for number in range(10)], "It took too long.")
+    _add_links(sync_service, engine, other_user_id, [f"healthy {number}" for number in range(10)])
+
+    syncing = asyncio.create_task(sync_service.sync_due(timedelta(minutes=30)))
+    try:
+        async with asyncio.timeout(5):
+            while len(hanging_fetches) < 13:
+                await asyncio.sleep(0.001)
+        # One hung link starts early, in the slot that the other user may not take.
+        assert sum(token.startswith("hung") for token in hanging_fetches[:11]) == 1
+    finally:
+        syncing.cancel()
+
+
+async def test_a_failed_link_is_not_kept_waiting_by_a_steady_queue_of_others(
+    sync_service, engine, user_id, other_user_id, frozen_now, hanging_fetches, monkeypatch
+):
+    monkeypatch.setattr(sync_module, "BACKGROUND_CHECK_PERIOD", timedelta(seconds=0.2))
+    monkeypatch.setattr(sync_module, "FETCH_TIMEOUT", timedelta(seconds=0.3))  # So each pass only syncs four links.
+    with Session(engine) as session:
+        user = User(username="carol", password_hash="unused")
+        session.add(user)
+        session.commit()
+        _add_links(sync_service, engine, user.id, ["hung before"], "It failed once.")
+
+    async def sync_with_others_due(name):
+        for owner in (user_id, other_user_id):
+            _add_links(sync_service, engine, owner, [f"hung {name} {owner} {number}" for number in range(4)])
+        await sync_service.sync_due(timedelta(minutes=30))
+
+    await sync_with_others_due("first")
+    assert len(hanging_fetches) == 4
+    assert "hung before" not in hanging_fetches
+
+    frozen_now.value += timedelta(minutes=30)  # Now 70 minutes since it was attempted.
+    await sync_with_others_due("second")
+    assert len(hanging_fetches) == 8
+    assert "hung before" in hanging_fetches
+
+
+async def test_a_link_that_becomes_due_does_not_wait_for_every_hanging_one(
+    sync_service, engine, user_id, other_user_id, hanging_fetches, monkeypatch
+):
+    monkeypatch.setattr(sync_module, "BACKGROUND_CHECK_PERIOD", timedelta(seconds=0.2))
+    monkeypatch.setattr(sync_module, "FETCH_TIMEOUT", timedelta(seconds=0.3))
+    hung = [f"hung {number}" for number in range(12)]
+    _add_links(sync_service, engine, user_id, hung)
+
+    await sync_service.sync_due(timedelta(minutes=30))
+    assert sorted(hanging_fetches) == sorted(hung[:3])  # The rest would each start after the period.
+
+    _add_links(sync_service, engine, other_user_id, ["healthy"])
+    await sync_service.sync_due(timedelta(minutes=30))
+    assert "healthy" in hanging_fetches[3:]
+
+    # Those left out get their turn, before the ones that already hung.
+    for _ in range(2):
+        await sync_service.sync_due(timedelta(minutes=30))
+    assert set(hung) <= set(hanging_fetches)
 
 
 async def test_deleting_a_link_deletes_its_data(
