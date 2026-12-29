@@ -124,7 +124,8 @@ Pages always load from the local database. Each connection is synced in the
 background every `SYNC_INTERVAL_MINUTES` (due connections are looked for every
 5 minutes, and the interval is never shorter than `SYNC_COOLDOWN_MINUTES`), or
 when you press the refresh button, at most once per `SYNC_COOLDOWN_MINUTES`. A
-failed attempt counts towards the cooldown too.
+failed attempt counts towards the cooldown too. The background sync works on four
+connections at a time, to limit how much memory it uses.
 
 The first sync fetches 90 days of history. Later syncs re-fetch from two weeks
 before the last successful sync, so late-posting and amended transactions are

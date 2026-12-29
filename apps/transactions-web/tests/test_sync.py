@@ -316,6 +316,49 @@ async def test_sync_due_only_syncs_stale_links(sync_service, user_id, fake_provi
     assert len(fake_provider.fetch_starts) == 2
 
 
+async def test_sync_due_syncs_a_few_links_at_a_time(sync_service, engine, user_id, fake_provider, monkeypatch):
+    with Session(engine) as session:
+        for number in range(10):
+            credentials = sync_service._encryptor.encrypt(json.dumps({"token": str(number)}))
+            created = NOW - timedelta(days=30)  # Not just connected, which would add reconnect checks.
+            session.add(Link(user_id=user_id, provider="fake", encrypted_credentials=credentials, created_at=created))
+        session.commit()
+    fetches: list[asyncio.Event] = []  # One per fetch started, which lasts until it is set.
+
+    async def fetch(self, start, end=None):
+        release = asyncio.Event()
+        fetches.append(release)
+        await release.wait()
+        return fake_provider.result
+
+    async def started(count):
+        async with asyncio.timeout(5):
+            while len(fetches) < count:
+                await asyncio.sleep(0.001)
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    syncing = asyncio.create_task(sync_service.sync_due(timedelta(minutes=30)))
+    try:
+        await started(4)
+        await asyncio.sleep(0.2)  # Time for any more to start.
+        assert len(fetches) == 4
+
+        # The first stays slow, while the other slots work through the rest.
+        for number in range(1, 10):
+            await started(min(number + 3, 10))
+            assert len(fetches) == min(number + 3, 10)  # Never more than the slow one and three others.
+            fetches[number].set()
+        assert not syncing.done()
+        fetches[0].set()
+        async with asyncio.timeout(5):
+            await syncing
+    finally:
+        syncing.cancel()
+
+    with Session(engine) as session:
+        assert [link.last_synced_at for link in session.scalars(select(Link))] == [NOW] * 10
+
+
 async def test_deleting_a_link_deletes_its_data(
     sync_service, engine, user_id, fake_provider, make_result, make_transaction
 ):

@@ -56,6 +56,8 @@ UNREADABLE_HISTORY_PERIOD = timedelta(days=14)
 fixed, and each time costs a request."""
 BACKGROUND_CHECK_PERIOD = timedelta(minutes=5)
 """How often the background task looks for links that are due a sync."""
+MAX_CONCURRENT_DUE_SYNCS = 4
+"""Links the background sync works on at once. Each can hold a large response in memory until it is stored."""
 LOOKUP_BATCH = 500
 """Transaction ids per lookup query, well under SQLite's limit on bound parameters."""
 WRITE_BATCH = 1000
@@ -178,14 +180,17 @@ class SyncService:
         return await self._sync_each(link_ids, min_age=self._cooldown)
 
     async def sync_due(self, interval: timedelta) -> None:
-        """Sync every link not attempted within ``interval``, or the cooldown if it is longer."""
+        """Sync every link not attempted within ``interval``, or the cooldown if it is longer.
+
+        Only ``MAX_CONCURRENT_DUE_SYNCS`` at a time: the next one starts as soon as any finishes.
+        """
         interval = max(interval, self._cooldown)
         cutoff = utcnow() - interval
         with Session(self._engine) as session:
             link_ids = session.scalars(
                 select(Link.id).where(or_(Link.last_sync_attempt_at.is_(None), Link.last_sync_attempt_at < cutoff))
             ).all()
-        await self._sync_each(link_ids, min_age=interval)
+        await self._sync_each(link_ids, min_age=interval, limit=MAX_CONCURRENT_DUE_SYNCS)
 
     async def sync_link(self, link_id: int, min_age: timedelta = timedelta(0)) -> bool:
         """Fetch and store a link's data, unless it was attempted less than ``min_age`` ago.
@@ -538,14 +543,18 @@ class SyncService:
             else:
                 self._locks[link_id] = (lock, users - 1)
 
-    async def _sync_each(self, link_ids: Sequence[int], min_age: timedelta) -> bool:
+    async def _sync_each(self, link_ids: Sequence[int], min_age: timedelta, limit: int | None = None) -> bool:
         """Sync links concurrently, so one failing (e.g. deleted mid-sync) does not stop the others.
 
-        Returns whether any link was synced.
+        At most ``limit`` at a time, if given. Returns whether any link was synced.
         """
-        results = await asyncio.gather(
-            *(self.sync_link(link_id, min_age=min_age) for link_id in link_ids), return_exceptions=True
-        )
+        slots = asyncio.Semaphore(limit or max(len(link_ids), 1))
+
+        async def sync(link_id: int) -> bool:
+            async with slots:
+                return await self.sync_link(link_id, min_age=min_age)
+
+        results = await asyncio.gather(*map(sync, link_ids), return_exceptions=True)
         for link_id, result in zip(link_ids, results, strict=True):
             if isinstance(result, BaseException):
                 logger.error("Could not save sync of link %s", link_id, exc_info=result)
