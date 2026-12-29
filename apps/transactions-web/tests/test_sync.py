@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import tracemalloc
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1397,3 +1398,26 @@ async def test_a_look_back_that_could_not_be_stored_counts_towards_the_daily_lim
         await sync_service.sync_link(_link(engine).id)
 
     assert len(fake_provider.fetch_starts) == 4
+
+
+async def test_a_huge_history_error_is_not_copied_whole_for_each_new_account(
+    sync_service, engine, user_id, fake_provider, make_result
+):
+    fake_provider.result = make_result([])
+    await sync_service.connect(user_id, "fake", "token")
+    account = fake_provider.result.accounts[0]
+    new = [replace(account, id=f"NEW-{i}", name=f"New {i}") for i in range(200)]
+    issue = FetchIssue(PARTIAL_FETCH_CODE, "x" * 1_000_000)
+    fake_provider.result = replace(make_result([], [issue]), accounts=[account, *new])
+
+    tracemalloc.start()
+    try:
+        await sync_service.sync_link(_link(engine).id)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    print(f"peak {peak / 1e6:.1f} MB")
+    assert peak < 20_000_000
+    assert len(_link(engine).sync_issues) == 201
+    assert _link(engine).sync_issues[1].startswith("New accounts are added once their history can be fetched: New 0. x")

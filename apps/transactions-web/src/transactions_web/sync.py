@@ -93,6 +93,9 @@ REVOKED_CHECK_TIMEOUT = timedelta(seconds=30)
 TIMEOUT_ERROR = "The provider took too long to respond. It will be tried again at the next sync."
 MAX_ISSUE_LENGTH = 300
 """Provider-reported issues are untrusted; longer ones are cut short before being stored."""
+MAX_GAP_LENGTH = 10_000
+"""Characters kept of why older history is incomplete, before it is copied into each new account's issue. A server
+can send megabytes. Far more than is stored, so the cut can't leave part of a credential for ``redact`` to miss."""
 MAX_ERROR_LENGTH = 500
 """Provider error text is untrusted too; longer ones are cut short before being stored in ``last_sync_error``."""
 
@@ -672,7 +675,7 @@ async def _fetch_initial_history(provider: Provider, now: datetime, deadline: fl
         logger.exception("Unexpected error fetching older history")
         return UNEXPECTED_ERROR
     gap = next((issue.message for issue in result.issues if issue.code == PARTIAL_FETCH_CODE), None)
-    return result if gap is None else gap
+    return result if gap is None else gap[:MAX_GAP_LENGTH]
 
 
 def _misses_history(issues: Sequence[core.FetchIssue], missed_before: bool) -> bool:
