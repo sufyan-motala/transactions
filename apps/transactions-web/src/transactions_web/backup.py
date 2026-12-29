@@ -72,7 +72,9 @@ def backup(source: Path, destination: Path, *, force: bool = False) -> int:
         raise BackupError(f"Database not found at {source}. Check DATABASE_URL or XDG_DATA_HOME.")
     if destination.is_dir():
         raise BackupError(f"{destination} is a directory; give a file name for the backup.", EXIT_USAGE)
-    database_files = {source.resolve(), *(source.resolve().with_name(source.name + s) for s in _SIDE_FILES)}
+    # SQLite follows a symlink, and names the side files after the real database.
+    database = source.resolve()
+    database_files = {database, *(database.with_name(database.name + suffix) for suffix in _SIDE_FILES)}
     if destination.resolve() in database_files:
         raise BackupError("The destination is the database or one of its files; choose another file.", EXIT_USAGE)
     if destination.exists() and not force:

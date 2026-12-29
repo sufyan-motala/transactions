@@ -457,7 +457,11 @@ non-SQLite `DATABASE_URL`, an existing destination without `--force`).
 `sqlite3 transactions.db ".backup backup.db"` or `VACUUM INTO 'backup.db'` do
 the same where the `sqlite3` tool is available. If you must copy files, stop the
 app first (`docker compose stop`) and copy `transactions.db` together with any
-`-wal` and `-shm` files beside it.
+`-wal` and `-shm` files beside it. The restore below takes a single file, and
+`transactions.db` alone may lack the commits still in `-wal`, so first make one
+file of them: with the copies together under their original names, run
+`sqlite3 transactions.db ".backup transactions-backup.db"`, or
+`DATABASE_URL=sqlite:////path/to/transactions.db uv run transactions-web-backup transactions-backup.db`.
 
 **The secret key is part of the backup.** Provider credentials are encrypted
 in the database with a key derived from `SECRET_KEY`, and sessions are signed
@@ -476,16 +480,22 @@ To restore:
 
    ```bash
    docker compose run --rm --no-deps -T --entrypoint sh web -c '
-     mkdir -p /data/transactions-web && cd /data/transactions-web &&
-     cat > restore.tmp && test -s restore.tmp &&
-     python -c "import sqlite3 as s; assert s.connect(\"restore.tmp\").execute(\"PRAGMA integrity_check\").fetchone()[0] == \"ok\"" &&
-     rm -f transactions.db-* && mv restore.tmp transactions.db
+     mkdir -p /data/transactions-web && cd /data/transactions-web || exit 1
+     rm -f restore.tmp* && cat > restore.tmp && test -s restore.tmp &&
+     python -c "import sqlite3, sys; query = sqlite3.connect(\"restore.tmp\").execute; sys.exit(
+       not {\"alembic_version\", \"users\", \"links\", \"connections\", \"accounts\", \"transactions\"}
+         <= {name for kind, name in query(\"SELECT type, name FROM sqlite_master\") if kind == \"table\"}
+         and \"This is not a backup of the transactions database.\"
+       or query(\"PRAGMA integrity_check\").fetchone()[0] != \"ok\" and \"The backup is damaged.\"
+     )" &&
+     rm -f transactions.db-* && mv restore.tmp transactions.db ||
+     { rm -f restore.tmp*; echo "Nothing was restored." >&2; exit 1; }
    ' < transactions-backup.db
    ```
 
    The backup is readable only by you, and the container's user may be a different
-   one, so your shell passes it in. If the backup is missing or damaged, the command
-   fails and leaves the current database as it was.
+   one, so your shell passes it in. If the backup is missing, damaged or not a
+   database of this app, the command fails and leaves the current database as it was.
 4. Start the app: `docker compose up -d`. Migrations run on startup, so a backup
    from an older version is upgraded; a backup from a newer version is not
    supported.
