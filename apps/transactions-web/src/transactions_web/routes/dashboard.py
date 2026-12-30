@@ -65,6 +65,9 @@ async def sync(request: Request, user: CurrentUser, session: DbSession, settings
 
     if synced:
         notices, notice_tone = sync_status.problems, "error"
+    elif not sync_status.has_links:
+        # The page predates the last connection being removed.
+        notices, notice_tone = ["There are no connections to sync."], "info"
     else:
         # A failed attempt counts towards the cooldown too, so the data may not be up to date.
         if failed := [link for link in queries.links(session, user.id) if link.last_sync_error]:

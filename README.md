@@ -80,7 +80,9 @@ refused with `403` when the browser says they came from another site
 top of the CSRF token. Requests without those headers, such as from `curl`, are
 still checked by the token alone. A page left open since you signed out or back in
 holds a stale token, so its actions are refused. **Sync now** and the switches then
-reload the page; other forms show the `403` error, so go back and reload it yourself.
+reload the page. Other forms take you to the login page (the demo: to its
+dashboard) if you are signed out; if you have signed in again, they show the `403`
+error, so go back and reload the page yourself.
 A reverse proxy must pass the original `Host` header through (the default for nginx
 `proxy_set_header Host $host`, Caddy and Cloudflare Tunnel; Traefik does so too); if
 it rewrites `Host`, sign-in and other forms fail with 403.
