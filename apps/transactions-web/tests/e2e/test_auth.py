@@ -158,3 +158,14 @@ def test_forged_csrf_token_is_refused(page: Page, live_server, register, browser
     expect(page.get_by_role("heading", name="Settings")).to_be_visible()
     page.get_by_role("button", name="Sign Out").click()
     expect(page).to_have_url(f"{live_server.url}/login")
+
+
+def test_form_on_a_page_signed_out_elsewhere_goes_to_login(page: Page, live_server, register) -> None:
+    register()
+    page.goto(f"{live_server.url}/settings")
+    other_tab = page.context.new_page()
+    _sign_out(other_tab, live_server.url)
+
+    page.get_by_role("button", name="Sign Out").click()
+
+    expect(page).to_have_url(f"{live_server.url}/login")

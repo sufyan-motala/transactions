@@ -544,3 +544,17 @@ def _links(engine: Engine) -> list[Link]:
 def _user_id(engine: Engine, index: int) -> int:
     with Session(engine) as session:
         return list(session.scalars(select(User.id).order_by(User.id)))[index]
+
+
+@pytest.mark.parametrize("path", ["/logout", "/links/1/delete"])
+def test_plain_post_after_the_session_is_gone_goes_to_the_app_root(demo_client, db, path):
+    demo_client.get("/")
+    stale_token = csrf_token(demo_client)
+    demo_client.cookies.clear()
+
+    response = demo_client.post(path, data={"csrf_token": stale_token}, follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/"
+    assert len(usernames(db)) == 1
+    assert count(db, Link) == 1

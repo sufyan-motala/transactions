@@ -260,7 +260,7 @@ def client_key(ip: str) -> str:
 
 
 class LoginRequired(Exception):
-    """Raised by ``get_current_user``; handled by redirecting to the login page."""
+    """Raised for requests that need a signed-in user; handled by redirecting to the login page."""
 
 
 def hash_password(password: str) -> str:
@@ -309,7 +309,11 @@ def csrf_token(request: Request) -> str:
 
 
 async def verify_csrf(request: Request) -> None:
-    """Accepts the token from a form field, or from a header for HTMX requests."""
+    """Accepts the token from a form field, or from a header for HTMX requests.
+
+    A refused plain form post from a signed-out session raises ``LoginRequired`` instead of a 403, whose JSON
+    body the browser would show as the page. The route still doesn't run.
+    """
     expected = request.session.get(CSRF_FIELD)
     provided = request.headers.get(CSRF_HEADER)
     if provided is None:
@@ -323,7 +327,12 @@ async def verify_csrf(request: Request) -> None:
     ):
         # HTMX discards a 403's body, so a page left open since a sign-out or sign-in elsewhere would seem to
         # do nothing. Have it reload, which gets the current token, or the login page.
-        headers = {"HX-Refresh": "true"} if request.headers.get("HX-Request") == "true" else None
+        htmx = request.headers.get("HX-Request") == "true"
+        # Login and register keep the 403: a redirect there would hide a session cookie that never comes back.
+        signed_out_form = request.url.path.endswith(("/login", "/register"))
+        if not htmx and not signed_out_form and "user_id" not in request.session:
+            raise LoginRequired
+        headers = {"HX-Refresh": "true"} if htmx else None
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Invalid CSRF token. Reload the page and try again.", headers=headers
         )

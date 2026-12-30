@@ -394,3 +394,50 @@ def test_plain_post_with_a_bad_csrf_token_does_not_ask_for_a_reload(client, regi
 
     assert response.status_code == 403
     assert "HX-Refresh" not in response.headers
+
+
+@pytest.mark.parametrize("signed_out", ["cookies-cleared", "signed-out-elsewhere"])
+@pytest.mark.parametrize("path", ["/logout", "/links/{link}/delete"])
+def test_plain_post_after_the_session_is_gone_goes_to_login(client, csrf, register, engine, path, signed_out):
+    register()
+    _connect(client, csrf)
+    stale_token = csrf()
+    with Session(engine) as session:
+        link_id = session.scalars(select(Link.id)).one()
+    if signed_out == "cookies-cleared":
+        client.cookies.clear()
+    else:
+        client.post("/logout", data={"csrf_token": stale_token})
+        csrf()  # The login page it lands on starts an anonymous session with a token of its own.
+
+    response = client.post(path.format(link=link_id), data={"csrf_token": stale_token}, follow_redirects=False)
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/login"
+    with Session(engine) as session:
+        assert session.scalars(select(Link.id)).all() == [link_id]
+
+
+def test_sync_from_a_stale_page_with_no_connections_left_says_so(settings, fake_provider):
+    with TestClient(create_app(replace(settings, sync_cooldown=timedelta(minutes=15)))) as client:
+        csrf_pattern = r'name="csrf_token" value="([^"]+)"'
+        csrf = _find(csrf_pattern, client.get("/register").text)
+        client.post("/register", data={"username": "alice", "password": "password", "csrf_token": csrf})
+        csrf = _find(csrf_pattern, client.get("/settings").text)
+        client.post("/connect/fake", data={"token": "token", "csrf_token": csrf})
+        link_id = _find(r'action="/links/(\d+)/delete"', client.get("/settings").text)
+        client.post(f"/links/{link_id}/delete", data={"csrf_token": csrf})
+
+        response = client.post("/sync", headers={"X-CSRF-Token": csrf, "HX-Request": "true"})
+
+    assert "There are no connections to sync." in response.text
+    assert "Already synced" not in response.text
+
+
+@pytest.mark.parametrize("path", ["/login", "/register"])
+def test_login_and_register_with_a_lost_session_show_the_error(client, path):
+    response = client.post(
+        path, data={"username": "alice", "password": "password", "csrf_token": "stale"}, follow_redirects=False
+    )
+
+    assert response.status_code == 403
