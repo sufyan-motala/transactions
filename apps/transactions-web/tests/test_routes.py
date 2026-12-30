@@ -432,3 +432,12 @@ def test_sync_from_a_stale_page_with_no_connections_left_says_so(settings, fake_
 
     assert "There are no connections to sync." in response.text
     assert "Already synced" not in response.text
+
+
+@pytest.mark.parametrize("path", ["/login", "/register"])
+def test_login_and_register_with_a_lost_session_show_the_error(client, path):
+    response = client.post(
+        path, data={"username": "alice", "password": "password", "csrf_token": "stale"}, follow_redirects=False
+    )
+
+    assert response.status_code == 403
