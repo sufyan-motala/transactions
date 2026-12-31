@@ -81,8 +81,9 @@ top of the CSRF token. Requests without those headers, such as from `curl`, are
 still checked by the token alone. A page left open since you signed out or back in
 holds a stale token, so its actions are refused. **Sync now** and the switches then
 reload the page. Other forms take you to the login page (the demo: to its
-dashboard) if you are signed out; if you have signed in again, they show the `403`
-error, so go back and reload the page yourself.
+dashboard) if you are signed out. If you have signed in again, and always for the
+login and register forms, they show the `403` error, so go back and reload the page
+yourself.
 A reverse proxy must pass the original `Host` header through (the default for nginx
 `proxy_set_header Host $host`, Caddy and Cloudflare Tunnel; Traefik does so too); if
 it rewrites `Host`, sign-in and other forms fail with 403.
@@ -370,7 +371,7 @@ Locally the database is stored in your user data directory
 
 ### Checks
 
-These run in CI on every push and pull request:
+These run in CI on pull requests, pushes to `main` and manual runs:
 
 ```bash
 uv run ruff check .          # lint
@@ -383,7 +384,7 @@ Two opt-in test suites are left out of `uv run pytest`:
 
 - **Browser tests** drive the web app in Chromium. Install it once with
   `uv run playwright install chromium`, then run `uv run pytest -m e2e`. CI runs
-  them on every push and pull request. They include axe-core accessibility
+  them at the same times as the checks above. They include axe-core accessibility
   scans of every page (failing on serious or critical WCAG 2.1 A/AA issues)
   and keyboard-only checks.
 - **Live tests** check the SimpleFIN provider against SimpleFIN Bridge's public
