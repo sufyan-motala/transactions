@@ -309,3 +309,17 @@ async def test_a_pending_transaction_that_posts_between_two_requests_is_stored_o
     assert Runner.active.requests == 2
     with Session(engine) as session:
         assert session.scalars(select(models.Transaction.external_id)).all() == ["T1"]
+
+
+async def test_a_pending_transaction_that_posts_before_a_new_accounts_history_is_fetched_is_kept(runner, engine):
+    """The longer fetch replaces the first, so one that ended when the sync began would leave it out."""
+    steps: list[Step] = [
+        ("pending", 0, True, False),
+        ("sync", None),
+        ("open", 1),
+        ("sync, posting between requests", False),
+    ]
+    assert await runner.run(steps) == []
+    assert Runner.active.requests == 2
+    with Session(engine) as session:
+        assert session.scalars(select(models.Transaction.external_id)).all() == ["T1"]
