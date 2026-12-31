@@ -645,12 +645,24 @@ async def _with_missed_history(
     longer = await _fetch_initial_history(provider, now, deadline, secrets)
     if not isinstance(longer, FetchResult):
         return result, [core.FetchIssue(PARTIAL_FETCH_CODE, f"Transactions missed earlier were not fetched: {longer}")]
+    # A pending transaction can post under a new id between the two requests. Kept from the first, it would show twice.
+    # As when storing, a problem may be why it is missing, and one that names no bank or account may be about any.
+    general = any(not issue.connection_id and not issue.account_id for issue in longer.issues)
+    complete = set() if general else _without_problems(longer.accounts, longer.issues)
+    still_there = {(row.connection_id, row.account_id, row.id) for row in longer.transactions}
+    earlier = [
+        row
+        for row in result.transactions
+        if not row.pending
+        or (row.connection_id, row.account_id) not in complete
+        or (row.connection_id, row.account_id, row.id) in still_there
+    ]
     # Storing takes the last copy of a repeated record, so the later fetch wins.
     merged = replace(
         result,
         connections=[*result.connections, *longer.connections],
         accounts=[*result.accounts, *longer.accounts],
-        transactions=[*result.transactions, *longer.transactions],
+        transactions=[*earlier, *longer.transactions],
     )
     returned = {(account.connection_id, account.id) for account in longer.accounts}
     left_out = [

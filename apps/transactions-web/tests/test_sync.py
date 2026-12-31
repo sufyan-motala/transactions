@@ -1317,6 +1317,49 @@ async def test_a_notice_about_the_longer_fetch_does_not_keep_vanished_pending(
     assert _link(engine).sync_issues == ["Sign in to New Bank again", notice.message]
 
 
+@pytest.mark.parametrize(
+    ("longer_issue", "expected"),
+    [
+        (None, {"POSTED"}),
+        (FetchIssue("con.auth", "Sign in again", connection_id="CON-1"), {"PENDING", "POSTED"}),
+        (FetchIssue("act.", "Incomplete", connection_id="CON-1", account_id="ACT-1"), {"PENDING", "POSTED"}),
+        (FetchIssue("gen.", "Something is incomplete"), {"PENDING", "POSTED"}),
+    ],
+    ids=["no problem", "its bank", "its account", "general notice"],
+)
+async def test_a_pending_transaction_that_posts_between_the_two_requests_is_stored_once(
+    sync_service,
+    engine,
+    user_id,
+    fake_provider,
+    frozen_now,
+    make_result,
+    make_transaction,
+    monkeypatch,
+    longer_issue,
+    expected,
+):
+    """Bank 2 stays broken, so the sync makes the longer request too. A problem there may be why it is missing."""
+    pending = make_transaction("PENDING", None, transacted_at=NOW - timedelta(days=1))
+    before = _broken_second_bank(make_result([pending]))
+    after = _broken_second_bank(make_result([make_transaction("POSTED", NOW, transacted_at=pending.transacted_at)]))
+    if longer_issue:
+        after = replace(after, issues=[*after.issues, longer_issue])
+    fake_provider.result = before
+    await sync_service.connect(user_id, "fake", "token")
+    answers = [before, after]
+
+    async def fetch(self, start, end=None):
+        return answers.pop(0)
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    frozen_now.value = NOW + timedelta(days=1)
+    await sync_service.sync_link(_link(engine).id)
+
+    assert not answers
+    assert set(_transactions(engine)) == expected
+
+
 async def test_missed_history_is_still_owed_after_a_new_account_was_delayed(
     sync_service, engine, user_id, fake_provider, frozen_now, make_result, make_transaction, monkeypatch
 ):
