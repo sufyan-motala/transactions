@@ -296,6 +296,46 @@ async def test_a_bank_hidden_while_its_accounts_wait_for_history_stays_hidden(
     assert _stored(engine) == [("CON-NEW", "ACT-1", True, False)]
 
 
+async def test_a_hidden_connection_joined_into_a_hidden_empty_one_stays_hidden_when_that_is_shown(
+    sync_service, engine, user_id, fake_provider, before, monkeypatch
+):
+    host = "bank.example"
+    second = replace(before.accounts[0], id="ACT-2", connection_id=host, name="Visa")
+    fake_provider.result = replace(
+        before,
+        connections=[*before.connections, replace(before.connections[0], id=host, institution_id=host)],
+        accounts=[*before.accounts, second],
+    )
+    link_id = await _connect(sync_service, engine, user_id)
+
+    after = _moved(before)
+    after = replace(
+        after,
+        connections=[replace(after.connections[0], institution_url="https://bank.example")],
+        accounts=[*after.accounts, replace(second, connection_id="CON-NEW")],
+    )
+
+    async def fetch(self, start, end=None):
+        if start == NOW - sync_module.INITIAL_HISTORY:
+            raise ProviderUnavailableError("Down.")
+        return after
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_provider, "fetch", fetch)
+        await sync_service.sync_link(link_id)
+    assert ("CON-NEW", None, False, None) in _stored(engine)
+    with Session(engine) as session:
+        for connection in session.scalars(select(Connection).where(Connection.external_id.in_(["BANK", "CON-NEW"]))):
+            connection.hidden = True
+        session.commit()
+
+    fake_provider.result = after
+    await sync_service.sync_link(link_id)
+
+    # Showing CON-NEW again shows only what bank.example showed.
+    assert _stored(engine) == [("CON-NEW", "ACT-1", True, True), ("CON-NEW", "ACT-2", True, False)]
+
+
 async def test_reconnecting_does_not_merge_a_bank_the_new_token_lacks(
     sync_service, engine, user_id, fake_provider, before, monkeypatch, make_transaction
 ):

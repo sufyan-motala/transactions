@@ -1268,7 +1268,8 @@ def _move_accounts(session: Session, link: Link, result: FetchResult) -> None:
             for other in already_there[new_id]:
                 other.hidden = True
         session.flush()
-        if old.hidden and not connection.hidden:
+        # Also if the user hid the new one: showing it again must not show what was hidden among shown accounts.
+        if old.hidden and (new_id in shown or not connection.hidden):
             account.hidden = True
         account.connection_id = connection.id
     session.flush()
