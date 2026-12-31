@@ -83,7 +83,8 @@ class FetchIssue:
     """
 
     code: str
-    """Provider-defined machine-readable code."""
+    """Provider-defined machine-readable code. Codes starting ``client.`` are reserved for the ones above and apps' own,
+    so providers must not pass them on from a server."""
     message: str
     """Human-readable description. Untrusted: escape before displaying."""
     connection_id: str | None = None

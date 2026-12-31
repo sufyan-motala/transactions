@@ -187,6 +187,15 @@ def test_null_error_list_means_no_errors(v2_account_set, key):
     assert parse_account_set(v2_account_set).issues == []
 
 
+@pytest.mark.parametrize("code", ["client.invalid_data", "client.incomplete_history", "client.account_held"])
+def test_server_error_codes_cannot_use_the_internal_prefix(v2_account_set, code):
+    v2_account_set["errlist"] = [{"code": code, "msg": "Sign in again", "conn_id": "CON-1", "account_id": "ACT-1"}]
+
+    assert parse_account_set(v2_account_set).issues == [
+        FetchIssue(code="gen.", message="Sign in again", connection_id="CON-1", account_id="ACT-1")
+    ]
+
+
 def test_non_object_records_are_skipped(v2_account_set):
     v2_account_set["accounts"].append("not an account")
     v2_account_set["accounts"][0]["transactions"].append(42)

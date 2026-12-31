@@ -136,8 +136,10 @@ def _parse_issues(payload: dict[str, Any]) -> list[FetchIssue]:
 
 def _parse_error(error: dict[str, Any]) -> FetchIssue:
     try:
+        code = _text(error.get("code") or "")
         return FetchIssue(
-            code=_text(error.get("code") or "") or "gen.",
+            # Apps act on "client." codes, which only we may give: a server's is treated as a general one.
+            code="gen." if not code or code.startswith("client.") else code,
             message=_text(error.get("msg") or "") or "Unknown error",
             connection_id=_issue_scope(error.get("conn_id")),
             account_id=_issue_scope(error.get("account_id")),
