@@ -135,7 +135,7 @@ jobs:
     needs: [test, e2e, image]
     permissions:
       contents: read
-    if: github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
