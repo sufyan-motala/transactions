@@ -10,7 +10,7 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -244,14 +244,15 @@ class SyncService:
                     fetched = await provider.fetch(start, now)
                 if start > now - INITIAL_HISTORY:
                     if new := await _in_database_thread(lambda: self._new_accounts(link_id, fetched, now)):
-                        fetched = await _with_initial_history(provider, fetched, new, now, deadline, secrets)
+                        # Up to the current time, or what posted since the first request would be left out.
+                        fetched = await _with_initial_history(provider, fetched, new, utcnow(), deadline, secrets)
                     elif attempt.history_incomplete or await _in_database_thread(
                         lambda: self._returned_behind(link_id, fetched, start)
                     ):
                         if attempt.history_due:
                             await _in_database_thread(lambda: self._record_history_retry(link_id, attempt))
                             fetched, history_issues = await _with_missed_history(
-                                provider, fetched, now, deadline, secrets
+                                provider, fetched, utcnow(), deadline, secrets
                             )
                         else:
                             history_issues = [core.FetchIssue(PARTIAL_FETCH_CODE, MISSED_HISTORY_WAITING)]
@@ -646,9 +647,8 @@ async def _with_missed_history(
     if not isinstance(longer, FetchResult):
         return result, [core.FetchIssue(PARTIAL_FETCH_CODE, f"Transactions missed earlier were not fetched: {longer}")]
     # A pending transaction can post under a new id between the two requests. Kept from the first, it would show twice.
-    # As when storing, a problem may be why it is missing, and one that names no bank or account may be about any.
-    general = any(not issue.connection_id and not issue.account_id for issue in longer.issues)
-    complete = set() if general else _without_problems(longer.accounts, longer.issues)
+    returned = {(account.connection_id, account.id) for account in longer.accounts}
+    complete = _with_complete_lists(returned, longer.issues)
     still_there = {(row.connection_id, row.account_id, row.id) for row in longer.transactions}
     earlier = [
         row
@@ -664,7 +664,6 @@ async def _with_missed_history(
         accounts=[*result.accounts, *longer.accounts],
         transactions=[*earlier, *longer.transactions],
     )
-    returned = {(account.connection_id, account.id) for account in longer.accounts}
     left_out = [
         core.FetchIssue(
             code=INVALID_HISTORY_CODE,
@@ -910,38 +909,47 @@ def store_result(
     accounts = _upsert_accounts(session, link, connections, result.accounts)
     seen = _upsert_transactions(session, accounts, changes)
 
-    # A reported problem may mean the transaction lists it covers are incomplete: an
-    # account's, every account of a connection, or, when it names neither, every account.
-    if any(not issue.connection_id and not issue.account_id for issue in result.issues):
-        return
-    connections_with_issues = {
-        issue.connection_id for issue in result.issues if issue.connection_id and not issue.account_id
-    }
+    complete = _with_complete_lists(accounts.keys(), result.issues, just_fetched=just_fetched)
+    for key, account in accounts.items():
+        if key in complete:
+            _delete_vanished_pending(session, account, seen[account.id])
+
+
+def _with_complete_lists(
+    accounts: Set[tuple[str, str]], issues: Sequence[core.FetchIssue], *, just_fetched: bool = True
+) -> set[tuple[str, str]]:
+    """The ``accounts``, by (connection id, account id), whose missing pending transactions have really vanished.
+
+    A reported problem may mean the transaction lists it covers are incomplete: an account's, every account of a
+    connection, or, when it names neither, every account. ``just_fetched`` is as for ``store_result``.
+    """
+    if any(not issue.connection_id and not issue.account_id for issue in issues):
+        return set()
+    connections_with_issues = {issue.connection_id for issue in issues if issue.connection_id and not issue.account_id}
     # A held account isn't stored, and its id may be another connection's account's too.
     account_issues = {
         (issue.connection_id, issue.account_id)
-        for issue in result.issues
+        for issue in issues
         if issue.account_id and issue.code != ACCOUNT_HELD_CODE
     }
     # Account ids are only unique within a connection. An issue that names no fetched account may mean one returned
     # under another connection id, so it counts for every account with that id: keeping a pending transaction too long
     # does less harm than removing one. In the sync that reported it, a delayed account's issue is only
     # about its own connection; a merge's stored accounts may include one it was fetched without.
-    settled = accounts.keys() if just_fetched else set()
+    settled = accounts if just_fetched else set()
     ignored = (ACCOUNT_HELD_CODE, NEW_ACCOUNT_DELAYED_CODE) if just_fetched else (ACCOUNT_HELD_CODE,)
     ids_with_issues = {
         issue.account_id
-        for issue in result.issues
+        for issue in issues
         if issue.account_id and issue.code not in ignored and (issue.connection_id, issue.account_id) not in settled
     }
-    for key, account in accounts.items():
-        connection_id, account_id = key
-        if (
-            key not in account_issues
-            and account_id not in ids_with_issues
-            and connection_id not in connections_with_issues
-        ):
-            _delete_vanished_pending(session, account, seen[account.id])
+    return {
+        (connection_id, account_id)
+        for connection_id, account_id in accounts
+        if (connection_id, account_id) not in account_issues
+        and account_id not in ids_with_issues
+        and connection_id not in connections_with_issues
+    }
 
 
 def _moved_accounts(session: Session, link_id: int, result: FetchResult) -> list[tuple[Connection, Account, str]]:

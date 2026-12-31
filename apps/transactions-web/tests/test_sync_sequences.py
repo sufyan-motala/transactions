@@ -36,8 +36,8 @@ FIRST_HISTORY = sync_module.INITIAL_HISTORY
 ACCOUNTS = ((0, "A1"), (0, "A2"), (1, "A1"))
 """(bank, account id). An id is only unique within its connection, so two banks share one."""
 
-SEQUENCES = 100
-"""Enough to include one that stored a transaction twice before the longer fetch replaced vanished pending ones (92)."""
+SEEDS = range(100, 200)
+"""They include one that stored a transaction twice before the longer fetch replaced vanished pending ones (155)."""
 
 type Step = tuple[str, *tuple[object, ...]]
 
@@ -54,6 +54,8 @@ class Purchase:
     keeps_id: bool = False
     """Whether it posts under the id it had while pending."""
     posted_at: datetime | None = None
+    backdated: bool = False
+    """Whether it posted with a date shortly before the provider first returned it as posted."""
     dropped_at: datetime | None = None
 
     def record(self, connection_id: str, at: datetime) -> Transaction | None:
@@ -69,7 +71,7 @@ class Purchase:
             account_id=self.account[1],
             amount=Decimal(-self.number),
             description=f"Purchase {self.number}",
-            posted_at=self.posted_at if posted else None,
+            posted_at=self.posted_at - timedelta(seconds=self.backdated * 10) if self.posted_at and posted else None,
             transacted_at=self.made_at if posted or self.dated else None,
             pending=not posted,
         )
@@ -88,6 +90,8 @@ class Bank:
     failure: str | None = None
     """How the next sync's requests fail."""
     posts_between_requests: bool = False
+    backdates: bool = False
+    """Whether those are dated before the first request."""
     requests: int = 0
     """In the current sync."""
     issues: list[FetchIssue] = field(default_factory=list)
@@ -98,10 +102,6 @@ class Bank:
 
     def fetch(self, start: datetime, end: datetime) -> FetchResult:
         self.requests += 1
-        if self.requests == 2 and self.posts_between_requests:
-            self.now += timedelta(seconds=2)
-            for purchase in self.pending():
-                purchase.posted_at = self.now
         longer = start <= end - FIRST_HISTORY
         if self.failure == "all" or (self.failure == "longer" and longer):
             raise ProviderUnavailableError("Busy.")
@@ -112,12 +112,17 @@ class Bank:
             result.issues.append(FetchIssue(PARTIAL_FETCH_CODE, "Older transactions were not fetched."))
             start = end - timedelta(days=30)
         for bank in sorted({bank for bank, _ in self.opened}):
-            self._add_bank(result, bank, start)
+            self._add_bank(result, bank, start, end)
         if self.requests == 1:
             self.issues = list(result.issues)
+            if self.posts_between_requests:
+                for purchase in self.pending():
+                    purchase.posted_at = self.now + timedelta(seconds=1)
+                    purchase.backdated = self.backdates
+                self.now += timedelta(seconds=2)
         return result
 
-    def _add_bank(self, result: FetchResult, bank: int, start: datetime) -> None:
+    def _add_bank(self, result: FetchResult, bank: int, start: datetime, end: datetime) -> None:
         domain = f"bank{bank}.com"
         connection_id = f"CON-{bank}"
         problem, since = self.problems.get(bank, (None, self.now))
@@ -136,8 +141,8 @@ class Bank:
                 continue
             for purchase in self.purchases:
                 if purchase.account == account and (record := purchase.record(connection_id, at)):
-                    dates = [date for date in (record.posted_at, record.transacted_at) if date]
-                    if not dates or any(start <= date <= self.now for date in dates):
+                    date = record.posted_at or record.transacted_at
+                    if date is None or start <= date < end:
                         result.transactions.append(record)
 
 
@@ -153,7 +158,7 @@ def random_steps(rng: random.Random) -> list[Step]:
         (4, lambda: ("break", rng.randrange(2), rng.choice(PROBLEMS))),
         (3, lambda: ("fix", rng.randrange(2))),
         (1, lambda: ("notice", rng.random() < 0.2)),
-        (8, lambda: ("sync, posting between requests",)),
+        (8, lambda: ("sync, posting between requests", rng.random() < 0.5)),
     ]
     weights = [weight for weight, _ in choices]
     return [rng.choices(choices, weights)[0][1]() for _ in range(rng.randrange(5, 40))]
@@ -228,8 +233,9 @@ class Runner:
                 await self._sync(bank, user_id)
                 bank.failure = None
                 return True
-            case ("sync, posting between requests",):
+            case ("sync, posting between requests", bool(backdated)):
                 bank.posts_between_requests = True
+                bank.backdates = backdated
                 await self._sync(bank, user_id)
                 bank.posts_between_requests = False
                 return True
@@ -283,20 +289,23 @@ def runner(sync_service, engine, fake_provider, monkeypatch) -> Runner:
     return Runner(sync_service, engine)
 
 
-@pytest.mark.parametrize("seed", range(SEQUENCES))
+@pytest.mark.parametrize("seed", SEEDS)
 async def test_no_transaction_is_stored_twice_unless_a_reported_problem_explains_it(runner, seed):
     steps = random_steps(random.Random(seed))
     assert await runner.run(steps) == [], steps
 
 
-async def test_a_pending_transaction_that_posts_between_two_requests_is_stored_once(runner):
+@pytest.mark.parametrize("backdated", [False, True])
+async def test_a_pending_transaction_that_posts_between_two_requests_is_stored_once(runner, engine, backdated):
     """The shortest sequence found: another bank's problem makes the second sync ask twice."""
     steps: list[Step] = [
         ("break", 0, "named, current"),
         ("open", 2),
         ("sync", None),
         ("pending", 2, True, False),
-        ("sync, posting between requests",),
+        ("sync, posting between requests", backdated),
     ]
     assert await runner.run(steps) == []
     assert Runner.active.requests == 2
+    with Session(engine) as session:
+        assert session.scalars(select(models.Transaction.external_id)).all() == ["T1"]

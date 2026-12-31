@@ -1323,9 +1323,10 @@ async def test_a_notice_about_the_longer_fetch_does_not_keep_vanished_pending(
         (None, {"POSTED"}),
         (FetchIssue("con.auth", "Sign in again", connection_id="CON-1"), {"PENDING", "POSTED"}),
         (FetchIssue("act.", "Incomplete", connection_id="CON-1", account_id="ACT-1"), {"PENDING", "POSTED"}),
+        (FetchIssue("act.", "Incomplete", connection_id="CON-9", account_id="ACT-1"), {"PENDING", "POSTED"}),
         (FetchIssue("gen.", "Something is incomplete"), {"PENDING", "POSTED"}),
     ],
-    ids=["no problem", "its bank", "its account", "general notice"],
+    ids=["no problem", "its bank", "its account", "its account id under an unknown bank", "general notice"],
 )
 async def test_a_pending_transaction_that_posts_between_the_two_requests_is_stored_once(
     sync_service,
