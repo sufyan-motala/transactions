@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from transactions_core import Account, Connection, FetchIssue, FetchResult, Transaction
+from transactions_core import Account, Connection, FetchIssue, FetchResult, ProviderUnavailableError, Transaction
 from transactions_web import models
 from transactions_web import sync as sync_module
 from transactions_web.sync import ACCOUNT_HELD_CODE
@@ -173,3 +173,24 @@ async def test_issue_naming_an_account_of_another_link_falls_back_to_its_account
 
     assert _stored(engine, link_id) == _expected([A1, B1])
     assert _stored(engine, other_link_id) == _expected([elsewhere], [elsewhere])
+
+
+async def test_delayed_new_account_does_not_hold_back_its_account_id_elsewhere(
+    sync_service, engine, user_id, fake_provider, monkeypatch
+):
+    link_id = await _connect(sync_service, engine, fake_provider, user_id, (A1,))
+
+    # CON-B appears with the same account id, but its older history can't be fetched.
+    async def fetch(self, start, end=None) -> FetchResult:
+        if start <= NOW - sync_module.INITIAL_HISTORY:
+            raise ProviderUnavailableError("busy")
+        return _result((A1, B1))
+
+    monkeypatch.setattr(fake_provider, "fetch", fetch)
+    await sync_service.sync_link(link_id)
+
+    with Session(engine) as session:
+        link = session.get_one(models.Link, link_id)
+        assert link.last_sync_error is None
+        assert len(link.sync_issues) == 1 and "New accounts are added" in link.sync_issues[0]
+    assert _stored(engine, link_id) == _expected([], [A1])

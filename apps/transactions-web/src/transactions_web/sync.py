@@ -913,9 +913,15 @@ def store_result(
     }
     # Account ids are only unique within a connection. An issue that names no fetched account may mean one returned
     # under another connection id, so it counts for every account with that id: keeping a pending transaction too long
-    # does less harm than removing one.
+    # does less harm than removing one. In the sync that reported it, a delayed account's issue is only
+    # about its own connection; a merge's stored accounts may include one it was fetched without.
     settled = accounts.keys() if just_fetched else set()
-    ids_with_issues = {account_id for _, account_id in account_issues - settled}
+    ignored = (ACCOUNT_HELD_CODE, NEW_ACCOUNT_DELAYED_CODE) if just_fetched else (ACCOUNT_HELD_CODE,)
+    ids_with_issues = {
+        issue.account_id
+        for issue in result.issues
+        if issue.account_id and issue.code not in ignored and (issue.connection_id, issue.account_id) not in settled
+    }
     for key, account in accounts.items():
         connection_id, account_id = key
         if (

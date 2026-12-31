@@ -555,6 +555,49 @@ async def test_a_revoked_link_that_could_not_be_checked_is_checked_again(
     assert _tokens(engine, sync_service) == ['{"token": "second"}']
 
 
+async def test_a_delayed_account_on_the_new_link_keeps_pending_of_its_stored_namesake(
+    sync_service, engine, user_id, bank, frozen_now, make_transaction
+):
+    stored = bank.result  # ACT-1 on CON-1.
+    answers = {"first": stored, "second": stored}
+    delayed: set[str] = set()  # Tokens whose older history can't be fetched.
+
+    async def fetch(self, start, end=None):
+        token = self.credentials["token"]
+        if token in bank.failures:
+            raise bank.failures[token]
+        if token in delayed and start <= frozen_now.value - sync_module.INITIAL_HISTORY:
+            raise ProviderUnavailableError("Busy.")
+        return answers[token]
+
+    bank.fetch = fetch
+    await sync_service.connect(user_id, "fake", "first")
+    await sync_service.connect(user_id, "fake", "second")
+    with Session(engine) as session:
+        old_id, new_id = session.scalars(select(Link.id).order_by(Link.id)).all()
+
+    frozen_now.value = NOW + timedelta(hours=1)
+    answers["first"] = replace(stored, transactions=[*stored.transactions, make_transaction("PENDING", None)])
+    await sync_service.sync_link(old_id)
+    bank.failures["first"] = REVOKED
+
+    # The new link now has ACT-1 only on another connection, and can't add it yet.
+    answers["second"] = replace(
+        stored,
+        connections=[replace(stored.connections[0], id="CON-0")],
+        accounts=[replace(stored.accounts[0], connection_id="CON-0")],
+        transactions=[],
+    )
+    delayed.add("second")
+    frozen_now.value = NOW + timedelta(hours=6)
+    await sync_service.sync_link(new_id)
+
+    assert _tokens(engine, sync_service) == ['{"token": "second"}']
+    with Session(engine) as session:
+        assert "New accounts are added" in session.scalars(select(Link)).one().sync_issues[0]
+    assert _transactions(engine) == ["NEW", "OLD", "PENDING"]
+
+
 async def test_an_established_link_is_neither_replaced_nor_costs_extra_requests(
     sync_service, engine, user_id, bank, frozen_now
 ):
