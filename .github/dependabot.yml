@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  # One lockfile at the root covers every workspace member.
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      uv:
+        patterns: ["*"]
+
+  # No docker entry: the Dockerfile's base tag (python3.14-trixie-slim) has no
+  # version Dependabot can parse and no digest, so it would never be updated.
