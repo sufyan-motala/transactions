@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from transactions_core import AuthenticationError, FetchIssue, FetchResult
+from transactions_core import AuthenticationError, FetchIssue, FetchResult, ProviderUnavailableError
 from transactions_core import models as core
 from transactions_web import queries
 from transactions_web import sync as sync_module
@@ -269,6 +269,31 @@ async def test_a_shown_account_that_moves_late_to_a_hidden_connection_stays_show
     await sync_service.sync_link(link_id)
 
     assert _stored(engine) == [("CON-NEW", "ACT-1", False, True), ("CON-NEW", "ACT-2", False, False)]
+
+
+async def test_a_bank_hidden_while_its_accounts_wait_for_history_stays_hidden(
+    sync_service, engine, user_id, fake_provider, before, monkeypatch
+):
+    fake_provider.result = before
+    link_id = await _connect(sync_service, engine, user_id)
+
+    async def fetch(self, start, end=None):
+        if start == NOW - sync_module.INITIAL_HISTORY:
+            raise ProviderUnavailableError("Down.")
+        return _moved(before)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fake_provider, "fetch", fetch)
+        await sync_service.sync_link(link_id)
+    assert _stored(engine) == [("BANK", "ACT-1", False, False), ("CON-NEW", None, False, None)]
+    with Session(engine) as session:
+        session.scalars(select(Connection).where(Connection.external_id == "CON-NEW")).one().hidden = True
+        session.commit()
+
+    fake_provider.result = _moved(before)
+    await sync_service.sync_link(link_id)
+
+    assert _stored(engine) == [("CON-NEW", "ACT-1", True, False)]
 
 
 async def test_reconnecting_does_not_merge_a_bank_the_new_token_lacks(

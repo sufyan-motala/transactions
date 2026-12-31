@@ -1261,7 +1261,8 @@ def _move_accounts(session: Session, link: Link, result: FetchResult) -> None:
             session.add(connection)
             connections[new_id] = connection
         if new_id not in already_there:  # New, or stored without its accounts while their history was unavailable.
-            connection.hidden = new_id not in shown  # Hidden only if all that moves there was.
+            # Hidden if all that moves there was, or the user hid it while it had no accounts.
+            connection.hidden = connection.hidden or new_id not in shown
         elif connection.hidden and new_id in shown:
             connection.hidden = False
             for other in already_there[new_id]:
