@@ -296,9 +296,11 @@ async def test_a_bank_hidden_while_its_accounts_wait_for_history_stays_hidden(
     assert _stored(engine) == [("CON-NEW", "ACT-1", True, False)]
 
 
+@pytest.mark.parametrize("late", [False, True])
 async def test_a_hidden_connection_joined_into_a_hidden_empty_one_stays_hidden_when_that_is_shown(
-    sync_service, engine, user_id, fake_provider, before, monkeypatch
+    sync_service, engine, user_id, fake_provider, before, monkeypatch, late
 ):
+    """Also if its account moves there a sync later than the shown one."""
     host = "bank.example"
     second = replace(before.accounts[0], id="ACT-2", connection_id=host, name="Visa")
     fake_provider.result = replace(
@@ -329,6 +331,10 @@ async def test_a_hidden_connection_joined_into_a_hidden_empty_one_stays_hidden_w
             connection.hidden = True
         session.commit()
 
+    if late:
+        fake_provider.result = replace(after, accounts=after.accounts[1:], transactions=[])
+        await sync_service.sync_link(link_id)
+        assert _stored(engine) == [("BANK", "ACT-1", True, False), ("CON-NEW", "ACT-2", True, False)]
     fake_provider.result = after
     await sync_service.sync_link(link_id)
 
