@@ -240,6 +240,9 @@ can't be told apart from other spending, so they count as money out.
 In **Settings**, each connection, each bank within it, and each account has a
 switch for whether it shows on the dashboard. Hiding a connection or bank hides
 everything under it; showing it again restores each account's own setting.
+However, if accounts have since moved (the provider changed a bank's id, or you
+reconnected), some may have been switched off one by one to keep hidden what you
+had hidden. Show those with their own switches.
 Hidden items keep syncing, so their history is complete if you show them again.
 
 ### Upgrading from an earlier version
