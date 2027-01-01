@@ -296,7 +296,7 @@ async def test_a_bank_hidden_while_its_accounts_wait_for_history_stays_hidden(
     assert _stored(engine) == [("CON-NEW", "ACT-1", True, False)]
 
 
-@pytest.mark.parametrize("late", [None, "CON-NEW", "CON-2", "shown first"])
+@pytest.mark.parametrize("late", [None, "CON-NEW", "listed", "issue", "CON-2", "shown first"])
 async def test_a_hidden_connection_joined_into_a_hidden_empty_one_stays_hidden_when_that_is_shown(
     sync_service, engine, user_id, fake_provider, before, monkeypatch, late
 ):
@@ -338,11 +338,16 @@ async def test_a_hidden_connection_joined_into_a_hidden_empty_one_stays_hidden_w
         assert _stored(engine) == [("CON-NEW", "ACT-1", True, True), ("CON-NEW", "ACT-2", True, False)]
         return
 
-    fake_provider.result = replace(after, accounts=after.accounts[1:], transactions=[])
+    partial = replace(after, accounts=after.accounts[1:], transactions=[])
+    if late == "listed":
+        partial = replace(partial, connections=[*after.connections, before.connections[0]])
+    elif late == "issue":
+        partial = replace(partial, issues=[FetchIssue("con.auth", "Bank needs attention.", connection_id="BANK")])
+    fake_provider.result = partial
     await sync_service.sync_link(link_id)
     # All is still hidden, and showing BANK again shows its account.
     assert _stored(engine) == [("BANK", "ACT-1", True, False), ("CON-NEW", "ACT-2", False, True)]
-    if late == "CON-NEW":
+    if late in ("CON-NEW", "listed", "issue"):
         fake_provider.result = after
         await sync_service.sync_link(link_id)
         assert _stored(engine) == [("CON-NEW", "ACT-1", False, True), ("CON-NEW", "ACT-2", False, True)]

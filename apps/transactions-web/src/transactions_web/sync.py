@@ -1262,10 +1262,12 @@ def _move_accounts(session: Session, link: Link, result: FetchResult) -> None:
     }
     described = {row.id: row for row in result.connections}
     moving = {account.id for _, account, _ in moves}
-    waiting = [  # Hidden connections with accounts that may move later.
+    waiting = [  # Hidden connections with accounts that may move later, even if the result still names them.
         old
-        for key, old in _gone_stand_ins(session, link.id, result).items()
-        if old.hidden and any(not row.hidden and row.id not in moving for row in already_there.get(key, []))
+        for key, old in connections.items()
+        if old.hidden
+        and key == old.institution_id
+        and any(not row.hidden and row.id not in moving for row in already_there.get(key, []))
     ]
     awaiting = {new_id for new_id in hidden_empty if any(_same_institution(old, described[new_id]) for old in waiting)}
     for old, account, new_id in moves:
@@ -1276,7 +1278,8 @@ def _move_accounts(session: Session, link: Link, result: FetchResult) -> None:
             connections[new_id] = connection
         if new_id in hidden_empty:
             # Showing it again must not show what a hidden connection had, even if that moves there later: by then,
-            # nothing tells that a shown account joined. So if any may, hide the accounts that join instead.
+            # nothing tells that a shown account joined. So if any may, hide the accounts that join instead. One that is
+            # new to the link still shows then.
             connection.hidden = new_id not in awaiting
             if old.hidden or not connection.hidden:
                 account.hidden = True
