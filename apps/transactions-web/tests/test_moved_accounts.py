@@ -296,11 +296,11 @@ async def test_a_bank_hidden_while_its_accounts_wait_for_history_stays_hidden(
     assert _stored(engine) == [("CON-NEW", "ACT-1", True, False)]
 
 
-@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("late", [None, "CON-NEW", "CON-2", "shown first"])
 async def test_a_hidden_connection_joined_into_a_hidden_empty_one_stays_hidden_when_that_is_shown(
     sync_service, engine, user_id, fake_provider, before, monkeypatch, late
 ):
-    """Also if its account moves there a sync later than the shown one."""
+    """Also if its account moves a sync later than the shown one. Until it joins, it keeps its own setting."""
     host = "bank.example"
     second = replace(before.accounts[0], id="ACT-2", connection_id=host, name="Visa")
     fake_provider.result = replace(
@@ -331,15 +331,38 @@ async def test_a_hidden_connection_joined_into_a_hidden_empty_one_stays_hidden_w
             connection.hidden = True
         session.commit()
 
-    if late:
-        fake_provider.result = replace(after, accounts=after.accounts[1:], transactions=[])
+    if late is None:
+        fake_provider.result = after
         await sync_service.sync_link(link_id)
-        assert _stored(engine) == [("BANK", "ACT-1", True, True), ("CON-NEW", "ACT-2", True, False)]
-    fake_provider.result = after
-    await sync_service.sync_link(link_id)
+        # Showing CON-NEW again shows only what bank.example showed.
+        assert _stored(engine) == [("CON-NEW", "ACT-1", True, True), ("CON-NEW", "ACT-2", True, False)]
+        return
 
-    # Showing CON-NEW again shows only what bank.example showed.
-    assert _stored(engine) == [("CON-NEW", "ACT-1", True, True), ("CON-NEW", "ACT-2", True, False)]
+    fake_provider.result = replace(after, accounts=after.accounts[1:], transactions=[])
+    await sync_service.sync_link(link_id)
+    # All is still hidden, and showing BANK again shows its account.
+    assert _stored(engine) == [("BANK", "ACT-1", True, False), ("CON-NEW", "ACT-2", False, True)]
+    if late == "CON-NEW":
+        fake_provider.result = after
+        await sync_service.sync_link(link_id)
+        assert _stored(engine) == [("CON-NEW", "ACT-1", False, True), ("CON-NEW", "ACT-2", False, True)]
+    elif late == "CON-2":
+        fake_provider.result = replace(
+            after,
+            connections=[*after.connections, replace(after.connections[0], id="CON-2")],
+            accounts=[replace(after.accounts[0], connection_id="CON-2"), after.accounts[1]],
+            transactions=[replace(transaction, connection_id="CON-2") for transaction in after.transactions],
+        )
+        await sync_service.sync_link(link_id)
+        # Showing CON-2 again shows its account.
+        assert _stored(engine) == [("CON-2", "ACT-1", True, False), ("CON-NEW", "ACT-2", False, True)]
+    else:
+        with Session(engine) as session:
+            session.scalars(select(Connection).where(Connection.external_id == "BANK")).one().hidden = False
+            session.commit()
+        fake_provider.result = after
+        await sync_service.sync_link(link_id)
+        assert _stored(engine) == [("CON-NEW", "ACT-1", False, False), ("CON-NEW", "ACT-2", False, True)]
 
 
 async def test_a_hidden_connection_whose_accounts_move_one_by_one_is_shown_whole_again(
