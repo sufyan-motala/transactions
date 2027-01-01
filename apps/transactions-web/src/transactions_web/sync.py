@@ -1254,13 +1254,36 @@ def _move_accounts(session: Session, link: Link, result: FetchResult) -> None:
     for (connection_id, _), account in _accounts_by_key(session, link.id).items():
         already_there.setdefault(connection_id, []).append(account)
     shown = {new_id for old, _, new_id in moves if not old.hidden}
+    # Shown accounts also move to these, which the user hid while they had no accounts.
+    hidden_empty = {
+        new_id
+        for new_id in shown - already_there.keys()
+        if (connection := connections.get(new_id)) is not None and connection.hidden
+    }
+    described = {row.id: row for row in result.connections}
+    moving = {account.id for _, account, _ in moves}
+    waiting = [  # Hidden connections with accounts that may move later, even if the result still names them.
+        old
+        for key, old in connections.items()
+        if old.hidden
+        and key == old.institution_id
+        and any(not row.hidden and row.id not in moving for row in already_there.get(key, []))
+    ]
+    awaiting = {new_id for new_id in hidden_empty if any(_same_institution(old, described[new_id]) for old in waiting)}
     for old, account, new_id in moves:
         if (connection := connections.get(new_id)) is None:
             # The rest is filled in when the result is stored.
             connection = Connection(link_id=link.id, external_id=new_id, name=old.name)
             session.add(connection)
             connections[new_id] = connection
-        if new_id not in already_there:  # New, or stored without its accounts while their history was unavailable.
+        if new_id in hidden_empty:
+            # Showing it again must not show what a hidden connection had, even if that moves there later: by then,
+            # nothing tells that a shown account joined. So if any may, hide the accounts that join instead. One that is
+            # new to the link still shows then.
+            connection.hidden = new_id not in awaiting
+            if old.hidden or not connection.hidden:
+                account.hidden = True
+        elif new_id not in already_there:  # New, or stored without its accounts while their history was unavailable.
             connection.hidden = new_id not in shown  # Hidden only if all that moves there was.
         elif connection.hidden and new_id in shown:
             connection.hidden = False
