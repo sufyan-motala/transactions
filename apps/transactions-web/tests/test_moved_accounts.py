@@ -334,12 +334,32 @@ async def test_a_hidden_connection_joined_into_a_hidden_empty_one_stays_hidden_w
     if late:
         fake_provider.result = replace(after, accounts=after.accounts[1:], transactions=[])
         await sync_service.sync_link(link_id)
-        assert _stored(engine) == [("BANK", "ACT-1", True, False), ("CON-NEW", "ACT-2", True, False)]
+        assert _stored(engine) == [("BANK", "ACT-1", True, True), ("CON-NEW", "ACT-2", True, False)]
     fake_provider.result = after
     await sync_service.sync_link(link_id)
 
     # Showing CON-NEW again shows only what bank.example showed.
     assert _stored(engine) == [("CON-NEW", "ACT-1", True, True), ("CON-NEW", "ACT-2", True, False)]
+
+
+async def test_a_hidden_connection_whose_accounts_move_one_by_one_is_shown_whole_again(
+    sync_service, engine, user_id, fake_provider, before
+):
+    late = replace(before.accounts[0], id="ACT-2", name="Savings")
+    fake_provider.result = replace(before, accounts=[*before.accounts, late])
+    link_id = await _connect(sync_service, engine, user_id)
+    with Session(engine) as session:
+        session.scalars(select(Connection)).one().hidden = True
+        session.commit()
+
+    fake_provider.result = after = _moved(before)
+    await sync_service.sync_link(link_id)
+    assert _stored(engine) == [("BANK", "ACT-2", True, False), ("CON-NEW", "ACT-1", True, False)]
+    fake_provider.result = replace(after, accounts=[*after.accounts, replace(late, connection_id="CON-NEW")])
+    await sync_service.sync_link(link_id)
+
+    # Showing CON-NEW again shows both.
+    assert _stored(engine) == [("CON-NEW", "ACT-1", True, False), ("CON-NEW", "ACT-2", True, False)]
 
 
 async def test_reconnecting_does_not_merge_a_bank_the_new_token_lacks(
